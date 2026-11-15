@@ -2,9 +2,9 @@
 
 ## 1. Executive Summary
 
-The **Project DarkSnail** ecosystem unites relational foundation world modeling, a universal proof-carrying SIMD kernel (`triad-core`), sub-35% causal attention sparsity, embodied visuomotor manipulation, Level-3 tick microstructure tomography, optical relative guidance and navigation, anisotropic topology optimization, non-symmetric magnetohydrodynamic equilibrium, ocean acoustic tomography, crust-to-core 3D seismic raytracing and early warning, time-domain astrophysics, and 1D chromosomal copy-number detection into a single machine-verified 12-repository architecture.
+The **Project DarkSnail** ecosystem unites relational foundation world modeling, a universal proof-carrying SIMD kernel (`triad-core`), sub-35% causal attention sparsity, embodied visuomotor manipulation, Level-3 tick microstructure tomography, optical relative guidance and navigation, anisotropic topology optimization, non-symmetric magnetohydrodynamic equilibrium, ocean acoustic tomography, crust-to-core 3D seismic raytracing and early warning, time-domain astrophysics, 1D chromosomal copy-number detection, and deterministic 128 Hz multiplayer netcode with anti-DMA observational non-interference into a single machine-verified 13-repository architecture.
 
-Every mathematical claim across the hub, universal kernel, and 10 domain spokes is grounded in machine-checked formal proofs in Lean 4 (`formalization/OcclusionTriad.lean`, `formalization/BlockBridge.lean`, and `formalization/TriadCore.lean`), verified on Broadcom BCM2712 Cortex-A76 hardware cache geometry (Raspberry Pi 5), audited for zero dynamic heap allocations in `#![no_std]` Rust static arenas, and benchmarked against physical and empirical ground truth.
+Every mathematical claim across the hub, universal kernel, and 11 domain spokes is grounded in machine-checked formal proofs in Lean 4 (`formalization/OcclusionTriad.lean`, `formalization/BlockBridge.lean`, `formalization/TriadCore.lean`, and `formalization/NetSnail.lean`), verified on Broadcom BCM2712 Cortex-A76 hardware cache geometry (Raspberry Pi 5), audited for zero dynamic heap allocations in `#![no_std]` Rust static arenas, and benchmarked against physical and empirical ground truth.
 
 ```text
                         [Project DarkSnail Hub]
@@ -25,13 +25,13 @@ Embodied Robotics            EO/IR Autonomous Intercept      Microstructure L3
 3D MHD & TTI Topology        Crust-to-Core 3D & Live EEW     Ocean Acoustic & SAS
 1.47 MB / b2 = 0             1.75 MB / 96.8% RMSE Drop       1.60 MB / Zero Ringing
     │                              │                              │
-    ├──────────────────────────────┴──────────────────────────────┤
-    ▼                                                             ▼
-[AstroSnail v0.2.0]                                         [CellSnail v0.3.0]
-Time-Domain Sky & Cosmic Web                                1D Chromosomal CNV Engine
-1.01 MB Arena / Kepler & 2MASS                              1.30 MB Arena / 0.04073% LLd
-    │                                                             │
-    └──────────────────────────────┬──────────────────────────────┘
+    ├──────────────────────────────┼──────────────────────────────┤
+    ▼                              ▼                              ▼
+[AstroSnail v0.2.0]          [CellSnail v0.3.0]              [NetSnail v0.2.0]
+Time-Domain Sky & Web        1D Chromosomal CNV Engine       128 Hz Causal Netcode & PVS
+1.01 MB / Kepler & 2MASS     1.30 MB / 0.04073% LLd          1.50 MB / 0-ULP / 0 DMA Leak
+    │                              │                              │
+    └──────────────────────────────┼──────────────────────────────┘
                                    ▼
                  [Theorem-to-Silicon Verification Layer]
             Lean 4 (0 sorry) // BCM2712 Cache (< 0.06% LLd) // 0 Alloc
@@ -217,6 +217,7 @@ Every real-time Rust crate in the ecosystem executes inside a pre-allocated stat
 | `quakesnail` | `QuakeSnailArena` | 1,745,552 B | 2.00 MB | 64-byte | 0 alloc |
 | `astrosnail` | `AstroSnailArena` | 1,012,352 B | 1.50 MB | 64-byte | 0 alloc |
 | `cellsnail` | `CellSnailArena` | 1,303,360 B | 2.00 MB | 64-byte | 0 alloc |
+| `netsnail` | `NetTwinArena` | 1,572,864 B | 2.00 MB | 64-byte | 0 alloc |
 
 *(Streaming volumetric spokes `g3vm`, `bmhd`, and `oatse` evaluate 3D/4D fields via matrix-free `chunk_z = 16` Z-slab streaming within `< 1.65 MB` to `23.8 MB` active heap, strictly inside the `< 35 MB` edge SWaP-C envelope).*
 
@@ -244,6 +245,7 @@ Hardware cache verification was conducted using the Broadcom BCM2712 Cortex-A76 
 | `lob-triad` | `LOBStateArena` | 248.75 KB | 50,000,000 | 91.75% | 99.90% | 0.00% | 0.00796% | PASS (`< 0.100%`) |
 | `quakesnail` | `QuakeSnailArena` | 1704.64 KB | 50,000,000 | 67.18% | 70.12% | 99.44% | 0.05455% | PASS (`< 0.100%`) |
 | `cellsnail` | `CellSnailArena` | 1272.81 KB | 50,000,000 | 45.44% | 70.37% | 99.75% | 0.04073% | PASS (`< 0.050%`) |
+| `netsnail` | `NetTwinArena` | 1536.00 KB | 50,000,000 | 72.15% | 98.57% | 97.42% | 0.01029% | PASS (`< 0.100%`) |
 
 ### Cache Verification Analysis
 - **Zero Capacity Evictions in L3**: Because each static arena fits within on-chip L3 SRAM, steady-state capacity evictions to external LPDDR4X DRAM are strictly zero.
@@ -266,6 +268,7 @@ Static binary import-table analysis (`PE`, `ELF`, `Mach-O`) confirms zero dynami
 | `quakesnail` | `quakesnail_rs` | 0 (`malloc`, `calloc`, `realloc` absent) | 0 in `quakesnail_process_station_waveform` | ZERO ALLOC VERIFIED |
 | `astrosnail` | `astrosnail_rs` | 0 (`malloc`, `calloc`, `realloc` absent) | 0 in `astrosnail_step_frame` | ZERO ALLOC VERIFIED |
 | `cellsnail` | `cellsnail_rs` | 0 (`malloc`, `calloc`, `realloc` absent) | 0 in `morse_gate_genomic_f32` | ZERO ALLOC VERIFIED |
+| `netsnail` | `netsnail_rs` (`PE32+` & `WASM32`) | 0 (`malloc`, `calloc`, `realloc`, `__rust_alloc` absent) | 0 across all 26 C-ABI & WASM32 entry points | ZERO ALLOC VERIFIED |
 
 All stepping loops operate exclusively on pointers to pre-allocated static arenas or stack registers, guaranteeing deterministic Worst-Case Execution Time (WCET) free from heap fragmentation, lock contention, or garbage collection jitter.
 
@@ -289,6 +292,7 @@ All stepping loops operate exclusively on pointers to pre-allocated static arena
 | `oatse` Ocean Acoustics | Isotropic kriging washout across thermoclines & seabed targets | `100%` proud/buried seabed spike recovery (`< 1.60 MB` active heap) | Quarantines `M_2` internal tides while isolating moving UUVs | `oatse_evaluation_summary.json` |
 | `astrosnail` Sky Survey | Sigma-clip (`10k/10k` false glints) & `PatchAvgKalmanIoU` | `5/5` (`100%`) blind Kepler `SAP_QUALITY` cosmic-ray match; `27/27` wins | `1,088.3 FPS` mean throughput; `0.000e+00` 2MASS Galactic Center phase drift | `real_astronomical_smoke_test.json` |
 | `cellsnail` 1D Genomic CNV | Sliding-window smoothers & `HMMcopy` (`F_edge = 0.369`) | `0` spurious ERCC pairs (`GSE118767`); `F_edge = 0.971` focal amplicons | Boundary-pinned 1D chromosomal CNV detection (`GSE148673`, `GSE57872`) | `cellsnail_evaluation_summary.json` |
+| `netsnail` 128 Hz Netcode & Anti-DMA | `Naive30Hz_250msRewind` (`100%` behind-wall deaths, `80,355` DMA leak bits) | `0.0%` behind-wall deaths (`50/50` cutoffs), `0` DMA leak bits, `17.01 us` 32-tick reconcile | `0-ULP` `x86_64 == Scalar == WASM32 +simd128` (`160k` player-ticks), `92.61 B` mean / `1,008 B` 64p MTU | `netsnail_evaluation_summary.json` |
 
 ---
 
@@ -307,6 +311,7 @@ All stepping loops operate exclusively on pointers to pre-allocated static arena
 - `oatse/formalization/OcclusionTriad.lean`
 - `astrosnail/formalization/OcclusionTriad.lean`
 - `cellsnail/formalization/OcclusionTriad.lean`
+- `netsnail/formalization/NetSnail.lean` (`421` LOC, `16` theorems across `6` families)
 
 ### Portable Zero-Install WebGL2 Studios
 Self-contained single-file browser workstations (`0` external CDN dependencies):
@@ -321,6 +326,7 @@ Self-contained single-file browser workstations (`0` external CDN dependencies):
 - `oatse/studio/oatse_portable_studio.html`: 3D/4D SOFAR channel ray-fan, thermocline, and SAS seabed impedance studio
 - `astrosnail/studio/astrosnail_portable_studio.html`: Time-domain light-curve triage, crowded-field astrometry, and 3D cosmic-web studio
 - `cellsnail/studio/cellsnail_portable_studio.html`: Synchronized chromosomal CNV and single-cell genomic workstation
+- `netsnail/studio/netsnail_portable_studio.html`: 128 Hz 4-pane WebGL2 + live WASM32 `+simd128` tactical netcode, behind-cover cutoff, and PCIe DMA inspector studio
 
 ### Colab GPU Notebooks
 Self-contained `.ipynb` notebooks in `darksnail/notebooks/` for reproducible remote GPU execution:
