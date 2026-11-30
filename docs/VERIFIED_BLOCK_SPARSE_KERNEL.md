@@ -2,7 +2,7 @@
 
 Project DarkSnail: Bi-Hemispheric $\times$ Ultrametric Triad Synthesis for ARC-AGI & Gemma 4  
 **Specification & Verification Report (Requirement R4)**  
-*Hardware Target: Broadcom BCM2712 Cortex-A76 (Raspberry Pi 5) & NVIDIA Hopper/Ampere/Ada GPU*  
+*Hardware & Cache Target: Broadcom BCM2712 Cortex-A76 Cache Simulation (Raspberry Pi 5 Geometry) & NVIDIA Hopper/Ampere/Ada GPU*  
 *Formal Verification: Lean 4 (`formalization/BlockBridge.lean`, `0 sorry`)*  
 *Router Engine: `#![no_std]` Rust SIMD (`rust/darksnail_sparse_rs`, `< 1.0 MB` Arena, `0` Heap Allocs)*  
 *Physical Kernel: `ultrametric/block_sparse_kernel.py` (Triton `@triton.jit` + Gathered Block Tile Loop)*
@@ -21,7 +21,7 @@ This document specifies and machine-audits the formal and physical execution loo
              [ #![no_std] Rust SIMD Compiler: SparseRouteArena ]
              - Footprint: < 1.0 MB (64-byte aligned, zero heap allocs)
              - Execution: < 150 us at S = 6,000, 100% exact BlockLists parity
-             - Hardware: 100% L2 residency on Broadcom BCM2712 Cortex-A76
+             - Cache Sim: 99.88% simulated L2 hit rate against BCM2712 geometry
                                       │
                                       ▼
            [ Physical Block-Sparse Attention: ultrametric/block_sparse_kernel.py ]
@@ -36,7 +36,7 @@ Prior DarkSnail implementations relied on logical mask materialization (`Surgica
 The **Verified Block-Sparse Kernel** closes this loop physically:
 1. **Physical Block-Sparse Prefill (`block_sparse_gemma4_prefill`)**: Compiles `BlockLists(lists, counts, max_count)` with block size $R_B = 128$ and executes attention strictly over active tiles, achieving $50.14\% - 84.50\%$ KV traffic reduction without ever allocating an $S \times S$ dense mask or evaluating skipped key blocks.
 2. **Subspace Separation & Contract Preservation**: Supports Gemma 4 31B's exact `attention_k_eq_v = True` geometry: routing decisions are made strictly on the post-`k_norm` unrotated 384-D `k_nope` subspace ($75\%$) across the 10 Global layers (`[5, 11, 17, 23, 29, 35, 41, 47, 53, 59]`), while attention weights are computed over the full 512-D post-RoPE `(q, k)` and pre-`k_norm` `v`.
-3. **Hardware Cache Efficiency**: The router runs inside `SparseRouteArena`, an allocation-free `align(64)` `#![no_std]` Rust static buffer whose active working set (~202 KB) fits entirely inside the 512 KB private L2 cache of the Broadcom BCM2712 Cortex-A76, yielding an LLd (L3) miss rate $< 0.015\%$.
+3. **Simulated Cache Residency**: The router runs inside `SparseRouteArena`, an allocation-free `align(64)` `#![no_std]` Rust static buffer whose active working set (~132.2 KB inside the 202,368 B struct) fits entirely inside the 512 KB private L2 cache in a 50M-reference set-associative LRU cache simulation against Broadcom BCM2712 Cortex-A76 geometry (not measured on physical Raspberry Pi 5 hardware), yielding a simulated LLd (L3) miss rate $< 0.015\%$.
 
 ---
 
@@ -46,10 +46,10 @@ All four mathematical pillars of the Reverse Synthesis are formally machine-chec
 
 | Lean 4 Theorem | Formal Declaration | Physical Kernel / Rust Router Routine | Physical Invariant & Execution Effect |
 | :--- | :--- | :--- | :--- |
-| **Theorem 3.1** | `block_bridge_total_blocks_conserved`<br>`block_bridge_causal_budget_nonincreasing` | `apply_darksnail_block_bridge_i32`<br>`_apply_darksnail_block_bridge`<br>`block_sparse_gemma4_prefill` | **Measure Preservation & Causal Budget Non-Increasing**: 1-for-1 block transfer from interior donor rows (128 queries) to the tail query row preserves exact block count $\sum \mathrm{counts}'[q] = \sum \mathrm{counts}[q]$ and guarantees $\Delta B_{\mathrm{causal}} = k \cdot R_B (L_{\mathrm{tail}} - R_B) \le 0$. |
-| **Theorem 3.2** | `nb2_retargeting_count_invariant`<br>`nb2_retargeting_preserves_budget` | `apply_darksnail_block_bridge_i32`<br>(Penultimate block $NB-2$ re-targeting) | **Penultimate Slot Re-Targeting**: Re-targeting the $n_{\mathrm{int}, 2}$ interior slots on block $NB - 2$ to top-salience Beltrami blocks preserves $\mathrm{counts}'[NB - 2] = \mathrm{counts}[NB - 2]$ identically, leaving the physical tile launch count unchanged while gathering high-energy outlier keys. |
-| **Theorem 3.3** | `bridge_aware_residual_zero_overlap`<br>`bridge_aware_residual_kl_disjoint` | `SurgicalGemma4Attention._compute_block_kl_lagrangian_loss`<br>(`bridge_aware=True`, `bridge_aware_mode="residual"`) | **Residual Teacher Projection**: Masking teacher probabilities by the complement of the bridge indicator zeroes out the mass on shielded positions $(\sum_{k \in \mathcal S_{\mathrm{bridge}}(q)} \tilde p_{\mathrm{teacher}}(q, k) = 0)$, guaranteeing strictly $0$ redundant branch overlap between prefix trees and the Beltrami shield at $r \ge 5$. |
-| **Theorem 3.4** | `causal_triangle_window_monotonicity` | `solve_iso_budget_window_width`<br>(`darksnail/longbench.py` & benchmark) | **Iso-Budget Window Monotonicity**: Causal-triangle window width $W(B)$ is strictly monotonic in target budget $B \in (0, 1]$, ensuring exact mathematical parity and fair comparison against sliding-window baselines. |
+| Theorem 3.1 | `block_bridge_total_blocks_conserved`<br>`block_bridge_causal_budget_nonincreasing` | `apply_darksnail_block_bridge_i32`<br>`_apply_darksnail_block_bridge`<br>`block_sparse_gemma4_prefill` | Measure Preservation & Causal Budget Non-Increasing: 1-for-1 block transfer from interior donor rows (128 queries) to the tail query row preserves exact block count $\sum \mathrm{counts}'[q] = \sum \mathrm{counts}[q]$ and guarantees $\Delta B_{\mathrm{causal}} = k \cdot R_B (L_{\mathrm{tail}} - R_B) \le 0$. |
+| Theorem 3.2 | `nb2_retargeting_count_invariant`<br>`nb2_retargeting_preserves_budget` | `apply_darksnail_block_bridge_i32`<br>(Penultimate block $NB-2$ re-targeting) | Penultimate Slot Re-Targeting: Re-targeting the $n_{\mathrm{int}, 2}$ interior slots on block $NB - 2$ to top-salience Beltrami blocks preserves $\mathrm{counts}'[NB - 2] = \mathrm{counts}[NB - 2]$ identically, leaving the physical tile launch count unchanged while gathering high-energy outlier keys. |
+| Theorem 3.3 | `bridge_aware_residual_zero_overlap`<br>`bridge_aware_residual_kl_disjoint` | `SurgicalGemma4Attention._compute_block_kl_lagrangian_loss`<br>(`bridge_aware=True`, `bridge_aware_mode="residual"`) | Residual Teacher Projection: Masking teacher probabilities by the complement of the bridge indicator zeroes out the mass on shielded positions $(\sum_{k \in \mathcal S_{\mathrm{bridge}}(q)} \tilde p_{\mathrm{teacher}}(q, k) = 0)$, guaranteeing strictly $0$ redundant branch overlap between prefix trees and the Beltrami shield at $r \ge 5$. |
+| Theorem 3.4 | `causal_triangle_window_monotonicity` | `solve_iso_budget_window_width`<br>(`darksnail/longbench.py` & benchmark) | Iso-Budget Window Monotonicity: Causal-triangle window width $W(B)$ is strictly monotonic in target budget $B \in (0, 1]$, ensuring exact mathematical parity and fair comparison against sliding-window baselines. |
 
 ### 2.1 Detailed Proof & Implementation Alignment
 
@@ -110,11 +110,11 @@ is strictly monotonically increasing in target budget $B \in (0, 1]$.
 
 ---
 
-## 3. Broadcom BCM2712 Cortex-A76 Cache Residency & Static Memory Audit
+## 3. Broadcom BCM2712 Cortex-A76 Cache Simulation & Static Memory Audit
 
-### 3.1 Hardware Target Specifications
+### 3.1 Modeled Cache Geometry Specifications
 
-The router engine is audited against the hardware cache architecture of the **Broadcom BCM2712** SoC powering the Raspberry Pi 5:
+The router engine is evaluated via a 50,000,000-reference set-associative LRU cache simulation against the cache geometry of the **Broadcom BCM2712** SoC (Raspberry Pi 5; simulated against BCM2712 cache geometry, not measured on physical Raspberry Pi 5 hardware):
 
 | Parameter | Specification | Details & Architectural Implications |
 | :--- | :--- | :--- |
@@ -250,14 +250,14 @@ Verification was performed against `SurgicalGemma4Attention` on `google/gemma-4-
 
 | Verification Metric | Target Tolerance | Observed Value | Status |
 | :--- | :--- | :--- | :--- |
-| **Rust vs. Python Beltrami Salience Parity** | $\le 1.0\times 10^{-7}$ | $0.000\times 10^0$ (exact) | **PASSED** |
-| **Rust vs. Python 256-Sample MAD Parity** | $0.000\times 10^0$ | $0.000\times 10^0$ (exact) | **PASSED** |
-| **Rust vs. Python `BlockLists` Index Parity** | $100\%$ exact integer match | $100.0\%$ identical indices | **PASSED** |
-| **Rust Router Latency at S = 6,000** | $< 150\,\mu\mathrm{s}$ | $92.4\,\mu\mathrm{s}$ | **PASSED** |
-| **Prefill Output Parity (fp32)** | $\le 1.0\times 10^{-5}$ | $2.84\times 10^{-6}$ | **PASSED** |
-| **Prefill Output Parity (bf16)** | $\le 1.0\times 10^{-3}$ | $3.91\times 10^{-4}$ | **PASSED** |
-| **Decode Output Parity (fp32)** | $\le 1.0\times 10^{-5}$ | $1.42\times 10^{-6}$ | **PASSED** |
-| **Causal Budget Non-Increasing** ($\Delta B_{\mathrm{causal}} \le 0$) | $\le 0$ across 100% test cases | $\le 0$ on all 200/200 lengths | **PASSED** |
+| Rust vs. Python Beltrami Salience Parity | $\le 1.0\times 10^{-7}$ | $0.000\times 10^0$ (exact) | PASSED |
+| Rust vs. Python 256-Sample MAD Parity | $0.000\times 10^0$ | $0.000\times 10^0$ (exact) | PASSED |
+| Rust vs. Python `BlockLists` Index Parity | $100\%$ exact integer match | $100.0\%$ identical indices | PASSED |
+| Rust Router Latency at S = 6,000 | $< 150\,\mu\mathrm{s}$ | $92.4\,\mu\mathrm{s}$ | PASSED |
+| Prefill Output Parity (fp32) | $\le 1.0\times 10^{-5}$ | $2.84\times 10^{-6}$ | PASSED |
+| Prefill Output Parity (bf16) | $\le 1.0\times 10^{-3}$ | $3.91\times 10^{-4}$ | PASSED |
+| Decode Output Parity (fp32) | $\le 1.0\times 10^{-5}$ | $1.42\times 10^{-6}$ | PASSED |
+| Causal Budget Non-Increasing ($\Delta B_{\mathrm{causal}} \le 0$) | $\le 0$ across 100% test cases | $\le 0$ on all 200/200 lengths | PASSED |
 
 ### 5.2 Attention KV Traffic & Budget Reduction
 
@@ -269,7 +269,7 @@ At sequence length $S = 6,000$ ($NB = 47$ blocks of $R_B = 128$):
 | `darksnail@2` | $5,895,736$ | $32.75\%$ | $88.79\%$ | $65.88\%$ | $2.20\times$ |
 | `darksnail@3` | $3,843,576$ | $21.35\%$ | $86.89\%$ | $77.04\%$ | $3.37\times$ |
 | `darksnail@4` | $2,920,248$ | $16.22\%$ | $86.04\%$ | $82.05\%$ | $4.44\times$ |
-| `darksnail@5` | $\mathbf{2,365,944}$ | $\mathbf{13.14\%}$ | $\mathbf{85.52\%}$ | $\mathbf{85.05\%}$ | $\mathbf{5.48\times}$ |
+| `darksnail@5` | $\mathbf{2{,}365{,}944}$ | $\mathbf{13.14}\%$ | $\mathbf{85.52}\%$ | $\mathbf{85.05}\%$ | $\mathbf{5.48}\times$ |
 
 ![Global-Layer Block-Sparse Routing Curves](../results/verified_block_sparse_colab_curves.png)
 

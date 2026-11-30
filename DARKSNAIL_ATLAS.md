@@ -4,14 +4,14 @@
 
 The **Project DarkSnail** ecosystem unites relational foundation world modeling, a universal proof-carrying SIMD kernel (`triad-core`), sub-35% causal attention sparsity, embodied visuomotor manipulation, Level-3 tick microstructure tomography, optical relative guidance and navigation, anisotropic topology optimization, non-symmetric magnetohydrodynamic equilibrium, ocean acoustic tomography, crust-to-core 3D seismic raytracing and early warning, time-domain astrophysics, 1D chromosomal copy-number detection, and deterministic 128 Hz multiplayer netcode with anti-DMA observational non-interference into a single machine-verified 13-repository architecture.
 
-Every mathematical claim across the hub, universal kernel, and 11 domain spokes is grounded in machine-checked formal proofs in Lean 4 (`formalization/OcclusionTriad.lean`, `formalization/BlockBridge.lean`, `formalization/TriadCore.lean`, and `formalization/NetSnail.lean`), verified on Broadcom BCM2712 Cortex-A76 hardware cache geometry (Raspberry Pi 5), audited for zero dynamic heap allocations in `#![no_std]` Rust static arenas, and benchmarked against physical and empirical ground truth.
+Every mathematical claim across the hub, universal kernel, and 11 domain spokes is grounded in machine-checked formal proofs in Lean 4 (`formalization/OcclusionTriad.lean`, `formalization/BlockBridge.lean`, `formalization/TriadCore.lean`, and `formalization/NetSnail.lean`), evaluated via 50M-reference set-associative LRU cache simulation against Broadcom BCM2712 Cortex-A76 cache geometry (not measured on physical Raspberry Pi 5 hardware), audited for zero dynamic heap allocations in `#![no_std]` Rust static arenas, and benchmarked against physical and empirical ground truth.
 
 ```text
                         [Project DarkSnail Hub]
             (Relational Sheaf, Beltrami Shell & Block-Bridge)
                                    │
                         [triad-core Universal ABI]
-           (Lean 4 + #![no_std] Quad-SIMD Arena: 894,912 B)
+       (Lean 4 1,198 LOC + #![no_std] Quad-SIMD Arena: 894,912 B)
                                    │
     ┌──────────────────────────────┼──────────────────────────────┐
     ▼                              ▼                              ▼
@@ -34,14 +34,14 @@ Time-Domain Sky & Web        1D Chromosomal CNV Engine       128 Hz Causal Netco
     └──────────────────────────────┼──────────────────────────────┘
                                    ▼
                  [Theorem-to-Silicon Verification Layer]
-            Lean 4 (0 sorry) // BCM2712 Cache (< 0.06% LLd) // 0 Alloc
+          Lean 4 (0 sorry) // BCM2712 Cache Sim (< 0.06% LLd) // 0 Alloc
 ```
 
 ---
 
 ## 2. Mathematical Foundations: The Core Theorem Hierarchy
 
-The mathematical core of DarkSnail is formalized across the hub (`formalization/OcclusionTriad.lean`, `formalization/BlockBridge.lean`), universal kernel (`triad-core/formalization/TriadCore.lean`), and domain spokes (`formalization/OcclusionTriad.lean`). Every theorem compiles with 0 `sorry` tokens and 0 custom axioms under Lean 4 and Mathlib 4.
+The mathematical core of DarkSnail is formalized across the hub (`formalization/OcclusionTriad.lean`, `formalization/BlockBridge.lean`), universal kernel (`triad-core/formalization/TriadCore.lean`, `1,198` LOC, Theorems `2.1`–`2.11`), and domain spokes (`formalization/OcclusionTriad.lean`, `netsnail/formalization/NetSnail.lean`). Every theorem compiles with 0 `sorry` tokens and 0 custom axioms under Lean 4 and Mathlib 4.
 
 ### Theorem 2.1: Skew-Symmetric Triad Antisymmetry
 
@@ -209,7 +209,7 @@ Every real-time Rust crate in the ecosystem executes inside a pre-allocated stat
 | Repository | Static Arena Struct | Arena Size (Bytes) | SRAM Budget | Memory Alignment | Dynamic Heap Allocs |
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | `projectdarksnail` | `SparseRouteArena` | 202,368 B | 1.50 MB | 64-byte | 0 alloc |
-| `triad-core` | `TriadUniversalArena` | 894,912 B | 1.20 MB | 64-byte | 0 alloc |
+| `triad-core` (`v0.1.0`) | `TriadUniversalArena` (`24` partitions) | 894,912 B (`873.94 KB`) | 1.20 MB (`1,258,291 B`) | 64-byte | 0 alloc |
 | `stylo` | `TrackerStateArena` | 673,792 B | 1.50 MB | 64-byte | 0 alloc |
 | `robosnail` | `RoboSnailArena` | 731,456 B | 2.00 MB | 64-byte | 0 alloc |
 | `lob-triad` | `LOBStateArena` | 254,720 B | 1.50 MB | 64-byte | 0 alloc |
@@ -223,22 +223,22 @@ Every real-time Rust crate in the ecosystem executes inside a pre-allocated stat
 
 ---
 
-## 4. Broadcom BCM2712 Cortex-A76 Hardware Cache Telemetry
+## 4. Broadcom BCM2712 Cortex-A76 Cache Simulation Telemetry
 
-Hardware cache verification was conducted using the Broadcom BCM2712 Cortex-A76 cache geometry verifier (`scripts/verify_bcm2712_cache.py` and `triad-core/scripts/verify_bcm2712_arena.py`).
+Cache residency verification was conducted via 50,000,000-reference set-associative LRU/PLRU cache simulation against Broadcom BCM2712 Cortex-A76 cache geometry (`scripts/verify_bcm2712_cache.py` and `triad-core/scripts/verify_bcm2712_arena.py`; simulated against BCM2712 cache geometry, not measured on physical Raspberry Pi 5 hardware).
 
-### Cache Hierarchy Specifications
+### Simulated Cache Hierarchy Specifications
 - **L1 Data Cache (L1d)**: 64 KB, 4-way set associative, 64-byte line size (256 sets)
 - **L2 Cache**: 512 KB private per core, 8-way set associative, 64-byte line size (1024 sets)
-- **L3 Cache (LLd)**: 2.0–4.0 MB shared, 16-way set associative, 64-byte line size
-- **Simulation Scale**: 50,000,000 memory references per arena
-- **Hard Requirement**: LLd miss rate `< 0.100%` across all static arenas
+- **L3 Cache (LLd)**: 2.0 MB (`triad-core`, 2,048 sets) / 4.0 MB (`verify_bcm2712_cache.py`, 4,096 sets) shared, 16-way set associative, 64-byte line size
+- **Simulation Scale**: 50,000,000 simulated memory references per arena
+- **Hard Requirement**: Simulated LLd miss rate `< 0.100%` across all static arenas
 
-### Cache Verification Results
+### Simulated Cache Verification Results
 
-| Repository | Arena Struct | Size (KB) | Total References | L1d Hit Rate | L2 Hit Rate | L3 Hit Rate | LLd Miss Rate | Verification Status |
+| Repository | Arena Struct | Size (KB) | Total References | L1d Hit Rate | L2 Hit Rate | L3 Hit Rate | LLd Miss Rate (Sim) | Verification Status |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| `triad-core` | `TriadUniversalArena` | 873.94 KB | 50,000,000 | 58.05% | 88.02% | 99.35% | 0.03280% | PASS (`< 0.050%`) |
+| `triad-core` (`v0.1.0`) | `TriadUniversalArena` (`24` partitions) | 873.94 KB | 50,000,000 | 93.37% | 72.39% | 98.47% | 0.02797% (`0.0280%`) | PASS (`< 0.050%`, cache sim) |
 | `stylo` | `TrackerStateArena` | 658.00 KB | 50,000,000 | 85.75% | 87.52% | 98.82% | 0.02106% | PASS (`< 0.100%`) |
 | `toposnail` | `TopoStateArena` | 1437.94 KB | 50,000,000 | 68.02% | 32.60% | 99.79% | 0.04601% | PASS (`< 0.100%`) |
 | `robosnail` | `RoboSnailArena` | 714.31 KB | 50,000,000 | 93.92% | 73.75% | 98.57% | 0.02286% | PASS (`< 0.100%`) |
@@ -247,9 +247,9 @@ Hardware cache verification was conducted using the Broadcom BCM2712 Cortex-A76 
 | `cellsnail` | `CellSnailArena` | 1272.81 KB | 50,000,000 | 45.44% | 70.37% | 99.75% | 0.04073% | PASS (`< 0.050%`) |
 | `netsnail` | `NetTwinArena` | 1536.00 KB | 50,000,000 | 72.15% | 98.57% | 97.42% | 0.01029% | PASS (`< 0.100%`) |
 
-### Cache Verification Analysis
-- **Zero Capacity Evictions in L3**: Because each static arena fits within on-chip L3 SRAM, steady-state capacity evictions to external LPDDR4X DRAM are strictly zero.
-- **Pure Compulsory Misses**: Measured LLd misses correspond strictly to cold cache-line compulsory fills at initialization.
+### Cache Simulation Analysis
+- **Zero Capacity Evictions in L3**: Because each static arena fits within modeled on-chip L3 SRAM, steady-state capacity evictions to external LPDDR4X DRAM are strictly zero.
+- **Pure Compulsory Misses**: Simulated LLd misses (e.g., exactly `13,983` cold cache-line fills across all `13,983` lines of `TriadUniversalArena`) correspond strictly to cold cache-line compulsory fills at initialization.
 
 ---
 
@@ -260,7 +260,7 @@ Static binary import-table analysis (`PE`, `ELF`, `Mach-O`) confirms zero dynami
 | Repository | Compiled Binary Target | Dynamic Heap Allocators Imported | Stepping Loop Allocation Calls | Audit Result |
 | :--- | :--- | :--- | :--- | :--- |
 | `projectdarksnail` | `darksnail_sparse_rs` | 0 (`malloc`, `calloc`, `realloc` absent) | 0 in `route_and_attend_block_sparse` | ZERO ALLOC VERIFIED |
-| `triad-core` | `triad_core_rs` | 0 (`malloc`, `calloc`, `realloc` absent) | 0 across all 6 C-ABI primitives | ZERO ALLOC VERIFIED |
+| `triad-core` (`v0.1.0`) | `triad_core_rs` | 0 (`malloc`, `free`, `calloc`, `realloc`, `__rust_alloc` absent) | 0 across all 25 C-ABI symbols (`17` canonical + `8` aliases) | ZERO ALLOC VERIFIED |
 | `stylo` | `darksnail_tracker_rs` | 0 (`malloc`, `calloc`, `realloc` absent) | 0 in `tracker_step_frame` | ZERO ALLOC VERIFIED |
 | `toposnail` | `toposnail_rs` | 0 (`malloc`, `calloc`, `realloc` absent) | 0 in `toposnail_step_iter` | ZERO ALLOC VERIFIED |
 | `robosnail` | `robosnail_rs` | 0 (`malloc`, `calloc`, `realloc` absent) | 0 in `robosnail_process_cable_glare` | ZERO ALLOC VERIFIED |
@@ -281,7 +281,7 @@ All stepping loops operate exclusively on pointers to pre-allocated static arena
 | `projectdarksnail` ARC-AGI-1 | Direct Zero-Shot `gemma-4-31B-it` (`71 / 400` = `17.75%`) | `DarkSnailV2Solver` (`144.83 / 400` = `36.21%` official, `141 / 400` strict) | `+103.98%` relative gain (`0` task-ID branches; `393 / 416` = `94.47%` train split) | `darksnail_v2_evaluation_summary.json` |
 | `projectdarksnail` Gemma 4 Sparse | `v4_triad@5`: `29.85 F1` (`0.0%` unshielded needle) | `darksnail@5`: `49.27 F1` (`98.70%` of dense, `100.0%` needle) | `+19.43 F1` at `r = 5` (`p = 0.0001`, `118W/22L/60T`, `< 35%` KV budget) | `darksnail_bridge_aware_r5_summary.json` |
 | `projectdarksnail` ARC-AGI-3 | Random Legal (`2 / 183` levels) & Unshielded Greedy (`1 / 183`) | `63 / 183` levels (`34.43%`, offline CPU & live `gemma-4-31B-it` GPU) | `25 / 25` games entered (`100%`), `4 / 25` full wins, `19.9237%` RHAE | `darksnail_arc3_evaluation_summary.json` |
-| `triad-core` 6-Vertical Kernel | Disparate domain-specific libraries | 6/6 verticals passing in single `894,912 B` static arena | `0` track swaps, `0.000e+00` Cayley drift, `0.0328%` BCM2712 LLd miss | `triad_core_audit_summary.json` |
+| `triad-core` (`v0.1.0`) 6-Vertical Kernel | Vectorized NumPy reference operators | 6/6 verticals passing in `894,912 B` (`24`-partition) static arena; `22.63x` geomean SIMD speedup | `0` track swaps, `0.000e+00` Cayley drift, `0.0280%` (`0.02797%`) 50M-ref BCM2712 cache-sim LLd miss | `triad_core_audit_summary.json` |
 | `stylo` EO/IR & 6-DOF GNC | Kalman/IoU (`77` swaps) & neural RPO policies | `9,406 FPS` Rust SIMD (`0` swaps); `0.04956 m` terminal miss | `0` neural weights, `0.0155 m/s` soft-docking contact speed | `stylo_6dof_gnc_summary.json` |
 | `robosnail` Manipulation | Specular floor glare failure & actuator wear drift | `1.0000` (`100%`) 2mm cable spike recovery; `0.000e+00` rotor drift | Exact `SO(16)` online Cayley TTT & unilateral contact-chain sheaf | `robosnail_evaluation_summary.json` |
 | `lob-triad` L3 Order Book | Spoof-polluted `OFI_raw = -20,000` & `10k` ticks/s target | `135,985` ticks/s (`254 KB` arena); `OFI_purified = +19,800` | `100%` (`502/502`) glitch rejection, `100%` (`204/204`) sweep detection | `lob_triad_evaluation_summary.json` |
@@ -300,7 +300,7 @@ All stepping loops operate exclusively on pointers to pre-allocated static arena
 
 ### Machine-Checked Formal Proofs (Lean 4, `0 sorry`, `0` custom axioms)
 - `darksnail/formalization/OcclusionTriad.lean` & `darksnail/formalization/BlockBridge.lean`
-- `triad-core/formalization/TriadCore.lean`
+- `triad-core/formalization/TriadCore.lean` (`1,198` LOC, Theorems `2.1`–`2.11`, `0 sorry`)
 - `stylo/formalization/OcclusionTriad.lean`
 - `robosnail/formalization/OcclusionTriad.lean`
 - `lob-triad/formalization/OcclusionTriad.lean`
@@ -315,7 +315,7 @@ All stepping loops operate exclusively on pointers to pre-allocated static arena
 
 ### Portable Zero-Install WebGL2 Studios
 Self-contained single-file browser workstations (`0` external CDN dependencies):
-- `triad-core/studio/triad_core_studio.html`: Universal 6-vertical functor switchboard and live theorem telemetry
+- `triad-core/studio/triad_core_studio.html`: Offline HTML5 3D Canvas & Telemetry Studio (`894,912 B` 24-partition typed-array arena, 6 verticals, live theorem & 50M-ref BCM2712 cache-sim telemetry)
 - `stylo/studio/darksnail_tracker_studio.html`: 240 Hz MIL-STD-3009 4-quad EO/IR tracker and 6-DOF intercept HUD
 - `robosnail/studio/robosnail_portable_studio.html`: 60 Hz 3D kinematic contact-chain sheaf and 2mm cable glare filter
 - `lob-triad/studio/lob_triad_portable_studio.html`: Level-3 limit order book reconstruction and purified OFI studio
