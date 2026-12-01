@@ -209,7 +209,7 @@ Every real-time Rust crate in the ecosystem executes inside a pre-allocated stat
 | Repository | Static Arena Struct | Arena Size (Bytes) | SRAM Budget | Memory Alignment | Dynamic Heap Allocs |
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | `projectdarksnail` | `SparseRouteArena` | 202,368 B | 1.50 MB | 64-byte | 0 alloc |
-| `triad-core` (`v0.1.0`) | `TriadUniversalArena` (`24` partitions) | 894,912 B (`873.94 KB`) | 1.20 MB (`1,258,291 B`) | 64-byte | 0 alloc |
+| `triad-core` (`v0.1.1`) | `TriadUniversalArena` (`24` partitions) | 894,912 B (`873.94 KB`) | 1.20 MB (`1,258,291 B`) | 64-byte | 0 alloc |
 | `stylo` | `TrackerStateArena` | 673,792 B | 1.50 MB | 64-byte | 0 alloc |
 | `robosnail` | `RoboSnailArena` | 731,456 B | 2.00 MB | 64-byte | 0 alloc |
 | `lob-triad` | `LOBStateArena` | 254,720 B | 1.50 MB | 64-byte | 0 alloc |
@@ -238,7 +238,7 @@ Cache residency verification was conducted via 50,000,000-reference set-associat
 
 | Repository | Arena Struct | Size (KB) | Total References | L1d Hit Rate | L2 Hit Rate | L3 Hit Rate | LLd Miss Rate (Sim) | Verification Status |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| `triad-core` (`v0.1.0`) | `TriadUniversalArena` (`24` partitions) | 873.94 KB | 50,000,000 | 93.37% | 72.39% | 98.47% | 0.02797% (`0.0280%`) | PASS (`< 0.050%`, cache sim) |
+| `triad-core` (`v0.1.1`) | `TriadUniversalArena` (`24` partitions) | 873.94 KB | 50,000,000 | 93.37% | 72.39% | 98.47% | 0.02797% (`0.0280%`) | PASS (`< 0.050%`, cache sim) |
 | `stylo` | `TrackerStateArena` | 658.00 KB | 50,000,000 | 85.75% | 87.52% | 98.82% | 0.02106% | PASS (`< 0.100%`) |
 | `toposnail` | `TopoStateArena` | 1437.94 KB | 50,000,000 | 68.02% | 32.60% | 99.79% | 0.04601% | PASS (`< 0.100%`) |
 | `robosnail` | `RoboSnailArena` | 714.31 KB | 50,000,000 | 93.92% | 73.75% | 98.57% | 0.02286% | PASS (`< 0.100%`) |
@@ -260,7 +260,7 @@ Static binary import-table analysis (`PE`, `ELF`, `Mach-O`) confirms zero dynami
 | Repository | Compiled Binary Target | Dynamic Heap Allocators Imported | Stepping Loop Allocation Calls | Audit Result |
 | :--- | :--- | :--- | :--- | :--- |
 | `projectdarksnail` | `darksnail_sparse_rs` | 0 (`malloc`, `calloc`, `realloc` absent) | 0 in `route_and_attend_block_sparse` | ZERO ALLOC VERIFIED |
-| `triad-core` (`v0.1.0`) | `triad_core_rs` | 0 (`malloc`, `free`, `calloc`, `realloc`, `__rust_alloc` absent) | 0 across all 25 C-ABI symbols (`17` canonical + `8` aliases) | ZERO ALLOC VERIFIED |
+| `triad-core` (`v0.1.1`) | `triad_core_rs` | 0 (`malloc`, `free`, `calloc`, `realloc`, `__rust_alloc` absent) | 0 across all 25 C-ABI symbols (`17` canonical + `8` aliases) | ZERO ALLOC VERIFIED |
 | `stylo` | `darksnail_tracker_rs` | 0 (`malloc`, `calloc`, `realloc` absent) | 0 in `tracker_step_frame` | ZERO ALLOC VERIFIED |
 | `toposnail` | `toposnail_rs` | 0 (`malloc`, `calloc`, `realloc` absent) | 0 in `toposnail_step_iter` | ZERO ALLOC VERIFIED |
 | `robosnail` | `robosnail_rs` | 0 (`malloc`, `calloc`, `realloc` absent) | 0 in `robosnail_process_cable_glare` | ZERO ALLOC VERIFIED |
@@ -281,7 +281,7 @@ All stepping loops operate exclusively on pointers to pre-allocated static arena
 | `projectdarksnail` ARC-AGI-1 | Direct Zero-Shot `gemma-4-31B-it` (`71 / 400` = `17.75%`) | `DarkSnailV2Solver` (`144.83 / 400` = `36.21%` official, `141 / 400` strict) | `+103.98%` relative gain (`0` task-ID branches; `393 / 416` = `94.47%` train split) | `darksnail_v2_evaluation_summary.json` |
 | `projectdarksnail` Gemma 4 Sparse | `v4_triad@5`: `29.85 F1` (`0.0%` unshielded needle) | `darksnail@5`: `49.27 F1` (`98.70%` of dense, `100.0%` needle) | `+19.43 F1` at `r = 5` (`p = 0.0001`, `118W/22L/60T`, `< 35%` KV budget) | `darksnail_bridge_aware_r5_summary.json` |
 | `projectdarksnail` ARC-AGI-3 | Random Legal (`2 / 183` levels) & Unshielded Greedy (`1 / 183`) | `63 / 183` levels (`34.43%`, offline CPU & live `gemma-4-31B-it` GPU) | `25 / 25` games entered (`100%`), `4 / 25` full wins, `19.9237%` RHAE | `darksnail_arc3_evaluation_summary.json` |
-| `triad-core` (`v0.1.0`) 6-Vertical Kernel | Vectorized NumPy reference operators | 6/6 verticals passing in `894,912 B` (`24`-partition) static arena; `22.63x` geomean SIMD speedup | `0` track swaps, `0.000e+00` Cayley drift, `0.0280%` (`0.02797%`) 50M-ref BCM2712 cache-sim LLd miss | `triad_core_audit_summary.json` |
+| `triad-core` (`v0.1.1`) 6-Vertical Kernel | Vectorized NumPy reference operators | 6/6 verticals passing in `894,912 B` (`24`-partition) static arena; `22.63x` geomean SIMD speedup | `0` track swaps, `0.000e+00` Cayley drift, `0.0280%` (`0.02797%`) 50M-ref BCM2712 cache-sim LLd miss | `triad_core_audit_summary.json` |
 | `stylo` EO/IR & 6-DOF GNC | Kalman/IoU (`77` swaps) & neural RPO policies | `9,406 FPS` Rust SIMD (`0` swaps); `0.04956 m` terminal miss | `0` neural weights, `0.0155 m/s` soft-docking contact speed | `stylo_6dof_gnc_summary.json` |
 | `robosnail` Manipulation | Specular floor glare failure & actuator wear drift | `1.0000` (`100%`) 2mm cable spike recovery; `0.000e+00` rotor drift | Exact `SO(16)` online Cayley TTT & unilateral contact-chain sheaf | `robosnail_evaluation_summary.json` |
 | `lob-triad` L3 Order Book | Spoof-polluted `OFI_raw = -20,000` & `10k` ticks/s target | `135,985` ticks/s (`254 KB` arena); `OFI_purified = +19,800` | `100%` (`502/502`) glitch rejection, `100%` (`204/204`) sweep detection | `lob_triad_evaluation_summary.json` |
