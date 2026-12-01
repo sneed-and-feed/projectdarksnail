@@ -2,46 +2,52 @@
 
 ## 1. Executive Summary
 
-The **Project DarkSnail** ecosystem unites relational foundation world modeling, a universal proof-carrying SIMD kernel (`triad-core`), sub-35% causal attention sparsity, embodied visuomotor manipulation, Level-3 tick microstructure tomography, optical relative guidance and navigation, anisotropic topology optimization, non-symmetric magnetohydrodynamic equilibrium, ocean acoustic tomography, crust-to-core 3D seismic raytracing and early warning, time-domain astrophysics, 1D chromosomal copy-number detection, and deterministic 128 Hz multiplayer netcode with anti-DMA observational non-interference into a single machine-verified 13-repository architecture.
+The **Project DarkSnail** ecosystem unites relational foundation world modeling, a universal proof-carrying SIMD kernel (`triad-core`), sub-35% causal attention sparsity, embodied visuomotor manipulation, Level-3 tick microstructure tomography, optical relative guidance and navigation, anisotropic topology optimization, non-symmetric magnetohydrodynamic equilibrium, ocean acoustic tomography, crust-to-core 3D seismic raytracing and early warning, time-domain astrophysics, 1D chromosomal copy-number detection, deterministic 128 Hz multiplayer netcode with anti-DMA observational non-interference, a coupled Box/Simplex × Multi-Stiefel quasi-Newton optimizer (`fortchuck`), and a zero-dependency pure-Rust seismological workbench (`earthsnail`) into a single machine-verified **15-repository architecture** (`projectdarksnail` Hub + `triad-core` Universal Kernel + **13 standalone domain Spokes**).
 
-Every mathematical claim across the hub, universal kernel, and 11 domain spokes is grounded in machine-checked formal proofs in Lean 4 (`formalization/OcclusionTriad.lean`, `formalization/BlockBridge.lean`, `formalization/TriadCore.lean`, and `formalization/NetSnail.lean`), evaluated via 50M-reference set-associative LRU cache simulation against Broadcom BCM2712 Cortex-A76 cache geometry (not measured on physical Raspberry Pi 5 hardware), audited for zero dynamic heap allocations in `#![no_std]` Rust static arenas, and benchmarked against physical and empirical ground truth.
+Across the ecosystem, `14 / 15` repositories carry machine-checked `0 sorry` Lean 4 formalizations (`v4.34.0-rc2`, `autoImplicit = false`, pinned Mathlib `de2ef682`, standard axioms only: `OcclusionTriad.lean`, `BlockBridge.lean`, `TriadCore.lean`, `NetSnail.lean`, and `Fortchuck.lean`), while `earthsnail` (`v0.1.0`) is pure Rust (`0` external runtime crates, `5/6` `#![forbid(unsafe_code)]`) verified via its 5-gate Miri (`0` UB) / proptest / `0-ULP` lockstep stack. Static-arena crates are evaluated via 50M-reference set-associative LRU cache simulation against Broadcom BCM2712 Cortex-A76 cache geometry (not measured on physical Raspberry Pi 5 hardware), audited for zero dynamic heap allocations across PE/ELF/Mach-O symbol tables, and benchmarked against physical and empirical ground truth.
 
 ```text
-                        [Project DarkSnail Hub]
+                        [Project DarkSnail Hub v0.2.0]
             (Relational Sheaf, Beltrami Shell & Block-Bridge)
                                    │
-                        [triad-core Universal ABI]
+                        [triad-core Universal ABI v0.1.1]
        (Lean 4 1,198 LOC + #![no_std] Quad-SIMD Arena: 894,912 B)
                                    │
     ┌──────────────────────────────┼──────────────────────────────┐
     ▼                              ▼                              ▼
-[RoboSnail]                  [Stylo 6-DOF GNC]               [LOB-Triad]
+[RoboSnail v0.1.1]           [Stylo v0.2.1 6-DOF GNC]        [LOB-Triad v0.1.1]
 Embodied Robotics            EO/IR Autonomous Intercept      Microstructure L3
-731 KB Arena / 60 Hz         673 KB / 0 Weights / 0 Swaps    254 KB / 135k ticks/s
+731 KB Arena / 60 Hz         678 KB / 0 Weights / 0 Swaps    255 KB / 135k ticks/s
     │                              │                              │
     ├──────────────────────────────┼──────────────────────────────┤
     ▼                              ▼                              ▼
-[TopoSnail & BMHD]           [G3VM v0.7.0 & QuakeSnail]      [OATSE v0.2.0]
+[TopoSnail v0.2.1 & BMHD]    [G3VM v0.7.0 & QuakeSnail]      [OATSE v0.2.1]
 3D MHD & TTI Topology        Crust-to-Core 3D & Live EEW     Ocean Acoustic & SAS
-1.47 MB / b2 = 0             1.75 MB / 96.8% RMSE Drop       1.60 MB / Zero Ringing
+1.47 MB / b2 = 0             1.76 MB / 96.8% RMSE Drop       1.60 MB / Zero Ringing
     │                              │                              │
     ├──────────────────────────────┼──────────────────────────────┤
     ▼                              ▼                              ▼
-[AstroSnail v0.2.0]          [CellSnail v0.3.0]              [NetSnail v0.2.0]
+[AstroSnail v0.2.1]          [CellSnail v0.3.1]              [NetSnail v0.2.1]
 Time-Domain Sky & Web        1D Chromosomal CNV Engine       128 Hz Causal Netcode & PVS
-1.01 MB / Kepler & 2MASS     1.30 MB / 0.04073% LLd          1.50 MB / 0-ULP / 0 DMA Leak
+1.01 MB / Kepler & 2MASS     1.30 MB / 0.04073% LLd          1.57 MB / 0-ULP / 0 DMA Leak
     │                              │                              │
-    └──────────────────────────────┼──────────────────────────────┘
+    ├──────────────────────────────┴──────────────────────────────┤
+    ▼                                                             ▼
+[Fortchuck v0.2.2]                                      [EarthSnail v0.1.0]
+Fortran 2018 / C99 / OpenMP                             Pure-Rust Seismology Workbench
+0-Alloc work/iwork / 2,074 LOC Lean                     3.68 MiB RSS (53.2x vs ObsPy) / Miri 0 UB
+    │                                                             │
+    └──────────────────────────────┬──────────────────────────────┘
                                    ▼
                  [Theorem-to-Silicon Verification Layer]
-          Lean 4 (0 sorry) // BCM2712 Cache Sim (< 0.06% LLd) // 0 Alloc
+      Lean 4 (14/15, 0 sorry) // Miri 0 UB // BCM2712 Cache Sim (< 0.06% LLd) // 0 Alloc
 ```
 
 ---
 
 ## 2. Mathematical Foundations: The Core Theorem Hierarchy
 
-The mathematical core of DarkSnail is formalized across the hub (`formalization/OcclusionTriad.lean`, `formalization/BlockBridge.lean`), universal kernel (`triad-core/formalization/TriadCore.lean`, `1,198` LOC, Theorems `2.1`–`2.11`), and domain spokes (`formalization/OcclusionTriad.lean`, `netsnail/formalization/NetSnail.lean`). Every theorem compiles with 0 `sorry` tokens and 0 custom axioms under Lean 4 and Mathlib 4.
+The mathematical core of DarkSnail is formalized across `14 / 15` repositories: the hub (`formalization/OcclusionTriad.lean` `999` LOC / `26` thms, `formalization/BlockBridge.lean` `289` LOC / `24` thms), universal kernel (`triad-core/formalization/TriadCore.lean`, `1,198` LOC, `45` thms, Theorems `2.1`–`2.11`), and 12 domain spokes (`OcclusionTriad.lean`, `netsnail/formalization/NetSnail.lean`, and `fortchuck/formalization/Fortchuck.lean`). Every Lean 4 proof compiles under `leanprover/lean4:v4.34.0-rc2`, `autoImplicit = false`, and pinned Mathlib (`de2ef682`) with `0 sorry`, `0` warnings, and standard kernel axioms only (`earthsnail` `v0.1.0` is pure Rust verified via its 5-gate Miri `0` UB / proptest / `0-ULP` lockstep stack).
 
 ### Theorem 2.1: Skew-Symmetric Triad Antisymmetry
 
@@ -206,20 +212,22 @@ At high compression ratios ($r \ge 5$), causal query blocks routed solely by smo
 
 Every real-time Rust crate in the ecosystem executes inside a pre-allocated static arena adhering to `#![no_std]` zero-heap disciplines. All arenas are aligned to 64-byte cache line boundaries.
 
-| Repository | Static Arena Struct | Arena Size (Bytes) | SRAM Budget | Memory Alignment | Dynamic Heap Allocs |
+| Repository | Static Arena / Workspace Struct | Size / Footprint | SRAM / Memory Budget | Memory Alignment | Dynamic Heap Allocs |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| `projectdarksnail` | `SparseRouteArena` | 202,368 B | 1.50 MB | 64-byte | 0 alloc |
+| `projectdarksnail` (`v0.2.0`) | `SparseRouteArena` | 202,368 B (`197.63 KB`) | 1.50 MB | 64-byte | 0 alloc |
 | `triad-core` (`v0.1.1`) | `TriadUniversalArena` (`24` partitions) | 894,912 B (`873.94 KB`) | 1.20 MB (`1,258,291 B`) | 64-byte | 0 alloc |
-| `stylo` | `TrackerStateArena` | 673,792 B | 1.50 MB | 64-byte | 0 alloc |
-| `robosnail` | `RoboSnailArena` | 731,456 B | 2.00 MB | 64-byte | 0 alloc |
-| `lob-triad` | `LOBStateArena` | 254,720 B | 1.50 MB | 64-byte | 0 alloc |
-| `toposnail` | `TopoStateArena` | 1,472,448 B | 1.50 MB | 64-byte | 0 alloc |
-| `quakesnail` | `QuakeSnailArena` | 1,745,552 B | 2.00 MB | 64-byte | 0 alloc |
-| `astrosnail` | `AstroSnailArena` | 1,012,352 B | 1.50 MB | 64-byte | 0 alloc |
-| `cellsnail` | `CellSnailArena` | 1,303,360 B | 2.00 MB | 64-byte | 0 alloc |
-| `netsnail` | `NetTwinArena` | 1,572,864 B | 2.00 MB | 64-byte | 0 alloc |
+| `stylo` (`v0.2.1`) | `TrackerStateArena` (`15` fields) | 677,952 B (`662.06 KB`) | 1.20 MB (`1,258,291 B`) | 64-byte | 0 alloc |
+| `robosnail` (`v0.1.1`) | `RoboSnailArena` (`19` partitions) | 731,456 B (`714.31 KB`) | 2.00 MB | 64-byte | 0 alloc |
+| `lob-triad` (`v0.1.1`) | `LOBStateArena` | 254,720 B (`248.75 KB`) | 1.50 MB | 64-byte | 0 alloc |
+| `toposnail` (`v0.2.1`) | `TopoStateArena` (`15` partitions) | 1,472,448 B (`1,437.94 KB`) | 1.50 MB (`1,572,864 B`) | 64-byte | 0 alloc |
+| `quakesnail` (`v0.1.1`) | `QuakeSnailArena` | 1,758,016 B (`1,716.81 KB`) | 2.00 MB (`2,097,152 B`) | 64-byte | 0 alloc |
+| `astrosnail` (`v0.2.1`) | `AstroSnailArena` | 1,012,352 B (`988.63 KB`) | 1.50 MB | 64-byte | 0 alloc (`10k`-iter audit) |
+| `cellsnail` (`v0.3.1`) | `CellSnailArena` | 1,303,360 B (`1,272.81 KB`) | 2.00 MB | 64-byte | 0 alloc |
+| `netsnail` (`v0.2.1`) | `NetTwinArena` (`8` partitions, `320 KB` L2) | 1,572,864 B (`1,536.00 KB`) | 2.00 MB | 64-byte | 0 alloc |
+| `fortchuck` (`v0.2.2`) | Caller-supplied `work`/`iwork` (`96B`/`88B` structs) | Caller-bounded | Zero-alloc F2018 kernel | Natural / ABI | 0 heap/pack/IO (`nm -u`) |
+| `earthsnail` (`v0.1.0`) | `ScratchWorkspace` (`0` ext runtime crates) | `3.68 MiB` cold RSS | `53.2x` below ObsPy (`195.60 MiB`) | Natural / SIMD | Miri `0` UB + `0-ULP` |
 
-*(Streaming volumetric spokes `g3vm`, `bmhd`, and `oatse` evaluate 3D/4D fields via matrix-free `chunk_z = 16` Z-slab streaming within `< 1.65 MB` to `23.8 MB` active heap, strictly inside the `< 35 MB` edge SWaP-C envelope).*
+*(Streaming volumetric spokes `g3vm` `v0.7.0` (`42.7–97.1 KB` LET heap), `bmhd` `v0.4.0` (`2.33 MB` active `tracemalloc`), and `oatse` `v0.2.1` (`1.30–1.60 MB` active `tracemalloc`) evaluate 3D/4D fields via matrix-free `chunk_z = 16` Z-slab streaming strictly inside the `< 35 MB` edge SWaP-C envelope).*
 
 ---
 
@@ -239,13 +247,13 @@ Cache residency verification was conducted via 50,000,000-reference set-associat
 | Repository | Arena Struct | Size (KB) | Total References | L1d Hit Rate | L2 Hit Rate | L3 Hit Rate | LLd Miss Rate (Sim) | Verification Status |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
 | `triad-core` (`v0.1.1`) | `TriadUniversalArena` (`24` partitions) | 873.94 KB | 50,000,000 | 93.37% | 72.39% | 98.47% | 0.02797% (`0.0280%`) | PASS (`< 0.050%`, cache sim) |
-| `stylo` | `TrackerStateArena` | 658.00 KB | 50,000,000 | 85.75% | 87.52% | 98.82% | 0.02106% | PASS (`< 0.100%`) |
-| `toposnail` | `TopoStateArena` | 1437.94 KB | 50,000,000 | 68.02% | 32.60% | 99.79% | 0.04601% | PASS (`< 0.100%`) |
-| `robosnail` | `RoboSnailArena` | 714.31 KB | 50,000,000 | 93.92% | 73.75% | 98.57% | 0.02286% | PASS (`< 0.100%`) |
-| `lob-triad` | `LOBStateArena` | 248.75 KB | 50,000,000 | 91.75% | 99.90% | 0.00% | 0.00796% | PASS (`< 0.100%`) |
-| `quakesnail` | `QuakeSnailArena` | 1704.64 KB | 50,000,000 | 67.18% | 70.12% | 99.44% | 0.05455% | PASS (`< 0.100%`) |
-| `cellsnail` | `CellSnailArena` | 1272.81 KB | 50,000,000 | 45.44% | 70.37% | 99.75% | 0.04073% | PASS (`< 0.050%`) |
-| `netsnail` | `NetTwinArena` | 1536.00 KB | 50,000,000 | 72.15% | 98.57% | 97.42% | 0.01029% | PASS (`< 0.100%`) |
+| `stylo` (`v0.2.1`) | `TrackerStateArena` (`15` fields) | 662.06 KB | 50,000,000 | 68.46% | 88.38% | 99.42% | 0.02119% | PASS (`< 0.100%`, cache sim) |
+| `toposnail` (`v0.2.1`) | `TopoStateArena` (`15` partitions) | 1437.94 KB | 50,000,000 | 14.27% | 43.25% | 99.91% | 0.04601% | PASS (`< 0.050%`, cache sim) |
+| `robosnail` (`v0.1.1`) | `RoboSnailArena` (`19` partitions) | 714.31 KB | 50,000,000 | 81.03% | 76.47% | 99.49% | 0.02286% | PASS (`< 0.100%`, cache sim) |
+| `lob-triad` (`v0.1.1`) | `LOBStateArena` | 248.75 KB | 50,000,000 | 85.30% | 99.95% | 0.00% | 0.00796% | PASS (`< 0.100%`, cache sim) |
+| `quakesnail` (`v0.1.1`) | `QuakeSnailArena` | 1716.81 KB | 50,000,000 | 58.90% | 71.66% | 99.53% | 0.05494% | PASS (`< 0.100%`, cache sim) |
+| `cellsnail` (`v0.3.1`) | `CellSnailArena` | 1272.81 KB | 50,000,000 | 45.44% | 70.37% | 99.75% | 0.04073% | PASS (`< 0.050%`, cache sim) |
+| `netsnail` (`v0.2.1`) | `NetTwinArena` | 1536.00 KB | 50,000,000 | 72.15% | 98.57% | 97.42% | 0.01029% | PASS (`< 0.100%`, cache sim) |
 
 ### Cache Simulation Analysis
 - **Zero Capacity Evictions in L3**: Because each static arena fits within modeled on-chip L3 SRAM, steady-state capacity evictions to external LPDDR4X DRAM are strictly zero.
@@ -257,18 +265,20 @@ Cache residency verification was conducted via 50,000,000-reference set-associat
 
 Static binary import-table analysis (`PE`, `ELF`, `Mach-O`) confirms zero dynamic heap allocator imports across all compiled release `#![no_std]` libraries:
 
-| Repository | Compiled Binary Target | Dynamic Heap Allocators Imported | Stepping Loop Allocation Calls | Audit Result |
+| Repository | Compiled Binary Target & ANSI C Header | Dynamic Heap Allocators Imported | Exported C-ABI / WASM Surface | Audit Result |
 | :--- | :--- | :--- | :--- | :--- |
-| `projectdarksnail` | `darksnail_sparse_rs` | 0 (`malloc`, `calloc`, `realloc` absent) | 0 in `route_and_attend_block_sparse` | ZERO ALLOC VERIFIED |
-| `triad-core` (`v0.1.1`) | `triad_core_rs` | 0 (`malloc`, `free`, `calloc`, `realloc`, `__rust_alloc` absent) | 0 across all 25 C-ABI symbols (`17` canonical + `8` aliases) | ZERO ALLOC VERIFIED |
-| `stylo` | `darksnail_tracker_rs` | 0 (`malloc`, `calloc`, `realloc` absent) | 0 in `tracker_step_frame` | ZERO ALLOC VERIFIED |
-| `toposnail` | `toposnail_rs` | 0 (`malloc`, `calloc`, `realloc` absent) | 0 in `toposnail_step_iter` | ZERO ALLOC VERIFIED |
-| `robosnail` | `robosnail_rs` | 0 (`malloc`, `calloc`, `realloc` absent) | 0 in `robosnail_process_cable_glare` | ZERO ALLOC VERIFIED |
-| `lob-triad` | `lob_triad_rs` | 0 (`malloc`, `calloc`, `realloc` absent) | 0 in `lob_arena_process_tick` | ZERO ALLOC VERIFIED |
-| `quakesnail` | `quakesnail_rs` | 0 (`malloc`, `calloc`, `realloc` absent) | 0 in `quakesnail_process_station_waveform` | ZERO ALLOC VERIFIED |
-| `astrosnail` | `astrosnail_rs` | 0 (`malloc`, `calloc`, `realloc` absent) | 0 in `astrosnail_step_frame` | ZERO ALLOC VERIFIED |
-| `cellsnail` | `cellsnail_rs` | 0 (`malloc`, `calloc`, `realloc` absent) | 0 in `morse_gate_genomic_f32` | ZERO ALLOC VERIFIED |
-| `netsnail` | `netsnail_rs` (`PE32+` & `WASM32`) | 0 (`malloc`, `calloc`, `realloc`, `__rust_alloc` absent) | 0 across all 26 C-ABI & WASM32 entry points | ZERO ALLOC VERIFIED |
+| `projectdarksnail` (`v0.2.0`) | `darksnail_sparse_rs` | 0 (`malloc`, `calloc`, `realloc` absent) | `route_and_attend_block_sparse` (`0` allocs) | ZERO ALLOC VERIFIED |
+| `triad-core` (`v0.1.1`) | `triad_core_rs` (`triad_core.h`) | 0 (`malloc`, `free`, `calloc`, `realloc`, `HeapAlloc`, `__rust_alloc` absent) | `25` C-ABI symbols (`17` canonical + `8` aliases) | ZERO ALLOC VERIFIED |
+| `stylo` (`v0.2.1`) | `darksnail_tracker_rs` (`darksnail_tracker.h`) | 0 (`malloc`, `calloc`, `realloc`, `HeapAlloc` absent) | `15` C-ABI symbols (`tracker_step_frame`) | ZERO ALLOC VERIFIED |
+| `toposnail` (`v0.2.1`) | `toposnail_rs` (`toposnail.h`) | 0 (`malloc`, `calloc`, `realloc`, `HeapAlloc` absent) | `13` C-ABI symbols (`toposnail_step_iter`) | ZERO ALLOC VERIFIED |
+| `robosnail` (`v0.1.1`) | `robosnail_rs` (`robosnail.h`) | 0 (`malloc`, `calloc`, `realloc`, `HeapAlloc` absent) | `11` C-ABI symbols (`robosnail_process_cable_glare`) | ZERO ALLOC VERIFIED |
+| `lob-triad` (`v0.1.1`) | `lob_triad_rs` (`lob_triad.h`) | 0 (`malloc`, `calloc`, `realloc`, `HeapAlloc` absent) | `10` C-ABI symbols (`lob_arena_process_tick`) | ZERO ALLOC VERIFIED |
+| `quakesnail` (`v0.1.1`) | `quakesnail_rs` (`quakesnail.h`) | 0 (`malloc`, `calloc`, `realloc`, `HeapAlloc` absent) | `12` C-ABI symbols (`quakesnail_process_station_waveform`) | ZERO ALLOC VERIFIED |
+| `astrosnail` (`v0.2.1`) | `astrosnail_rs` (`astrosnail_core.h`) | 0 (`malloc`, `calloc`, `realloc`, `HeapAlloc` absent) | `18` C-ABI symbols (`astrosnail_step_frame`, `10k`-iter audit) | ZERO ALLOC VERIFIED |
+| `cellsnail` (`v0.3.1`) | `cellsnail_rs` (`cellsnail_rs.h`) | 0 (`malloc`, `calloc`, `realloc`, `HeapAlloc` absent) | `34` C-ABI symbols (`morse_gate_genomic_f32`) | ZERO ALLOC VERIFIED |
+| `netsnail` (`v0.2.1`) | `netsnail_rs` (`net_twin.h`, `PE32+` & `WASM32`) | 0 (`malloc`, `calloc`, `realloc`, `HeapAlloc`, `__rust_alloc` absent) | `26` C-ABI / `27` WASM32 entry points | ZERO ALLOC VERIFIED |
+| `fortchuck` (`v0.2.2`) | `libfortchuck` (`fortchuck.h`, `8/8` F2018 objs) | 0 heap / pack / IO symbols (`nm -u` verified) | `8` C-ABI symbols (`96B`/`88B` ABI structs, `16`-thread OpenMP) | ZERO ALLOC VERIFIED |
+| `earthsnail` (`v0.1.0`) | `earthsnail` (`33` C-ABI / `36` WASM `+simd128`) | `0` external runtime crates (`5/6` `#![forbid(unsafe_code)]`) | `33` C-ABI / `36` WASM32 (`ScratchWorkspace`, Miri `0` UB) | MIRI 0-UB VERIFIED |
 
 All stepping loops operate exclusively on pointers to pre-allocated static arenas or stack registers, guaranteeing deterministic Worst-Case Execution Time (WCET) free from heap fragmentation, lock contention, or garbage collection jitter.
 
@@ -282,51 +292,59 @@ All stepping loops operate exclusively on pointers to pre-allocated static arena
 | `projectdarksnail` Gemma 4 Sparse | `v4_triad@5`: `29.85 F1` (`0.0%` unshielded needle) | `darksnail@5`: `49.27 F1` (`98.70%` of dense, `100.0%` needle) | `+19.43 F1` at `r = 5` (`p = 0.0001`, `118W/22L/60T`, `< 35%` KV budget) | `darksnail_bridge_aware_r5_summary.json` |
 | `projectdarksnail` ARC-AGI-3 | Random Legal (`2 / 183` levels) & Unshielded Greedy (`1 / 183`) | `63 / 183` levels (`34.43%`, offline CPU & live `gemma-4-31B-it` GPU) | `25 / 25` games entered (`100%`), `4 / 25` full wins, `19.9237%` RHAE | `darksnail_arc3_evaluation_summary.json` |
 | `triad-core` (`v0.1.1`) 6-Vertical Kernel | Vectorized NumPy reference operators | 6/6 verticals passing in `894,912 B` (`24`-partition) static arena; `22.63x` geomean SIMD speedup | `0` track swaps, `0.000e+00` Cayley drift, `0.0280%` (`0.02797%`) 50M-ref BCM2712 cache-sim LLd miss | `triad_core_audit_summary.json` |
-| `stylo` EO/IR & 6-DOF GNC | Kalman/IoU (`77` swaps) & neural RPO policies | `9,406 FPS` Rust SIMD (`0` swaps); `0.04956 m` terminal miss | `0` neural weights, `0.0155 m/s` soft-docking contact speed | `stylo_6dof_gnc_summary.json` |
-| `robosnail` Manipulation | Specular floor glare failure & actuator wear drift | `1.0000` (`100%`) 2mm cable spike recovery; `0.000e+00` rotor drift | Exact `SO(16)` online Cayley TTT & unilateral contact-chain sheaf | `robosnail_evaluation_summary.json` |
-| `lob-triad` L3 Order Book | Spoof-polluted `OFI_raw = -20,000` & `10k` ticks/s target | `135,985` ticks/s (`254 KB` arena); `OFI_purified = +19,800` | `100%` (`502/502`) glitch rejection, `100%` (`204/204`) sweep detection | `lob_triad_evaluation_summary.json` |
-| `toposnail` 3D Bionic CAD | Isotropic SIMP checkerboard & trapped `beta_2` voids | `0` trapped cavities (`b_2 = 0`), `86.6%` compliance reduction | Blind `.STL`/`.OBJ` mesh-to-bionic streaming (`< 35 MB` RAM) | `stellarator_bionic_coupling_summary.json` |
-| `quakesnail` Live 3D EEW | Legacy GlobalQuake (`41.34 km` error, `countFelt` heuristics) | `0.0012 km` 3D error (`94.6%`–`96.8%` Mode B RMSE reduction) | `0` false glitch triggers on `10,000` spikes, `0` "people felt" counters | `quakesnail_evaluation_summary.json` |
-| `g3vm` Utah FORGE & Lunar | Straight ray (`0.1506 km` FORGE, `0.5059 km` Lunar ISRU) | Blind 3D LET (`0.0243 km` FORGE, `0.0215 km` Lunar ISRU) | `83.86%` & `95.75%` RMSE reduction (`0.0` smearing, `< 96 KB` heap) | `g3vm_v070_let_benchmark_summary.json` |
-| `bmhd` 3D Stellarator MHD | Axisymmetric/diffusive smoothers across stepped interfaces | Exact Flow-MRxMHD Bernoulli jump (`0.00e+0` interior Lorentz error) | `15/15` Mode B wins across `W7-X`, `HSX`, `NCSX`, `ITER`, & `MAST` | `bmhd_stylo_bridge_summary.json` |
-| `oatse` Ocean Acoustics | Isotropic kriging washout across thermoclines & seabed targets | `100%` proud/buried seabed spike recovery (`< 1.60 MB` active heap) | Quarantines `M_2` internal tides while isolating moving UUVs | `oatse_evaluation_summary.json` |
-| `astrosnail` Sky Survey | Sigma-clip (`10k/10k` false glints) & `PatchAvgKalmanIoU` | `5/5` (`100%`) blind Kepler `SAP_QUALITY` cosmic-ray match; `27/27` wins | `1,088.3 FPS` mean throughput; `0.000e+00` 2MASS Galactic Center phase drift | `real_astronomical_smoke_test.json` |
-| `cellsnail` 1D Genomic CNV | Sliding-window smoothers & `HMMcopy` (`F_edge = 0.369`) | `0` spurious ERCC pairs (`GSE118767`); `F_edge = 0.971` focal amplicons | Boundary-pinned 1D chromosomal CNV detection (`GSE148673`, `GSE57872`) | `cellsnail_evaluation_summary.json` |
-| `netsnail` 128 Hz Netcode & Anti-DMA | `Naive30Hz_250msRewind` (`100%` behind-wall deaths, `80,355` DMA leak bits) | `0.0%` behind-wall deaths (`50/50` cutoffs), `0` DMA leak bits, `17.01 us` 32-tick reconcile | `0-ULP` `x86_64 == Scalar == WASM32 +simd128` (`160k` player-ticks), `92.61 B` mean / `1,008 B` 64p MTU | `netsnail_evaluation_summary.json` |
+| `stylo` (`v0.2.1`) EO/IR & 6-DOF GNC | Kalman/IoU (`77` swaps) & neural RPO policies | `9,406 FPS` Rust SIMD (`0` swaps); `0.04956 m` terminal miss | `0` neural weights, `0.0155 m/s` soft-docking, `44` tests (`16` Rs + `28` py) | `stylo_6dof_gnc_summary.json` |
+| `robosnail` (`v0.1.1`) Manipulation | Specular floor glare failure & actuator wear drift | `1.0000` (`100%`) 2mm cable spike recovery; `0.000e+00` rotor drift | Exact `SO(16)` online Cayley TTT, `12` tests (`6` Rs + `6` py) | `robosnail_evaluation_summary.json` |
+| `lob-triad` (`v0.1.1`) L3 Order Book | Spoof-polluted `OFI_raw = -20,000` & `10k` ticks/s target | `135,985` ticks/s (`255 KB` arena); `OFI_purified = +19,800` | `100%` (`502/502`) glitch rejection, `24` tests (`11` Rs + `13` py) | `lob_triad_evaluation_summary.json` |
+| `toposnail` (`v0.2.1`) 3D Bionic CAD | Isotropic SIMP checkerboard & trapped `beta_2` voids | `0` trapped cavities (`b_2 = 0`), `86.6%` compliance reduction | Blind `.STL`/`.OBJ` streaming (`< 35 MB` RAM), `82` tests (`8` Rs + `74` py) | `stellarator_bionic_coupling_summary.json` |
+| `quakesnail` (`v0.1.1`) Live 3D EEW | Legacy GlobalQuake (`41.34 km` error, `countFelt` heuristics) | `0.0012 km` 3D error (`94.6%`–`96.8%` Mode B RMSE reduction) | `0` false glitch triggers on `10,000` spikes, `317` tests (`10` Rs + `307` py) | `quakesnail_evaluation_summary.json` |
+| `g3vm` (`v0.7.0`) Utah FORGE & Lunar | Straight ray (`0.1506 km` FORGE, `0.5059 km` Lunar ISRU) | Blind 3D LET (`0.0243 km` FORGE, `0.0215 km` Lunar ISRU) | `83.86%` & `95.75%` RMSE reduction (`42.7–97.1 KB` LET heap), `27` pytest | `g3vm_v070_let_benchmark_summary.json` |
+| `bmhd` (`v0.4.0`) 3D Stellarator MHD | Axisymmetric/diffusive smoothers across stepped interfaces | Exact Flow-MRxMHD Bernoulli jump (`0.00e+0` interior Lorentz error) | `15/15` Mode B wins across `W7-X`, `HSX`, `NCSX`, `ITER`, `MAST`, `67` pytest | `bmhd_stylo_bridge_summary.json` |
+| `oatse` (`v0.2.1`) Ocean Acoustics | Isotropic kriging washout across thermoclines & seabed targets | `100%` proud/buried seabed spike recovery (`1.30–1.60 MB` active heap) | Quarantines `M_2` internal tides while isolating moving UUVs, `25` pytest | `oatse_evaluation_summary.json` |
+| `astrosnail` (`v0.2.1`) Sky Survey | Sigma-clip (`10k/10k` false glints) & `PatchAvgKalmanIoU` | `5/5` (`100%`) blind Kepler `SAP_QUALITY` cosmic-ray match; `27/27` wins | `1,088.3 FPS` throughput; `0.000e+00` phase drift, `763` tests (`14` Rs + `749` py) | `real_astronomical_smoke_test.json` |
+| `cellsnail` (`v0.3.1`) 1D Genomic CNV | Sliding-window smoothers & `HMMcopy` (`F_edge = 0.369`) | `0` spurious ERCC pairs (`GSE118767`); `F_edge = 0.971` focal amplicons | Boundary-pinned 1D CNV (`GSE148673`, `GSE57872`), `599` tests (`22` Rs + `577` py) | `cellsnail_evaluation_summary.json` |
+| `netsnail` (`v0.2.1`) 128 Hz Netcode | `Naive30Hz_250msRewind` (`100%` behind-wall deaths, `80,355` DMA leak bits) | `0.0%` behind-wall deaths (`50/50`), `0` DMA leak bits, `17.01 us` reconcile | `0-ULP` `x86_64 == Scalar == WASM32 +simd128`, `40` tests (`13` Rs + `27` py) | `netsnail_evaluation_summary.json` |
+| `fortchuck` (`v0.2.2`) Box/Simplex × Multi-Stiefel | Heap-allocating constrained quasi-Newton solvers | `100%` solve rate (`40`-seed / `3,520`-run blind benchmark), caller-supplied `work`/`iwork` (`0` heap/pack/IO via `nm -u`) | `8` C-ABI (`fortchuck.h`), `16`-thread OpenMP, `58` pytest + F2018, `2,074` LOC Lean 4 | `fortchuck/formalization/Fortchuck.lean` |
+| `earthsnail` (`v0.1.0`) Pure-Rust Seismology | ObsPy (`195.60 MiB` cold RSS, Python/C dependency stack) | `ScratchWorkspace` (`3.68 MiB` cold RSS, `0` external runtime crates) | `53.2x` lower RSS, `33` C / `36` WASM (`+simd128`), `113` tests, Miri `0` UB | `earthsnail` (`5`-gate CI) |
 
 ---
 
 ## 7. Deliverables Index
 
-### Machine-Checked Formal Proofs (Lean 4, `0 sorry`, `0` custom axioms)
-- `darksnail/formalization/OcclusionTriad.lean` & `darksnail/formalization/BlockBridge.lean`
-- `triad-core/formalization/TriadCore.lean` (`1,198` LOC, Theorems `2.1`–`2.11`, `0 sorry`)
-- `stylo/formalization/OcclusionTriad.lean`
-- `robosnail/formalization/OcclusionTriad.lean`
-- `lob-triad/formalization/OcclusionTriad.lean`
-- `toposnail/formalization/OcclusionTriad.lean`
-- `quakesnail/formalization/OcclusionTriad.lean`
-- `g3vm/formalization/OcclusionTriad.lean`
-- `bmhd/formalization/OcclusionTriad.lean`
-- `oatse/formalization/OcclusionTriad.lean`
-- `astrosnail/formalization/OcclusionTriad.lean`
-- `cellsnail/formalization/OcclusionTriad.lean`
-- `netsnail/formalization/NetSnail.lean` (`421` LOC, `16` theorems across `6` families)
+### Machine-Checked Formal Proofs (`14 / 15` Repos, Lean 4 `v4.34.0-rc2`, `0 sorry`, Standard Axioms Only)
+- `darksnail/formalization/OcclusionTriad.lean` (`999` LOC, `26` theorems) & `darksnail/formalization/BlockBridge.lean` (`289` LOC, `24` theorems)
+- `triad-core/formalization/TriadCore.lean` (`1,198` LOC, `45` theorems, Theorems `2.1`–`2.11`)
+- `stylo/formalization/OcclusionTriad.lean` (`836` LOC, `32` theorems, exact `TrackerStateArena` parity)
+- `robosnail/formalization/OcclusionTriad.lean` (`833` LOC, `32` theorems, exact `RoboSnailArena` parity)
+- `lob-triad/formalization/OcclusionTriad.lean` (`1,006` LOC, `26` theorems)
+- `toposnail/formalization/OcclusionTriad.lean` (`832` LOC, `32` theorems, exact `TopoStateArena` parity)
+- `quakesnail/formalization/OcclusionTriad.lean` (`902` LOC, `24` theorems)
+- `g3vm/formalization/OcclusionTriad.lean` (`822` LOC, `32` theorems)
+- `bmhd/formalization/OcclusionTriad.lean` (`1,006` LOC, `26` theorems)
+- `oatse/formalization/OcclusionTriad.lean` (`816` LOC, `32` theorems)
+- `astrosnail/formalization/OcclusionTriad.lean` (`697` LOC, `25` theorems)
+- `cellsnail/formalization/OcclusionTriad.lean` (`1,367` LOC, `43` theorems)
+- `netsnail/formalization/NetSnail.lean` (`421` LOC, `16` theorems, exact `NetTwinArena` parity)
+- `fortchuck/formalization/Fortchuck.lean` (`2,074` LOC, `15` headline theorems)
+- *(Note: `earthsnail` `v0.1.0` is pure Rust with `0` external runtime crates and `5/6` `#![forbid(unsafe_code)]`, verified via its 5-gate Miri `0` UB / proptest / `0-ULP` lockstep stack rather than Lean 4.)*
 
-### Portable Zero-Install WebGL2 Studios
-Self-contained single-file browser workstations (`0` external CDN dependencies):
-- `triad-core/studio/triad_core_studio.html`: Offline HTML5 3D Canvas & Telemetry Studio (`894,912 B` 24-partition typed-array arena, 6 verticals, live theorem & 50M-ref BCM2712 cache-sim telemetry)
-- `stylo/studio/darksnail_tracker_studio.html`: 240 Hz MIL-STD-3009 4-quad EO/IR tracker and 6-DOF intercept HUD
-- `robosnail/studio/robosnail_portable_studio.html`: 60 Hz 3D kinematic contact-chain sheaf and 2mm cable glare filter
-- `lob-triad/studio/lob_triad_portable_studio.html`: Level-3 limit order book reconstruction and purified OFI studio
-- `toposnail/studio/toposnail_portable_studio.html`: Interactive 3D CAD-to-bionic topology optimization workstation
-- `quakesnail/studio/quakesnail_portable_studio.html`: 3D Earth globe, Wadati-Benioff cutaway, and live P/S ShakeMap HUD
-- `g3vm/studio/g3vm_portable_studio.html`: Global 3D spherical Earth crust-to-core bent ray paths (`P`, `S`, `PmP`, `PcP`, `PKIKP`)
-- `bmhd/studio/bmhd_portable_studio.html`: 3D non-symmetric stellarator flux surfaces, Poincaré maps, and MRxMHD solver
-- `oatse/studio/oatse_portable_studio.html`: 3D/4D SOFAR channel ray-fan, thermocline, and SAS seabed impedance studio
-- `astrosnail/studio/astrosnail_portable_studio.html`: Time-domain light-curve triage, crowded-field astrometry, and 3D cosmic-web studio
-- `cellsnail/studio/cellsnail_portable_studio.html`: Synchronized chromosomal CNV and single-cell genomic workstation
-- `netsnail/studio/netsnail_portable_studio.html`: 128 Hz 4-pane WebGL2 + live WASM32 `+simd128` tactical netcode, behind-cover cutoff, and PCIe DMA inspector studio
+### Portable Zero-Install Browser Studios (`6` WebGL2 & `8` HTML5 Canvas)
+Self-contained single-file browser workstations (`0` external CDN dependencies; `fortchuck` is a Fortran 2018 / C99 / Python solver with no HTML studio):
+- **WebGL2 Studios (`getContext('webgl2')`, 6)**:
+  - `robosnail/studio/robosnail_portable_studio.html`: 60 Hz WebGL2 3D kinematic contact-chain sheaf and 2mm cable glare filter
+  - `lob-triad/studio/lob_triad_portable_studio.html`: WebGL2 Level-3 limit order book reconstruction and purified OFI studio
+  - `quakesnail/studio/quakesnail_portable_studio.html`: WebGL2 3D Earth globe, Wadati-Benioff cutaway, and live P/S ShakeMap HUD
+  - `cellsnail/studio/cellsnail_portable_studio.html`: WebGL2 synchronized chromosomal CNV and single-cell genomic workstation
+  - `netsnail/studio/netsnail_portable_studio.html`: 128 Hz 4-pane WebGL2 + live WASM32 `+simd128` tactical netcode, behind-cover cutoff, and PCIe DMA inspector studio
+  - `earthsnail/studio/earthsnail_portable_studio.html`: WebGL2 + WASM32 (`+simd128`) seismological waveform & spectral workstation
+- **HTML5 2D/3D Canvas Studios (`getContext('2d')`, 8)**:
+  - `darksnail/studio/darksnail_portable_studio.html`: Offline HTML5 Canvas interactive sparse-attention & ARC-AGI studio
+  - `triad-core/studio/triad_core_studio.html`: Offline HTML5 3D Canvas & Telemetry Studio (`894,912 B` 24-partition typed-array arena, 6 verticals, live theorem & 50M-ref BCM2712 cache-sim telemetry)
+  - `stylo/studio/darksnail_tracker_studio.html`: 240 Hz HTML5 Canvas MIL-STD-3009 4-quad EO/IR tracker and 6-DOF intercept HUD
+  - `toposnail/studio/toposnail_portable_studio.html`: Interactive HTML5 3D Canvas CAD-to-bionic topology optimization workstation
+  - `g3vm/studio/g3vm_portable_studio.html`: HTML5 3D Canvas global spherical Earth crust-to-core bent ray paths (`P`, `S`, `PmP`, `PcP`, `PKIKP`)
+  - `bmhd/studio/bmhd_portable_studio.html`: HTML5 3D Canvas non-symmetric stellarator flux surfaces, Poincaré maps, and MRxMHD solver
+  - `oatse/studio/oatse_portable_studio.html`: HTML5 3D Canvas SOFAR channel ray-fan, thermocline, and SAS seabed impedance studio
+  - `astrosnail/studio/astrosnail_portable_studio.html`: HTML5 3D Canvas time-domain light-curve triage, crowded-field astrometry, and 3D cosmic-web studio
 
 ### Colab GPU Notebooks
 Self-contained `.ipynb` notebooks in `darksnail/notebooks/` for reproducible remote GPU execution:
