@@ -28,7 +28,7 @@ import math
 from pathlib import Path
 import sys
 import time
-from typing import Any, Dict, List, Set, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 import numpy as np
 
@@ -40,6 +40,7 @@ from arc_agi import Arcade, OperationMode
 from arcengine import GameAction, GameState
 
 from darksnail.arc3 import DarkSnailArc3Agent, _frame_to_2d_numpy
+from darksnail.arc3_system2 import Arc3System2Bridge
 
 
 def run_random_legal_episode(env: Any, max_actions: int = 400, seed: int = 0) -> Dict[str, Any]:
@@ -267,6 +268,75 @@ def compute_paired_stats(a_vals: Sequence[float], b_vals: Sequence[float], seed:
     }
 
 
+def resolve_torch_dtype(dtype_name: str) -> Any:
+    """Maps CLI dtype string to torch dtype (or `'auto'`)."""
+    import torch
+
+    name = str(dtype_name).strip().lower()
+    if name == "auto":
+        return "auto"
+    if name in ("bf16", "bfloat16"):
+        return torch.bfloat16
+    if name in ("fp16", "float16"):
+        return torch.float16
+    if name in ("fp32", "float32"):
+        return torch.float32
+    raise ValueError(f"Unsupported --gemma4-dtype: {dtype_name}")
+
+
+def load_gemma4_system2_bundle(
+    model_id: str,
+    dtype_name: str = "bfloat16",
+    system2_mode: str = "multimodal",
+) -> Tuple[Any, Any, Optional[Any]]:
+    """
+    Loads `(model, tokenizer, processor)` for Gemma 4 System-2 deliberation.
+    Uses `AutoProcessor` + multimodal conditional generation when `system2_mode == 'multimodal'`,
+    falling back gracefully to `AutoTokenizer` + `AutoModelForCausalLM` when needed.
+    """
+    import transformers
+
+    torch_dtype = resolve_torch_dtype(dtype_name)
+    processor: Optional[Any] = None
+    tokenizer: Any = None
+    model: Any = None
+
+    if system2_mode == "multimodal" and hasattr(transformers, "AutoProcessor"):
+        try:
+            processor = transformers.AutoProcessor.from_pretrained(model_id)
+            tokenizer = getattr(processor, "tokenizer", None)
+        except Exception:
+            processor = None
+
+    if tokenizer is None:
+        tokenizer = transformers.AutoTokenizer.from_pretrained(model_id)
+
+    load_kwargs: Dict[str, Any] = {"device_map": "auto"}
+    if torch_dtype != "auto":
+        load_kwargs["torch_dtype"] = torch_dtype
+
+    if system2_mode == "multimodal":
+        for cls_name in (
+            "Gemma4ForConditionalGeneration",
+            "AutoModelForImageTextToText",
+            "AutoModelForCausalLM",
+        ):
+            model_cls = getattr(transformers, cls_name, None)
+            if model_cls is None:
+                continue
+            try:
+                model = model_cls.from_pretrained(model_id, **load_kwargs)
+                break
+            except Exception:
+                model = None
+
+    if model is None:
+        model = transformers.AutoModelForCausalLM.from_pretrained(model_id, **load_kwargs)
+
+    model.eval()
+    return model, tokenizer, processor
+
+
 def evaluate_condition(
     condition_name: str,
     env_dir: Path,
@@ -275,6 +345,9 @@ def evaluate_condition(
     seed: int,
     lh_model: Any | None = None,
     tokenizer: Any | None = None,
+    processor: Any | None = None,
+    system2_mode: str = "symbolic_offline",
+    hook_layer: int = 29,
 ) -> Dict[str, Any]:
     arc = Arcade(operation_mode=OperationMode.OFFLINE, environments_dir=str(env_dir))
     scorecard_id = arc.create_scorecard()
@@ -290,8 +363,26 @@ def evaluate_condition(
             res = run_unshielded_greedy_episode(env, max_actions=max_actions, seed=seed + idx)
         elif condition_name == "darksnail_v2_arc3":
             agent = DarkSnailArc3Agent(max_actions=max_actions, seed=seed)
-            if lh_model is not None:
-                agent.attach_gemma4_system2(lh_model, tokenizer=tokenizer, hook_layer=29)
+            if lh_model is not None and system2_mode != "symbolic_offline":
+                try:
+                    agent.attach_gemma4_system2(
+                        lh_model,
+                        tokenizer=tokenizer,
+                        processor=processor,
+                        hook_layer=hook_layer,
+                        system2_mode=system2_mode,
+                    )
+                except TypeError:
+                    agent.attach_gemma4_system2(lh_model, tokenizer=tokenizer, hook_layer=hook_layer)
+                if getattr(agent, "system2_bridge", None) is None:
+                    agent.system2_bridge = Arc3System2Bridge(
+                        lh_model=lh_model,
+                        tokenizer=tokenizer,
+                        processor=processor,
+                        hook_layer=hook_layer,
+                        system2_mode=system2_mode,
+                        seed=seed,
+                    )
             res = agent.play_game(env, max_actions=max_actions)
         else:
             raise ValueError(f"Unknown condition: {condition_name}")
@@ -358,7 +449,7 @@ PUBLIC_25_GAME_IDS: List[str] = [
 ]
 
 
-def main() -> None:
+def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Evaluate DarkSnail V2 on 25 ARC-AGI-3 offline games.")
     parser.add_argument(
         "--env-dir",
@@ -398,7 +489,60 @@ def main() -> None:
         default=None,
         help="Specific game IDs to evaluate (default: all discovered games).",
     )
-    args = parser.parse_args()
+    parser.add_argument(
+        "--gemma4-model",
+        type=str,
+        default=None,
+        help="Optional HuggingFace model ID or local path for Gemma 4 System-2 (e.g. google/gemma-4-31B-it).",
+    )
+    parser.add_argument(
+        "--system2-mode",
+        type=str,
+        default=None,
+        choices=["symbolic_offline", "multimodal", "text_only"],
+        help="System-2 deliberation mode (default: 'multimodal' if --gemma4-model is set, else 'symbolic_offline').",
+    )
+    parser.add_argument(
+        "--gemma4-dtype",
+        type=str,
+        default="bfloat16",
+        choices=["bfloat16", "float16", "float32", "auto"],
+        help="Weight dtype for Gemma 4 System-2 model loading (default: bfloat16).",
+    )
+    parser.add_argument(
+        "--hook-layer",
+        type=int,
+        default=29,
+        help="Decoder layer index for Gemma 4 Callosal shell hook (default: 29).",
+    )
+    return parser
+
+
+def resolve_system2_mode(args: argparse.Namespace) -> str:
+    if getattr(args, "system2_mode", None) is not None:
+        return str(args.system2_mode)
+    return "multimodal" if getattr(args, "gemma4_model", None) else "symbolic_offline"
+
+
+def main(argv: Optional[Sequence[str]] = None) -> None:
+    parser = build_arg_parser()
+    args = parser.parse_args(argv)
+    effective_system2_mode = resolve_system2_mode(args)
+
+    lh_model: Any | None = None
+    tokenizer: Any | None = None
+    processor: Any | None = None
+    if args.gemma4_model and effective_system2_mode != "symbolic_offline":
+        print(
+            f"Loading Gemma 4 System-2 model '{args.gemma4_model}' "
+            f"(mode={effective_system2_mode}, dtype={args.gemma4_dtype})...",
+            flush=True,
+        )
+        lh_model, tokenizer, processor = load_gemma4_system2_bundle(
+            args.gemma4_model,
+            dtype_name=args.gemma4_dtype,
+            system2_mode=effective_system2_mode,
+        )
 
     env_dir = Path(args.env_dir)
     probe_arc = Arcade(operation_mode=OperationMode.OFFLINE, environments_dir=str(env_dir))
@@ -422,9 +566,18 @@ def main() -> None:
     results_by_cond: Dict[str, Dict[str, Any]] = existing_summary.get("conditions", {})
 
     for cond in conditions:
-        print(f"\n=== Evaluating Condition: {cond} (max_actions={args.max_actions}) ===", flush=True)
+        print(f"\n=== Evaluating Condition: {cond} (max_actions={args.max_actions}, system2_mode={effective_system2_mode}) ===", flush=True)
         cond_res = evaluate_condition(
-            cond, env_dir=env_dir, game_ids=game_ids, max_actions=args.max_actions, seed=args.seed
+            cond,
+            env_dir=env_dir,
+            game_ids=game_ids,
+            max_actions=args.max_actions,
+            seed=args.seed,
+            lh_model=lh_model if cond == "darksnail_v2_arc3" else None,
+            tokenizer=tokenizer if cond == "darksnail_v2_arc3" else None,
+            processor=processor if cond == "darksnail_v2_arc3" else None,
+            system2_mode=effective_system2_mode if cond == "darksnail_v2_arc3" else "symbolic_offline",
+            hook_layer=args.hook_layer,
         )
         if cond in existing_summary.get("conditions", {}) and len(game_ids) < len(all_game_ids):
             prev_games = {g["game_id"].split("-")[0]: g for g in existing_summary["conditions"][cond].get("per_game", [])}
@@ -479,6 +632,9 @@ def main() -> None:
         "benchmark": "ARC-AGI-3 Public Offline Suite (25 Games, 183 Levels)",
         "max_actions_per_game": args.max_actions,
         "seed": args.seed,
+        "system2_mode": effective_system2_mode,
+        "gemma4_model": args.gemma4_model,
+        "gemma4_dtype": args.gemma4_dtype if args.gemma4_model else None,
         "conditions": results_by_cond,
         "paired_statistics": paired_stats,
     }

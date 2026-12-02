@@ -17,12 +17,13 @@ pub extern "C" fn rust_eh_personality() {}
 extern crate std;
 
 pub const MAX_B: usize = 1;
-pub const MAX_H: usize = 16;
-pub const MAX_NB: usize = 64;
+pub const MAX_H: usize = 8;
+pub const MAX_NB: usize = 128;
 pub const MAX_RB: usize = 128;
-pub const MAX_S: usize = MAX_NB * MAX_RB; // 8192
+pub const MAX_S: usize = MAX_NB * MAX_RB; // 16384
 pub const MAX_COUNT: usize = 64;
 pub const MAD_SAMPLES: usize = 256;
+pub const MAD_GAUSS_SCALE: f32 = 1.4826;
 pub const KNOPE_DIM: usize = 384;
 pub const MAX_SHIELD_TOKENS: usize = 96;
 
@@ -82,11 +83,40 @@ impl SparseRouteArena {
             s_tok: [0.0; MAX_B * MAX_H * MAX_S],
             mad_scratchpad: [0.0; MAD_SAMPLES],
             mad_val: 0.0,
-            mad_floor: 0.0,
+            mad_floor: 1e-6,
             shield_tokens: [0; MAX_SHIELD_TOKENS],
             shield_count: 0,
             _pad: [0; 28],
         }
+    }
+
+    /// Runs the 3-point Discrete Morse strict extremum gate `(v_t - v_{t-1})(v_t - v_{t+1}) > 0`
+    /// with active MAD floor z-scoring in-place on `self.s_tok` for `head_idx`, populating
+    /// `self.mad_scratchpad`, `self.mad_val`, and `self.mad_floor`.
+    pub fn apply_morse_mad_gate(
+        &mut self,
+        head_idx: usize,
+        s: usize,
+        mad_floor: f32,
+        z_threshold: f32,
+    ) -> (f32, f32) {
+        if head_idx >= MAX_H || s == 0 || s > MAX_S {
+            return (0.0, 0.0);
+        }
+        let start = head_idx * MAX_S;
+        let slice = &mut self.s_tok[start..(start + s)];
+        let (median, mad) = compute_strided_stack_mad_256(slice, &mut self.mad_scratchpad);
+        let floor_eff = if mad_floor > 0.0 && mad_floor.is_finite() {
+            mad_floor
+        } else {
+            1e-6_f32
+        };
+        let sigma_mad = MAD_GAUSS_SCALE * mad;
+        let denom = if sigma_mad > floor_eff { sigma_mad } else { floor_eff };
+        self.mad_val = mad;
+        self.mad_floor = denom;
+        morse_mad_gate_inplace_slice(slice, median, denom, z_threshold);
+        (median, mad)
     }
 }
 
@@ -376,6 +406,146 @@ pub fn compute_strided_stack_mad_256(
     (median, mad)
 }
 
+/// Zero-allocation in-place 3-point Discrete Morse strict extremum gate with MAD z-score.
+///
+/// For each interior position `t in 1..(s - 1)`:
+///   `d_minus = v[t] - v[t - 1]`, `d_plus = v[t] - v[t + 1]`
+///   `morse_prod = d_minus * d_plus`
+/// Passes strictly isolated positive peaks (`morse_prod > 0.0 && d_minus > 0.0`)
+/// whose MAD z-score `(v[t] - median) / denom > z_threshold`.
+/// Monotone ramps and step functions satisfy `morse_prod <= 0.0` everywhere, yielding
+/// identically `0.0` gated output (0 MAD residual).
+#[inline]
+pub fn morse_mad_gate_inplace_slice(
+    buf: &mut [f32],
+    median: f32,
+    denom: f32,
+    z_threshold: f32,
+) {
+    let s = buf.len();
+    if s == 0 {
+        return;
+    }
+    if s < 3 {
+        for item in buf.iter_mut() {
+            *item = 0.0;
+        }
+        return;
+    }
+    let mut v_prev = buf[0];
+    let mut v_curr = buf[1];
+    buf[0] = 0.0;
+    for t in 1..(s - 1) {
+        let v_next = buf[t + 1];
+        let d_minus = v_curr - v_prev;
+        let d_plus = v_curr - v_next;
+        let morse_prod = d_minus * d_plus;
+        let z = (v_curr - median) / denom;
+        if morse_prod > 0.0 && d_minus > 0.0 && z > z_threshold {
+            buf[t] = z;
+        } else {
+            buf[t] = 0.0;
+        }
+        v_prev = v_curr;
+        v_curr = v_next;
+    }
+    buf[s - 1] = 0.0;
+}
+
+/// C-ABI 3-point Discrete Morse strict extremum gate + 256-sample strided stack MAD z-score.
+///
+/// Supports both out-of-place (`signal != out_gated`) and in-place (`signal == out_gated`) execution
+/// with zero heap allocations and zero extra stack signal buffer.
+///
+/// # Safety
+/// `signal` and `out_gated` must point to valid buffers of at least `s` floats.
+/// Optional pointers (`out_mask`, `scratchpad`, `out_median`, `out_mad`) may be null; when non-null,
+/// they must point to valid buffers of size `s` bytes, `MAD_SAMPLES` floats, 1 float, and 1 float.
+#[no_mangle]
+pub unsafe extern "C" fn apply_morse_mad_gate_f32(
+    signal: *const f32,
+    s: i32,
+    mad_floor: f32,
+    z_threshold: f32,
+    out_gated: *mut f32,
+    out_mask: *mut u8,
+    scratchpad: *mut f32,
+    out_median: *mut f32,
+    out_mad: *mut f32,
+) -> f32 {
+    if s <= 0 || signal.is_null() || out_gated.is_null() {
+        return 0.0;
+    }
+    let s_usize = s as usize;
+
+    let mut stack_scratch = [0.0f32; MAD_SAMPLES];
+    let sig_slice = core::slice::from_raw_parts(signal, s_usize);
+    let (median, mad) = compute_strided_stack_mad_256(sig_slice, &mut stack_scratch);
+
+    if !scratchpad.is_null() {
+        core::ptr::copy_nonoverlapping(stack_scratch.as_ptr(), scratchpad, MAD_SAMPLES);
+    }
+    if !out_median.is_null() {
+        *out_median = median;
+    }
+    if !out_mad.is_null() {
+        *out_mad = mad;
+    }
+
+    let floor_eff = if mad_floor > 0.0 && mad_floor.is_finite() {
+        mad_floor
+    } else {
+        1e-6_f32
+    };
+    let sigma_mad = MAD_GAUSS_SCALE * mad;
+    let denom = if sigma_mad > floor_eff { sigma_mad } else { floor_eff };
+
+    if s_usize < 3 {
+        for t in 0..s_usize {
+            *out_gated.add(t) = 0.0;
+            if !out_mask.is_null() {
+                *out_mask.add(t) = 0;
+            }
+        }
+        return mad;
+    }
+
+    let mut v_prev = *signal.add(0);
+    let mut v_curr = *signal.add(1);
+    *out_gated.add(0) = 0.0;
+    if !out_mask.is_null() {
+        *out_mask.add(0) = 0;
+    }
+
+    for t in 1..(s_usize - 1) {
+        let v_next = *signal.add(t + 1);
+        let d_minus = v_curr - v_prev;
+        let d_plus = v_curr - v_next;
+        let morse_prod = d_minus * d_plus;
+        let z = (v_curr - median) / denom;
+        if morse_prod > 0.0 && d_minus > 0.0 && z > z_threshold {
+            *out_gated.add(t) = z;
+            if !out_mask.is_null() {
+                *out_mask.add(t) = 1;
+            }
+        } else {
+            *out_gated.add(t) = 0.0;
+            if !out_mask.is_null() {
+                *out_mask.add(t) = 0;
+            }
+        }
+        v_prev = v_curr;
+        v_curr = v_next;
+    }
+
+    *out_gated.add(s_usize - 1) = 0.0;
+    if !out_mask.is_null() {
+        *out_mask.add(s_usize - 1) = 0;
+    }
+
+    mad
+}
+
 /// Computes Beltrami salience ||k_nope,t ^ k_nope,t-1||_2 + lambda_QT max_{q in Q_tail} <q_nope,q, k_nope,t>
 /// on 384-D subspace and deterministic 256-sample strided stack MAD floor (0.000e+00 residual vs Python).
 ///
@@ -524,7 +694,6 @@ pub unsafe extern "C" fn apply_darksnail_block_bridge_i32(
     }
 
     let mut blk_sal = [0.0f32; MAX_NB];
-    let mut span_shield = [0.0f32; MAX_S];
 
     for b_i in 0..b_cnt {
         for h_i in 0..h_cnt {
@@ -533,6 +702,7 @@ pub unsafe extern "C" fn apply_darksnail_block_bridge_i32(
 
             // 1. Top-96 kernel_size=13 span shield (radius = 6) if shield_tokens_out is requested
             if !shield_tokens_out.is_null() {
+                let mut span_shield = [0.0f32; MAX_S];
                 for (t, item) in span_shield.iter_mut().take(s_cnt).enumerate() {
                     let start = t.saturating_sub(6);
                     let end = if t + 7 <= s_cnt { t + 7 } else { s_cnt };
@@ -885,14 +1055,14 @@ mod tests {
         let token_salience = [0.0f32; 16];
 
         unsafe {
-            // Verify nb = 65 gracefully returns -2 without panicking
+            // Verify nb = MAX_NB + 1 (129) gracefully returns -2 without panicking
             let ret_nb = apply_darksnail_block_bridge_i32(
                 lists.as_mut_ptr(),
                 counts.as_mut_ptr(),
                 16,
                 1,
                 1,
-                65, // nb > MAX_NB (64)
+                (MAX_NB + 1) as i32, // nb > MAX_NB (128)
                 128,
                 1000,
                 1,
@@ -901,7 +1071,7 @@ mod tests {
                 core::ptr::null_mut(),
                 0,
             );
-            assert_eq!(ret_nb, -2, "Expected -2 when nb=65 exceeds MAX_NB without panicking");
+            assert_eq!(ret_nb, -2, "Expected -2 when nb=MAX_NB+1 exceeds MAX_NB without panicking");
 
             // Verify s > MAX_S returns -2 without panicking
             let ret_s = apply_darksnail_block_bridge_i32(
@@ -939,5 +1109,175 @@ mod tests {
             );
             assert_eq!(ret_zero, -2, "Expected -2 when max_count <= 0");
         }
+    }
+
+    #[test]
+    fn test_max_s_16384_block_bridge_succeeds() {
+        let b = 1usize;
+        let h = 2usize;
+        let nb = MAX_NB; // 128
+        let rb = MAX_RB; // 128
+        let s = MAX_S; // 16384
+        let max_count = 32usize;
+        let local_blocks = 1usize;
+
+        let mut lists = std::vec![0i32; b * h * nb * max_count];
+        let mut counts = std::vec![0i32; b * h * nb];
+        let mut token_salience = std::vec![0.0f32; b * h * s];
+
+        for h_i in 0..h {
+            for q in 0..nb {
+                let c_idx = h_i * nb + q;
+                let l_offset = c_idx * max_count;
+                lists[l_offset] = 0;
+                let mut cnt = 1;
+                let int_end = q.saturating_sub(local_blocks);
+                if q > local_blocks + 2 && q < nb - 2 {
+                    lists[l_offset + cnt] = 2;
+                    cnt += 1;
+                }
+                for loc in int_end..=q {
+                    if loc != 0 {
+                        lists[l_offset + cnt] = loc as i32;
+                        cnt += 1;
+                    }
+                }
+                counts[c_idx] = cnt as i32;
+            }
+            for t in 0..s {
+                token_salience[h_i * s + t] = ((t * 13 + h_i * 7) % 101) as f32 / 10.0;
+            }
+            // Inject a clear needle spike inside block 10
+            token_salience[h_i * s + 10 * rb + 42] = 50.0;
+        }
+
+        let total_before: i32 = counts.iter().sum();
+        unsafe {
+            let ret = apply_darksnail_block_bridge_i32(
+                lists.as_mut_ptr(),
+                counts.as_mut_ptr(),
+                max_count as i32,
+                b as i32,
+                h as i32,
+                nb as i32,
+                rb as i32,
+                s as i32,
+                local_blocks as i32,
+                4,
+                token_salience.as_ptr(),
+                core::ptr::null_mut(),
+                0,
+            );
+            assert_eq!(ret, 0, "Expected ret=0 at full MAX_S=16384, MAX_NB=128");
+        }
+        let total_after: i32 = counts.iter().sum();
+        assert_eq!(total_before, total_after, "Total block count must be conserved");
+
+        // Verify block 10 was bridged into final query block NB - 1
+        for h_i in 0..h {
+            let qb = nb - 1;
+            let cnt = counts[h_i * nb + qb] as usize;
+            let l_offset = (h_i * nb + qb) * max_count;
+            let mut found_10 = false;
+            for i in 0..cnt {
+                if lists[l_offset + i] == 10 {
+                    found_10 = true;
+                }
+                if i > 0 {
+                    assert!(lists[l_offset + i] > lists[l_offset + i - 1]);
+                }
+            }
+            assert!(found_10, "Needle block 10 must be bridged into final block at S=16384");
+        }
+    }
+
+    #[test]
+    fn test_morse_mad_gate_rejects_ramps_and_steps_and_passes_peaks() {
+        let s = 1024usize;
+        // 1. Strictly increasing monotone ramp -> 0 gated output, 0 MAD on gated output
+        let mut ramp = std::vec![0.0f32; s];
+        for t in 0..s {
+            ramp[t] = (t as f32) * 0.25 + 1.0;
+        }
+        let mut gated = std::vec![1.0f32; s];
+        let mut mask = std::vec![1u8; s];
+        let mut out_med = 0.0f32;
+        let mut out_mad = 0.0f32;
+        unsafe {
+            apply_morse_mad_gate_f32(
+                ramp.as_ptr(),
+                s as i32,
+                1e-6,
+                0.0,
+                gated.as_mut_ptr(),
+                mask.as_mut_ptr(),
+                core::ptr::null_mut(),
+                &mut out_med,
+                &mut out_mad,
+            );
+        }
+        assert!(gated.iter().all(|&x| x == 0.0), "Monotone ramp must produce identically 0 gated output");
+        assert!(mask.iter().all(|&m| m == 0), "Monotone ramp must produce identically 0 mask");
+        let mut scratch = [0.0f32; MAD_SAMPLES];
+        let (_g_med, g_mad) = compute_strided_stack_mad_256(&gated, &mut scratch);
+        assert_eq!(g_mad, 0.0, "MAD of gated monotone ramp must be 0.0");
+
+        // 2. Monotone step function -> 0 gated output
+        let mut step = std::vec![0.0f32; s];
+        for t in (s / 2)..s {
+            step[t] = 10.0;
+        }
+        unsafe {
+            apply_morse_mad_gate_f32(
+                step.as_ptr(),
+                s as i32,
+                1e-6,
+                0.0,
+                gated.as_mut_ptr(),
+                mask.as_mut_ptr(),
+                core::ptr::null_mut(),
+                &mut out_med,
+                &mut out_mad,
+            );
+        }
+        assert!(gated.iter().all(|&x| x == 0.0), "Step function must produce identically 0 gated output");
+
+        // 3. Constant baseline + isolated needle spike -> active mad_floor prevents div-by-zero & passes exact peak
+        let mut spike = std::vec![2.0f32; s];
+        spike[333] = 7.0;
+        let floor = 0.5f32;
+        unsafe {
+            let mad = apply_morse_mad_gate_f32(
+                spike.as_ptr(),
+                s as i32,
+                floor,
+                0.0,
+                gated.as_mut_ptr(),
+                mask.as_mut_ptr(),
+                core::ptr::null_mut(),
+                &mut out_med,
+                &mut out_mad,
+            );
+            assert_eq!(mad, 0.0);
+        }
+        assert_eq!(mask[333], 1);
+        assert!((gated[333] - 10.0).abs() < 1e-6, "Expected (7 - 2) / 0.5 = 10.0, got {}", gated[333]);
+        for t in 0..s {
+            if t != 333 {
+                assert_eq!(gated[t], 0.0);
+                assert_eq!(mask[t], 0);
+            }
+        }
+
+        // 4. Arena method uses mad_floor cleanly
+        let mut arena = std::boxed::Box::new(SparseRouteArena::new());
+        for t in 0..s {
+            arena.s_tok[t] = spike[t];
+        }
+        let (med_a, mad_a) = arena.apply_morse_mad_gate(0, s, floor, 0.0);
+        assert_eq!(med_a, 2.0);
+        assert_eq!(mad_a, 0.0);
+        assert_eq!(arena.mad_floor, floor);
+        assert!((arena.s_tok[333] - 10.0).abs() < 1e-6);
     }
 }

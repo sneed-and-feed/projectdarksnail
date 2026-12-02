@@ -80,6 +80,28 @@ This module formalizes the core mathematical synthesis of **Project DarkSnail**
    Flow-MRxMHD Bernoulli interface jump law $\llbracket p + \frac{1}{2}(1 + M^2) B^2 \rrbracket = 0$
    with exact static Taylor-Hudson reduction at $M = 0$, and sub-Alfvénic PDE ellipticity paired
    with KAM Diophantine interface non-resonance.
+
+10. **Kuramoto–Sakaguchi `K = V` Frustration Identity (`kuramoto_kv_frustration_shift`,
+    `arXiv:2606.11585`, `arXiv:2606.18694`)**:
+    Exact trigonometric continuation coupling identity via `Real.sin_add`, symmetric/antisymmetric
+    torque decomposition under swap, and coherence energy symmetry/antisymmetry under phase lag $\delta$.
+
+11. **Petri-Net Incidence Kernel P/T-Invariant Orthogonality (`petri_invariant_orthogonality`,
+    `arXiv:2610.29725`)**:
+    Exact algebraic proof that every conserved P-invariant $w \in \ker(B^\top)$ is orthogonal to
+    every reachable transition displacement $B \sigma$ (preserving $\langle w, x \rangle$), and
+    every cyclic T-invariant $\sigma \in \ker(B)$ yields zero net state displacement $x + B \sigma = x$.
+
+12. **FPRM Contraction & Cauchy Halting Residual Bound (`fprm_contraction_cauchy_bound` &
+    `fprm_shellDist_cauchy_halting`, `arXiv:2606.18206`)**:
+    Exact geometric-series contraction and a posteriori fixed-point distance bound
+    $\|z_{k+1} - z^\ast\| \le \frac{q}{1 - q}\|z_{k+1} - z_k\|$ for $0 \le q < 1$, instantiated on
+    Euclidean shell space (`SlowFastTriadCascade` / `ZenoAmygdalaController`).
+
+13. **Discrete Morse Strict Extremum Affine Scale Invariance (`morse_extremum_affine_invariance` &
+    `morse_extremum_mad_zscore_invariance`)**:
+    Proving $(v_t - v_{t-1})(v_t - v_{t+1}) > 0$ is strictly invariant under any positive affine
+    transformation $a v + b$ ($a > 0$), grounding MAD z-score Morse gating.
 -/
 
 namespace Ultrametric.Analysis.OcclusionTriad
@@ -995,5 +1017,368 @@ theorem kam_sub_alfvenic_ellipticity_and_gap (ι M γ ν : ℝ) (n m : ℕ)
     (h : IsKAMInterfaceAdmissible ι M γ ν n m) :
     0 < 1 - M ^ 2 ∧ γ / ((m : ℝ) ^ ν) ≤ |ι - (n : ℝ) / (m : ℝ)| :=
   ⟨by linarith [h.1], h.2⟩
+
+/-! ### Theorem 10: Kuramoto–Sakaguchi `K = V` Frustration Shift Identity -/
+
+/-- Kuramoto–Sakaguchi frustrated pairwise coupling $\sin((\theta_u - \theta_t) + \delta)$
+for `K = V` toroidal self-attention (`arXiv:2606.11585`, `arXiv:2606.18694`). -/
+noncomputable def kuramotoFrustratedCoupling (θ_u θ_t δ : ℝ) : ℝ :=
+  Real.sin ((θ_u - θ_t) + δ)
+
+/-- Kuramoto–Sakaguchi pairwise coherence energy $\cos((\theta_u - \theta_t) + \delta)$. -/
+noncomputable def kuramotoCoherenceEnergy (θ_u θ_t δ : ℝ) : ℝ :=
+  Real.cos ((θ_u - θ_t) + δ)
+
+/-- **Theorem 10 (`kuramoto_kv_frustration_shift`, `arXiv:2606.11585`, `arXiv:2606.18694`)**:
+For oscillator phases $\theta_u, \theta_t \in \mathbb{R}$ and Kuramoto–Sakaguchi frustration
+phase lag $\delta \in \mathbb{R}$:
+1. **Exact continuation coupling identity**:
+   $$\sin((\theta_u - \theta_t) + \delta) = \sin(\theta_u - \theta_t)\cos\delta + \cos(\theta_u - \theta_t)\sin\delta.$$
+2. **Swap symmetry/antisymmetry decomposition**:
+   - The symmetric sum equals $2\cos(\theta_u - \theta_t)\sin\delta$ (directed continuation drive).
+   - The antisymmetric difference equals $2\sin(\theta_u - \theta_t)\cos\delta$ (synchronizing torque).
+3. **Swap + lag-negation parity**:
+   swapping $(\theta_u, \theta_t)$ while negating $\delta \mapsto -\delta$ strictly negates the
+   frustrated coupling and preserves the coherence energy identically.
+4. **Zero-frustration (`δ = 0`) reduction**:
+   coupling is strictly antisymmetric and coherence energy is strictly symmetric. -/
+theorem kuramoto_kv_frustration_shift (θ_u θ_t δ : ℝ) :
+    kuramotoFrustratedCoupling θ_u θ_t δ =
+      Real.sin (θ_u - θ_t) * Real.cos δ + Real.cos (θ_u - θ_t) * Real.sin δ ∧
+    kuramotoFrustratedCoupling θ_u θ_t δ + kuramotoFrustratedCoupling θ_t θ_u δ =
+      2 * Real.cos (θ_u - θ_t) * Real.sin δ ∧
+    kuramotoFrustratedCoupling θ_u θ_t δ - kuramotoFrustratedCoupling θ_t θ_u δ =
+      2 * Real.sin (θ_u - θ_t) * Real.cos δ ∧
+    (kuramotoFrustratedCoupling θ_t θ_u (-δ) = -kuramotoFrustratedCoupling θ_u θ_t δ ∧
+     kuramotoCoherenceEnergy θ_t θ_u (-δ) = kuramotoCoherenceEnergy θ_u θ_t δ) ∧
+    (kuramotoFrustratedCoupling θ_t θ_u 0 = -kuramotoFrustratedCoupling θ_u θ_t 0 ∧
+     kuramotoCoherenceEnergy θ_t θ_u 0 = kuramotoCoherenceEnergy θ_u θ_t 0) := by
+  have h_id : kuramotoFrustratedCoupling θ_u θ_t δ =
+      Real.sin (θ_u - θ_t) * Real.cos δ + Real.cos (θ_u - θ_t) * Real.sin δ :=
+    Real.sin_add (θ_u - θ_t) δ
+  have h_swap : kuramotoFrustratedCoupling θ_t θ_u δ =
+      -Real.sin (θ_u - θ_t) * Real.cos δ + Real.cos (θ_u - θ_t) * Real.sin δ := by
+    unfold kuramotoFrustratedCoupling
+    rw [Real.sin_add]
+    have hneg : θ_t - θ_u = -(θ_u - θ_t) := by ring
+    rw [hneg, Real.sin_neg, Real.cos_neg]
+  have h_parity_arg : (θ_t - θ_u) + (-δ) = -((θ_u - θ_t) + δ) := by ring
+  refine ⟨h_id, by linarith, by linarith, ⟨?_, ?_⟩, ⟨?_, ?_⟩⟩
+  · unfold kuramotoFrustratedCoupling
+    rw [h_parity_arg, Real.sin_neg]
+  · unfold kuramotoCoherenceEnergy
+    rw [h_parity_arg, Real.cos_neg]
+  · unfold kuramotoFrustratedCoupling
+    have h0 : (θ_t - θ_u) + 0 = -((θ_u - θ_t) + 0) := by ring
+    rw [h0, Real.sin_neg]
+  · unfold kuramotoCoherenceEnergy
+    have h0 : (θ_t - θ_u) + 0 = -((θ_u - θ_t) + 0) := by ring
+    rw [h0, Real.cos_neg]
+
+/-! ### Theorem 11: Petri-Net Incidence Kernel P/T-Invariant Orthogonality -/
+
+/-- Petri-net incidence matrix action $(B \sigma)_p = \sum_{t} B_{p,t} \sigma_t$
+(`arXiv:2610.29725`). -/
+def petriApply {P T : ℕ} (B : Fin P → Fin T → ℝ) (σ : Fin T → ℝ) (p : Fin P) : ℝ :=
+  ∑ t : Fin T, B p t * σ t
+
+/-- Petri-net transpose incidence action $(B^\top w)_t = \sum_{p} B_{p,t} w_p$. -/
+def petriTransposeApply {P T : ℕ} (B : Fin P → Fin T → ℝ) (w : Fin P → ℝ) (t : Fin T) : ℝ :=
+  ∑ p : Fin P, B p t * w p
+
+/-- Conserved place-invariant predicate $w \in \ker(B^\top)$. -/
+def IsPInvariant {P T : ℕ} (B : Fin P → Fin T → ℝ) (w : Fin P → ℝ) : Prop :=
+  ∀ t : Fin T, petriTransposeApply B w t = 0
+
+/-- Cyclic transition-invariant predicate $\sigma \in \ker(B)$. -/
+def IsTInvariant {P T : ℕ} (B : Fin P → Fin T → ℝ) (σ : Fin T → ℝ) : Prop :=
+  ∀ p : Fin P, petriApply B σ p = 0
+
+/-- Exact adjoint inner-product identity $\langle w, B \sigma \rangle = \langle B^\top w, \sigma \rangle$. -/
+lemma petri_adjoint_inner {P T : ℕ} (B : Fin P → Fin T → ℝ)
+    (w : Fin P → ℝ) (σ : Fin T → ℝ) :
+    shellInner w (petriApply B σ) = shellInner (petriTransposeApply B w) σ := by
+  unfold shellInner petriApply petriTransposeApply
+  simp_rw [Finset.mul_sum, Finset.sum_mul]
+  rw [Finset.sum_comm]
+  exact Finset.sum_congr rfl fun t _ => Finset.sum_congr rfl fun p _ => by ring
+
+/-- **Theorem 11 (`petri_invariant_orthogonality`, `arXiv:2610.29725`)**:
+For any Petri-net incidence matrix $B : \mathrm{Fin}\,P \to \mathrm{Fin}\,T \to \mathbb{R}$,
+place weight vector $w$, initial marking $x$, and firing vector $\sigma$:
+1. Every conserved P-invariant $w \in \ker(B^\top)$ is strictly orthogonal to every transition
+   displacement $B \sigma$ ($\langle w, B \sigma \rangle = 0$) and strictly conserved across every
+   reachable marking $x' = x + B \sigma$ ($\langle w, x + B \sigma \rangle = \langle w, x \rangle$).
+2. Every cyclic T-invariant $\sigma \in \ker(B)$ produces zero net state displacement
+   ($x + B \sigma = x$). -/
+theorem petri_invariant_orthogonality {P T : ℕ} (B : Fin P → Fin T → ℝ)
+    (w x : Fin P → ℝ) (σ : Fin T → ℝ) :
+    (IsPInvariant B w →
+      shellInner w (petriApply B σ) = 0 ∧
+      shellInner w (fun p => x p + petriApply B σ p) = shellInner w x) ∧
+    (IsTInvariant B σ →
+      (fun p => x p + petriApply B σ p) = x) := by
+  refine ⟨fun hw => ?_, fun hσ => funext fun p => by rw [hσ p, add_zero]⟩
+  have horth : shellInner w (petriApply B σ) = 0 := by
+    rw [petri_adjoint_inner]
+    unfold shellInner
+    exact Finset.sum_eq_zero fun t _ => by rw [hw t, zero_mul]
+  have hcons : shellInner w (fun p => x p + petriApply B σ p) = shellInner w x := by
+    have hsplit : shellInner w (fun p => x p + petriApply B σ p) =
+        shellInner w x + shellInner w (petriApply B σ) := by
+      unfold shellInner
+      simp_rw [mul_add, Finset.sum_add_distrib]
+    rw [hsplit, horth, add_zero]
+  exact ⟨horth, hcons⟩
+
+/-! ### Theorem 12: FPRM Contraction & Adaptive Cauchy Halting Residual Bound -/
+
+/-- Euclidean distance $\|x - y\|_2 = \sqrt{\|x - y\|_2^2}$ on $\mathbb{R}^M$. -/
+noncomputable def shellDist {M : ℕ} (x y : Fin M → ℝ) : ℝ :=
+  Real.sqrt (shellEnergy (fun k => x k - y k))
+
+/-- $k$-step unrolled fixed-point iteration $z_k = f^{[k]}(z_0)$. -/
+def iterateMap {X : Type*} (f : X → X) (z₀ : X) : ℕ → X
+  | 0 => z₀
+  | k + 1 => f (iterateMap f z₀ k)
+
+/-- Finite-dimensional Euclidean Cauchy–Schwarz inequality on $\mathbb{R}^M$. -/
+lemma shellInner_sq_le {M : ℕ} (a b : Fin M → ℝ) :
+    (shellInner a b) ^ 2 ≤ shellEnergy a * shellEnergy b := by
+  set A := shellEnergy a
+  set B := shellEnergy b
+  set C := shellInner a b
+  have hB_nn : 0 ≤ B := shellEnergy_nonneg b
+  by_cases hB0 : B = 0
+  · have hb0 : ∀ k : Fin M, b k = 0 := (shellEnergy_eq_zero_iff b).mp hB0
+    have hC0 : C = 0 := by
+      show shellInner a b = 0
+      unfold shellInner
+      exact Finset.sum_eq_zero fun k _ => by rw [hb0 k, mul_zero]
+    rw [hC0, hB0]; ring_nf; rfl
+  · have hB_pos : 0 < B := lt_of_le_of_ne hB_nn (Ne.symm hB0)
+    have h_quad_nn : 0 ≤ shellEnergy (fun k => B * a k - C * b k) := shellEnergy_nonneg _
+    have h_expand : shellEnergy (fun k => B * a k - C * b k) = B * (A * B - C ^ 2) := by
+      have h1 : shellEnergy (fun k => B * a k - C * b k) =
+          B ^ 2 * shellEnergy a - 2 * B * C * shellInner a b + C ^ 2 * shellEnergy b := by
+        unfold shellEnergy shellInner
+        simp_rw [Finset.mul_sum]
+        rw [← Finset.sum_sub_distrib, ← Finset.sum_add_distrib]
+        exact Finset.sum_congr rfl fun k _ => by ring
+      have h2 : B ^ 2 * A - 2 * B * C * C + C ^ 2 * B = B * (A * B - C ^ 2) := by ring
+      linarith [h1, h2]
+    rw [h_expand] at h_quad_nn
+    nlinarith
+
+/-- Non-negativity of `shellDist`. -/
+lemma shellDist_nonneg {M : ℕ} (x y : Fin M → ℝ) : 0 ≤ shellDist x y :=
+  Real.sqrt_nonneg _
+
+/-- Zero self-distance for `shellDist`. -/
+lemma shellDist_self {M : ℕ} (x : Fin M → ℝ) : shellDist x x = 0 := by
+  unfold shellDist shellEnergy shellInner
+  simp
+
+/-- Symmetry of `shellDist`. -/
+lemma shellDist_symm {M : ℕ} (x y : Fin M → ℝ) : shellDist x y = shellDist y x := by
+  unfold shellDist shellEnergy shellInner
+  congr 1
+  exact Finset.sum_congr rfl fun k _ => by ring
+
+/-- Triangle inequality for Euclidean `shellDist` on $\mathbb{R}^M$. -/
+lemma shellDist_triangle {M : ℕ} (x y z : Fin M → ℝ) :
+    shellDist x z ≤ shellDist x y + shellDist y z := by
+  set u : Fin M → ℝ := fun k => x k - y k
+  set v : Fin M → ℝ := fun k => y k - z k
+  have hxz : (fun k => x k - z k) = (fun k => u k + v k) := funext fun k => by ring
+  unfold shellDist
+  rw [hxz]
+  have hu_nn : 0 ≤ shellEnergy u := shellEnergy_nonneg u
+  have hv_nn : 0 ≤ shellEnergy v := shellEnergy_nonneg v
+  have h_expand : shellEnergy (fun k => u k + v k) =
+      shellEnergy u + 2 * shellInner u v + shellEnergy v := by
+    unfold shellEnergy shellInner
+    simp_rw [Finset.mul_sum]
+    rw [← Finset.sum_add_distrib, ← Finset.sum_add_distrib]
+    exact Finset.sum_congr rfl fun k _ => by ring
+  have hcs : shellInner u v ≤ Real.sqrt (shellEnergy u) * Real.sqrt (shellEnergy v) := by
+    have hsq := shellInner_sq_le u v
+    have hprod_nn : 0 ≤ Real.sqrt (shellEnergy u) * Real.sqrt (shellEnergy v) :=
+      mul_nonneg (Real.sqrt_nonneg _) (Real.sqrt_nonneg _)
+    have hprod_sq : (Real.sqrt (shellEnergy u) * Real.sqrt (shellEnergy v)) ^ 2 =
+        shellEnergy u * shellEnergy v := by
+      rw [mul_pow, Real.sq_sqrt hu_nn, Real.sq_sqrt hv_nn]
+    nlinarith
+  have hsum_nn : 0 ≤ Real.sqrt (shellEnergy u) + Real.sqrt (shellEnergy v) :=
+    add_nonneg (Real.sqrt_nonneg _) (Real.sqrt_nonneg _)
+  have hle_sq : shellEnergy (fun k => u k + v k) ≤
+      (Real.sqrt (shellEnergy u) + Real.sqrt (shellEnergy v)) ^ 2 := by
+    have hsq_rhs : (Real.sqrt (shellEnergy u) + Real.sqrt (shellEnergy v)) ^ 2 =
+        shellEnergy u + 2 * (Real.sqrt (shellEnergy u) * Real.sqrt (shellEnergy v)) +
+        shellEnergy v := by
+      nlinarith [Real.sq_sqrt hu_nn, Real.sq_sqrt hv_nn]
+    linarith
+  calc Real.sqrt (shellEnergy (fun k => u k + v k))
+      ≤ Real.sqrt ((Real.sqrt (shellEnergy u) + Real.sqrt (shellEnergy v)) ^ 2) :=
+        Real.sqrt_le_sqrt hle_sq
+    _ = Real.sqrt (shellEnergy u) + Real.sqrt (shellEnergy v) :=
+        Real.sqrt_sq hsum_nn
+
+/-- **Theorem 12 (`fprm_contraction_cauchy_bound`, `arXiv:2606.18206`)**:
+Let $f : X \to X$ be a Banach contraction with constant $0 \le q < 1$ under distance $d$
+(`h_self`, `h_symm`, `h_tri`), with fixed point $z^\ast = f(z^\ast)$ and iterates
+$z_k = f^{[k]}(z_0)$:
+1. **Geometric displacement decay**: $d(z_{k+1}, z_k) \le q^k \, d(z_1, z_0)$.
+2. **Exact a posteriori distance-to-fixed-point bound**:
+   $$d(z_{k+1}, z^\ast) \le \frac{q}{1 - q} \, d(z_{k+1}, z_k).$$
+3. **Adaptive Cauchy halting guarantee**: whenever $d(z_{k+1}, z_k) \le \varepsilon_{\mathrm{halt}}$,
+   the fixed-point residual satisfies $d(z_{k+1}, z^\ast) \le \frac{q}{1 - q}\varepsilon_{\mathrm{halt}}$.
+4. **Finite-horizon geometric Cauchy tail bound**: for every horizon $m \in \mathbb{N}$,
+   $$d(z_k, z_{k+m}) \le \frac{1 - q^m}{1 - q} \, d(z_{k+1}, z_k).$$ -/
+theorem fprm_contraction_cauchy_bound {X : Type*}
+    (d : X → X → ℝ) (f : X → X) (q : ℝ) (z₀ z_star : X) (k : ℕ)
+    (hq_nn : 0 ≤ q) (hq_lt : q < 1)
+    (h_self : ∀ x, d x x = 0)
+    (h_symm : ∀ x y, d x y = d y x)
+    (h_tri : ∀ x y z, d x z ≤ d x y + d y z)
+    (h_contr : ∀ x y, d (f x) (f y) ≤ q * d x y)
+    (h_fix : f z_star = z_star) :
+    let z := iterateMap f z₀
+    d (z (k + 1)) (z k) ≤ q ^ k * d (z 1) (z 0) ∧
+    d (z (k + 1)) z_star ≤ (q / (1 - q)) * d (z (k + 1)) (z k) ∧
+    (∀ ε_halt : ℝ, d (z (k + 1)) (z k) ≤ ε_halt →
+      d (z (k + 1)) z_star ≤ (q / (1 - q)) * ε_halt) ∧
+    (∀ m : ℕ, d (z k) (z (k + m)) ≤ ((1 - q ^ m) / (1 - q)) * d (z (k + 1)) (z k)) := by
+  dsimp only
+  have h1mq_pos : 0 < 1 - q := by linarith
+  have hstep_shift : ∀ n j : ℕ,
+      d (iterateMap f z₀ (n + j + 1)) (iterateMap f z₀ (n + j)) ≤
+        q ^ j * d (iterateMap f z₀ (n + 1)) (iterateMap f z₀ n) := by
+    intro n j
+    induction j with
+    | zero => simp [iterateMap]
+    | succ m ih =>
+      have h1 : d (iterateMap f z₀ (n + (m + 1) + 1)) (iterateMap f z₀ (n + (m + 1))) ≤
+          q * d (iterateMap f z₀ (n + m + 1)) (iterateMap f z₀ (n + m)) := by
+        simpa [iterateMap, Nat.add_assoc] using
+          h_contr (iterateMap f z₀ (n + m + 1)) (iterateMap f z₀ (n + m))
+      have h2 := mul_le_mul_of_nonneg_left ih hq_nn
+      calc d (iterateMap f z₀ (n + (m + 1) + 1)) (iterateMap f z₀ (n + (m + 1)))
+          ≤ q * d (iterateMap f z₀ (n + m + 1)) (iterateMap f z₀ (n + m)) := h1
+        _ ≤ q * (q ^ m * d (iterateMap f z₀ (n + 1)) (iterateMap f z₀ n)) := h2
+        _ = q ^ (m + 1) * d (iterateMap f z₀ (n + 1)) (iterateMap f z₀ n) := by
+            rw [pow_succ']; ring
+  have h_decay : d (iterateMap f z₀ (k + 1)) (iterateMap f z₀ k) ≤
+      q ^ k * d (iterateMap f z₀ 1) (iterateMap f z₀ 0) := by
+    simpa [Nat.zero_add] using hstep_shift 0 k
+  have h_aposteriori :
+      d (iterateMap f z₀ (k + 1)) z_star ≤
+        (q / (1 - q)) * d (iterateMap f z₀ (k + 1)) (iterateMap f z₀ k) := by
+    have h1 : d (iterateMap f z₀ (k + 1)) z_star ≤ q * d (iterateMap f z₀ k) z_star := by
+      have hc := h_contr (iterateMap f z₀ k) z_star
+      simpa [iterateMap, h_fix] using hc
+    have h2 : d (iterateMap f z₀ k) z_star ≤
+        d (iterateMap f z₀ k) (iterateMap f z₀ (k + 1)) +
+        d (iterateMap f z₀ (k + 1)) z_star :=
+      h_tri _ _ _
+    have h3 : q * d (iterateMap f z₀ k) z_star ≤
+        q * (d (iterateMap f z₀ (k + 1)) (iterateMap f z₀ k) +
+             d (iterateMap f z₀ (k + 1)) z_star) := by
+      rw [h_symm (iterateMap f z₀ (k + 1)) (iterateMap f z₀ k)]
+      exact mul_le_mul_of_nonneg_left h2 hq_nn
+    have h4 : (1 - q) * d (iterateMap f z₀ (k + 1)) z_star ≤
+        q * d (iterateMap f z₀ (k + 1)) (iterateMap f z₀ k) := by linarith
+    have h5 := (le_div_iff₀' h1mq_pos).mpr h4
+    calc d (iterateMap f z₀ (k + 1)) z_star
+        ≤ q * d (iterateMap f z₀ (k + 1)) (iterateMap f z₀ k) / (1 - q) := h5
+      _ = (q / (1 - q)) * d (iterateMap f z₀ (k + 1)) (iterateMap f z₀ k) := by ring
+  refine ⟨h_decay, h_aposteriori, ?_, ?_⟩
+  · intro ε_halt hε
+    have hcoeff_nn : 0 ≤ q / (1 - q) := div_nonneg hq_nn (le_of_lt h1mq_pos)
+    exact le_trans h_aposteriori (mul_le_mul_of_nonneg_left hε hcoeff_nn)
+  · intro m
+    induction m with
+    | zero =>
+      simp [h_self]
+    | succ j ih =>
+      have htri_step :
+          d (iterateMap f z₀ k) (iterateMap f z₀ (k + (j + 1))) ≤
+            d (iterateMap f z₀ k) (iterateMap f z₀ (k + j)) +
+            d (iterateMap f z₀ (k + j)) (iterateMap f z₀ (k + j + 1)) := by
+        simpa [Nat.add_assoc] using
+          h_tri (iterateMap f z₀ k) (iterateMap f z₀ (k + j)) (iterateMap f z₀ (k + j + 1))
+      have hj_step :
+          d (iterateMap f z₀ (k + j)) (iterateMap f z₀ (k + j + 1)) ≤
+            q ^ j * d (iterateMap f z₀ (k + 1)) (iterateMap f z₀ k) := by
+        rw [h_symm]
+        exact hstep_shift k j
+      have hgeo :
+          ((1 - q ^ j) / (1 - q)) + q ^ j = (1 - q ^ (j + 1)) / (1 - q) := by
+        have hne : 1 - q ≠ 0 := ne_of_gt h1mq_pos
+        field_simp [hne]
+        rw [pow_succ']
+        ring
+      calc d (iterateMap f z₀ k) (iterateMap f z₀ (k + (j + 1)))
+          ≤ d (iterateMap f z₀ k) (iterateMap f z₀ (k + j)) +
+            d (iterateMap f z₀ (k + j)) (iterateMap f z₀ (k + j + 1)) := htri_step
+        _ ≤ ((1 - q ^ j) / (1 - q)) * d (iterateMap f z₀ (k + 1)) (iterateMap f z₀ k) +
+            q ^ j * d (iterateMap f z₀ (k + 1)) (iterateMap f z₀ k) := by linarith
+        _ = (((1 - q ^ j) / (1 - q)) + q ^ j) * d (iterateMap f z₀ (k + 1)) (iterateMap f z₀ k) := by
+            ring
+        _ = ((1 - q ^ (j + 1)) / (1 - q)) * d (iterateMap f z₀ (k + 1)) (iterateMap f z₀ k) := by
+            rw [hgeo]
+
+/-- Euclidean shell specialization of Theorem 12 for `SlowFastTriadCascade` /
+`ZenoAmygdalaController` adaptive Cauchy halting on $\mathbb{R}^M$. -/
+theorem fprm_shellDist_cauchy_halting {M : ℕ}
+    (f : (Fin M → ℝ) → (Fin M → ℝ)) (q ε_halt : ℝ)
+    (z₀ z_star : Fin M → ℝ) (k : ℕ)
+    (hq_nn : 0 ≤ q) (hq_lt : q < 1)
+    (h_contr : ∀ x y, shellDist (f x) (f y) ≤ q * shellDist x y)
+    (h_fix : f z_star = z_star)
+    (h_halt : shellDist (iterateMap f z₀ (k + 1)) (iterateMap f z₀ k) ≤ ε_halt) :
+    shellDist (iterateMap f z₀ (k + 1)) z_star ≤ (q / (1 - q)) * ε_halt :=
+  (fprm_contraction_cauchy_bound shellDist f q z₀ z_star k hq_nn hq_lt
+    shellDist_self shellDist_symm shellDist_triangle h_contr h_fix).2.2.1 ε_halt h_halt
+
+/-! ### Theorem 13: Discrete Morse Strict Extremum Affine Scale Invariance -/
+
+/-- Strictly positive affine transformation $(a \cdot v + b)(t) = a v(t) + b$ on a 1D signal. -/
+def affineSignal (a b : ℝ) (v : ℤ → ℝ) (t : ℤ) : ℝ :=
+  a * v t + b
+
+/-- **Theorem 13 (`morse_extremum_affine_invariance`)**:
+For any 1D signal $v : \mathbb{Z} \to \mathbb{R}$, index $t \in \mathbb{Z}$, and strictly positive
+affine transformation $v'(t) = a v(t) + b$ ($a > 0$):
+1. The 3-point discrete Morse impulse product scales quadratically:
+   $$I_{\mathrm{Morse}}(a v + b, t) = a^2 \cdot I_{\mathrm{Morse}}(v, t).$$
+2. The strict local extremum predicate $(v_t - v_{t-1})(v_t - v_{t+1}) > 0$ is strictly invariant:
+   $$\mathrm{isMorseImpulse}(a v + b, t) \iff \mathrm{isMorseImpulse}(v, t).$$
+3. The 3-point discrete Laplacian spike estimator scales linearly:
+   $$\Delta_{3\mathrm{pt}}(a v + b, t) = a \cdot \Delta_{3\mathrm{pt}}(v, t).$$ -/
+theorem morse_extremum_affine_invariance (v : ℤ → ℝ) (t : ℤ) (a b : ℝ) (ha : 0 < a) :
+    morseImpulseProd (affineSignal a b v) t = a ^ 2 * morseImpulseProd v t ∧
+    (isMorseImpulse (affineSignal a b v) t ↔ isMorseImpulse v t) ∧
+    laplacian3pt (affineSignal a b v) t = a * laplacian3pt v t := by
+  have h_prod : morseImpulseProd (affineSignal a b v) t = a ^ 2 * morseImpulseProd v t := by
+    unfold morseImpulseProd deltaMinus deltaPlus affineSignal; ring
+  have h_lap : laplacian3pt (affineSignal a b v) t = a * laplacian3pt v t := by
+    unfold laplacian3pt deltaMinus deltaPlus affineSignal; ring
+  have h_sq_pos : 0 < a ^ 2 := by positivity
+  refine ⟨h_prod, ?_, h_lap⟩
+  unfold isMorseImpulse
+  rw [h_prod]
+  exact mul_pos_iff_of_pos_left h_sq_pos
+
+/-- Corollary (`morse_extremum_mad_zscore_invariance`):
+MAD z-score normalization $z_t = (v_t - \mathrm{med}) / \sigma_{\mathrm{MAD}}$ ($\sigma_{\mathrm{MAD}} > 0$)
+strictly preserves the 3-point discrete Morse strict extremum gate. -/
+theorem morse_extremum_mad_zscore_invariance (v : ℤ → ℝ) (t : ℤ) (med σ_mad : ℝ)
+    (hσ : 0 < σ_mad) :
+    isMorseImpulse (fun k => (v k - med) / σ_mad) t ↔ isMorseImpulse v t := by
+  have hfn : (fun k => (v k - med) / σ_mad) = affineSignal (1 / σ_mad) (-med / σ_mad) v := by
+    funext k; unfold affineSignal; ring
+  rw [hfn]
+  exact (morse_extremum_affine_invariance v t (1 / σ_mad) (-med / σ_mad) (div_pos one_pos hσ)).2.1
 
 end Ultrametric.Analysis.OcclusionTriad

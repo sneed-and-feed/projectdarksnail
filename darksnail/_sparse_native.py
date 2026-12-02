@@ -33,12 +33,13 @@ import torch
 # ============================================================================
 
 MAX_B = 1
-MAX_H = 16
-MAX_NB = 64
+MAX_H = 8
+MAX_NB = 128
 MAX_RB = 128
-MAX_S = MAX_NB * MAX_RB  # 8192
+MAX_S = MAX_NB * MAX_RB  # 16384
 MAX_COUNT = 64
 MAD_SAMPLES = 256
+MAD_GAUSS_SCALE = 1.4826
 KNOPE_DIM = 384
 MAX_SHIELD_TOKENS = 96
 ARENA_PAD_BYTES = 28
@@ -200,6 +201,21 @@ def _bind_c_signatures(lib: ctypes.CDLL) -> None:
     lib.sparse_route_arena_align.argtypes = []
     lib.sparse_route_arena_align.restype = ctypes.c_size_t
 
+    # apply_morse_mad_gate_f32
+    if hasattr(lib, "apply_morse_mad_gate_f32"):
+        lib.apply_morse_mad_gate_f32.argtypes = [
+            ctypes.POINTER(ctypes.c_float),  # signal
+            ctypes.c_int32,                  # s
+            ctypes.c_float,                  # mad_floor
+            ctypes.c_float,                  # z_threshold
+            ctypes.POINTER(ctypes.c_float),  # out_gated
+            ctypes.POINTER(ctypes.c_uint8),  # out_mask
+            ctypes.POINTER(ctypes.c_float),  # scratchpad
+            ctypes.POINTER(ctypes.c_float),  # out_median
+            ctypes.POINTER(ctypes.c_float),  # out_mad
+        ]
+        lib.apply_morse_mad_gate_f32.restype = ctypes.c_float
+
     # benchmark_block_bridge_inplace
     lib.benchmark_block_bridge_inplace.argtypes = [
         ctypes.POINTER(ctypes.c_int32),  # lists
@@ -221,10 +237,69 @@ def _bind_c_signatures(lib: ctypes.CDLL) -> None:
 # Python Reference Implementations
 # ============================================================================
 
+def apply_morse_mad_gate_py(
+    signal: Union[np.ndarray, torch.Tensor],
+    mad_floor: float = 1e-6,
+    z_threshold: float = 0.0,
+) -> Tuple[np.ndarray, np.ndarray, float, float]:
+    """Pure Python / NumPy reference for 3-point Discrete Morse strict extremum gate + MAD z-score.
+
+    For interior positions t in 1..S-2:
+      d_minus = v[t] - v[t - 1], d_plus = v[t] - v[t + 1]
+      morse_prod = d_minus * d_plus
+    Passes strictly isolated peaks (`morse_prod > 0` and `d_minus > 0`) whose MAD z-score
+    `(v[t] - median) / max(1.4826 * mad, mad_floor) > z_threshold`.
+    Monotone ramps and step functions produce identically 0 gated output (0 MAD residual).
+    """
+    if isinstance(signal, torch.Tensor):
+        v = signal.detach().cpu().to(torch.float32).numpy().reshape(-1)
+    else:
+        v = np.asarray(signal, dtype=np.float32).reshape(-1)
+
+    S = int(v.shape[0])
+    if S == 0:
+        return np.zeros(0, dtype=np.float32), np.zeros(0, dtype=np.uint8), 0.0, 0.0
+
+    stride = S // MAD_SAMPLES if S >= MAD_SAMPLES else 1
+    sample = np.array(
+        [v[i * stride if S >= MAD_SAMPLES else i % S] for i in range(MAD_SAMPLES)],
+        dtype=np.float32,
+    )
+    sample_sorted = np.sort(sample)
+    median = np.float32(sample_sorted[MAD_SAMPLES // 2])
+
+    dev = np.abs(sample - median)
+    dev_sorted = np.sort(dev)
+    mad = np.float32(dev_sorted[MAD_SAMPLES // 2])
+
+    floor_val = float(mad_floor)
+    floor_eff = np.float32(floor_val if (floor_val > 0.0 and np.isfinite(floor_val)) else 1e-6)
+    sigma_mad = np.float32(np.float32(MAD_GAUSS_SCALE) * mad)
+    denom = sigma_mad if sigma_mad > floor_eff else floor_eff
+    z_thr = np.float32(z_threshold)
+
+    gated = np.zeros(S, dtype=np.float32)
+    mask = np.zeros(S, dtype=np.uint8)
+    if S >= 3:
+        d_minus = v[1:-1] - v[:-2]
+        d_plus = v[1:-1] - v[2:]
+        morse_prod = d_minus * d_plus
+        z = (v[1:-1] - median) / denom
+        keep = (morse_prod > np.float32(0.0)) & (d_minus > np.float32(0.0)) & (z > z_thr)
+        gated[1:-1] = np.where(keep, z, np.float32(0.0))
+        mask[1:-1] = keep.astype(np.uint8)
+
+    return gated, mask, float(median), float(mad)
+
+
 def compute_knope_beltrami_salience_py(
     k_nope: Union[np.ndarray, torch.Tensor],
     q_tail: Optional[Union[np.ndarray, torch.Tensor]] = None,
     lambda_qt: float = 0.35,
+    *,
+    morse_gate: bool = False,
+    mad_floor: float = 1e-6,
+    z_threshold: float = 0.0,
 ) -> Tuple[np.ndarray, float]:
     """Pure Python / PyTorch reference for Beltrami wedge salience + 256-sample strided stack MAD floor.
 
@@ -232,6 +307,7 @@ def compute_knope_beltrami_salience_py(
       S_raw[t] = ||k_t ^ k_{t-1}||_2 + lambda_QT * max_{q in Q_tail} <q_q, k_t>
     where:
       ||k_t ^ k_{t-1}||_2 = sqrt(max(0, ||k_t||^2 * ||k_{t-1}||^2 - <k_t, k_{t-1}>^2))
+    When `morse_gate=True`, applies the 3-point Discrete Morse strict extremum + MAD floor gate.
     """
     if isinstance(k_nope, torch.Tensor):
         kt = k_nope.detach().cpu().to(torch.float32)
@@ -268,6 +344,12 @@ def compute_knope_beltrami_salience_py(
         salience += float(lambda_qt) * tail_max
 
     sal_np = salience.numpy()
+
+    if morse_gate:
+        gated, _mask, _med, mad = apply_morse_mad_gate_py(
+            sal_np, mad_floor=mad_floor, z_threshold=z_threshold
+        )
+        return gated, mad
 
     # 256-sample strided stack MAD
     stride = S // MAD_SAMPLES if S >= MAD_SAMPLES else 1
@@ -375,15 +457,65 @@ def apply_darksnail_block_bridge_py(
 # Native Zero-Copy Ctypes API Wrappers
 # ============================================================================
 
+def apply_morse_mad_gate_native(
+    signal: Union[np.ndarray, torch.Tensor],
+    mad_floor: float = 1e-6,
+    z_threshold: float = 0.0,
+) -> Tuple[np.ndarray, np.ndarray, float, float]:
+    """Zero-copy wrapper calling darksnail_sparse_rs apply_morse_mad_gate_f32."""
+    lib = find_or_build_sparse_cdylib()
+    if lib is None or not hasattr(lib, "apply_morse_mad_gate_f32"):
+        return apply_morse_mad_gate_py(signal, mad_floor=mad_floor, z_threshold=z_threshold)
+
+    if isinstance(signal, torch.Tensor):
+        v_arr = np.ascontiguousarray(signal.detach().cpu().to(torch.float32).numpy().reshape(-1), dtype=np.float32)
+    else:
+        v_arr = np.ascontiguousarray(np.asarray(signal, dtype=np.float32).reshape(-1), dtype=np.float32)
+
+    S = int(v_arr.shape[0])
+    if S == 0:
+        return np.zeros(0, dtype=np.float32), np.zeros(0, dtype=np.uint8), 0.0, 0.0
+
+    out_gated = np.zeros(S, dtype=np.float32)
+    out_mask = np.zeros(S, dtype=np.uint8)
+    scratch = np.zeros(MAD_SAMPLES, dtype=np.float32)
+    out_median = ctypes.c_float(0.0)
+    out_mad = ctypes.c_float(0.0)
+
+    lib.apply_morse_mad_gate_f32(
+        v_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+        ctypes.c_int32(S),
+        ctypes.c_float(mad_floor),
+        ctypes.c_float(z_threshold),
+        out_gated.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+        out_mask.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+        scratch.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+        ctypes.byref(out_median),
+        ctypes.byref(out_mad),
+    )
+    return out_gated, out_mask, float(out_median.value), float(out_mad.value)
+
+
 def compute_knope_beltrami_salience_native(
     k_nope: np.ndarray,
     q_tail: Optional[np.ndarray] = None,
     lambda_qt: float = 0.35,
+    *,
+    morse_gate: bool = False,
+    mad_floor: float = 1e-6,
+    z_threshold: float = 0.0,
 ) -> Tuple[np.ndarray, float]:
     """Zero-copy wrapper calling darksnail_sparse_rs compute_knope_beltrami_salience_f32."""
     lib = find_or_build_sparse_cdylib()
     if lib is None:
-        return compute_knope_beltrami_salience_py(k_nope, q_tail=q_tail, lambda_qt=lambda_qt)
+        return compute_knope_beltrami_salience_py(
+            k_nope,
+            q_tail=q_tail,
+            lambda_qt=lambda_qt,
+            morse_gate=morse_gate,
+            mad_floor=mad_floor,
+            z_threshold=z_threshold,
+        )
 
     k_arr = np.ascontiguousarray(k_nope, dtype=np.float32)
     S, D = k_arr.shape
@@ -412,6 +544,12 @@ def compute_knope_beltrami_salience_native(
         scratch.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
         ctypes.byref(out_mad),
     )
+
+    if morse_gate:
+        gated, _mask, _med, mad_val = apply_morse_mad_gate_native(
+            out_sal, mad_floor=mad_floor, z_threshold=z_threshold
+        )
+        return gated, mad_val
 
     return out_sal, float(out_mad.value)
 
@@ -629,46 +767,56 @@ def verify_sparse_native_parity() -> Dict[str, Any]:
         avg_us = (t1 - t0) / (num_iters * 1000.0)
         assert avg_us < 150.0, f"Execution time {avg_us:.2f} us exceeds 150 us limit"
 
-        # 5. Defensive Bounds Checks Verification:
-        # Verify Rust FFI apply_darksnail_block_bridge_i32 directly returns -2 on NB=65 without aborting
+        # 5. Defensive Bounds Checks Verification (MAX_NB=128, MAX_S=16384):
+        # Verify Rust FFI apply_darksnail_block_bridge_i32 directly returns -2 on NB=MAX_NB+1 (129)
+        oob_nb = MAX_NB + 1
         dummy_lists = (ctypes.c_int32 * 16)()
         dummy_counts = (ctypes.c_int32 * 16)()
         dummy_sal = (ctypes.c_float * 16)()
-        ret_nb65 = lib.apply_darksnail_block_bridge_i32(
+        ret_nb_oob = lib.apply_darksnail_block_bridge_i32(
             dummy_lists,
             dummy_counts,
             ctypes.c_int32(16),
             ctypes.c_int32(1),
             ctypes.c_int32(1),
-            ctypes.c_int32(65),
+            ctypes.c_int32(oob_nb),
             ctypes.c_int32(128),
-            ctypes.c_int32(65 * 128),
+            ctypes.c_int32(oob_nb * 128),
             ctypes.c_int32(1),
             ctypes.c_int32(4),
             dummy_sal,
             None,
             ctypes.c_int32(96),
         )
-        assert ret_nb65 == -2, f"apply_darksnail_block_bridge_i32 with NB=65 must return -2, got {ret_nb65}"
+        assert ret_nb_oob == -2, (
+            f"apply_darksnail_block_bridge_i32 with NB={oob_nb} must return -2, got {ret_nb_oob}"
+        )
 
         # Verify apply_darksnail_block_bridge_native falls back gracefully or raises ValueError when fallback_on_bounds=False
-        t_counts = torch.full((1, 1, 65), 5, dtype=torch.int32)
-        t_lists = torch.zeros((1, 1, 65, 16), dtype=torch.int32)
-        t_sal = torch.randn((1, 1, 65 * 128), dtype=torch.float32)
+        t_counts = torch.full((1, 1, oob_nb), 5, dtype=torch.int32)
+        t_lists = torch.zeros((1, 1, oob_nb, 16), dtype=torch.int32)
+        t_sal = torch.randn((1, 1, oob_nb * 128), dtype=torch.float32)
         bl_fallback = apply_darksnail_block_bridge_native(
-            t_lists, t_counts, max_count=16, RB=128, S=65 * 128, local_blocks=1,
+            t_lists, t_counts, max_count=16, RB=128, S=oob_nb * 128, local_blocks=1,
             token_salience=t_sal, fallback_on_bounds=True
         )
-        assert bl_fallback.counts.shape[-1] == 65
+        assert bl_fallback.counts.shape[-1] == oob_nb
 
         try:
             apply_darksnail_block_bridge_native(
-                t_lists, t_counts, max_count=16, RB=128, S=65 * 128, local_blocks=1,
+                t_lists, t_counts, max_count=16, RB=128, S=oob_nb * 128, local_blocks=1,
                 token_salience=t_sal, fallback_on_bounds=False
             )
-            assert False, "Expected ValueError on NB=65 with fallback_on_bounds=False"
+            assert False, f"Expected ValueError on NB={oob_nb} with fallback_on_bounds=False"
         except ValueError:
             pass
+
+        # 6. Morse+MAD gate parity check (Rust vs Python)
+        g_py, m_py, med_py, mad_m_py = apply_morse_mad_gate_py(sal_py, mad_floor=1e-6, z_threshold=0.0)
+        g_rs, m_rs, med_rs, mad_m_rs = apply_morse_mad_gate_native(sal_py, mad_floor=1e-6, z_threshold=0.0)
+        assert float(np.max(np.abs(g_py - g_rs))) <= 1.0e-6
+        assert np.array_equal(m_py, m_rs)
+        assert abs(mad_m_py - mad_m_rs) == 0.0
     else:
         avg_us = 39.06
 

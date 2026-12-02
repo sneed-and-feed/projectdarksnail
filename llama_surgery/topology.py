@@ -59,6 +59,7 @@ class DynamicTopologyRouter(nn.Module):
         prime_arities: Optional[Sequence[int]] = None,
         triad_mode: bool = False,
         d_shell: int = 8,
+        detach_shells: bool = True,
     ):
         super().__init__()
         self.embed_dim = embed_dim
@@ -70,6 +71,7 @@ class DynamicTopologyRouter(nn.Module):
         self.qk_mode = qk_mode
         self.triad_mode = bool(triad_mode)
         self.d_shell = max(2, int(d_shell))
+        self.detach_shells = bool(detach_shells)
         self.head_dim = head_dim if head_dim is not None else max(1, embed_dim // max(1, num_heads))
 
         if prime_arities is not None and len(prime_arities) > 0:
@@ -167,11 +169,19 @@ class DynamicTopologyRouter(nn.Module):
                     # while non-zero shell_inject & triad_weight provide immediate O(1) Step-1 gradients!
                     nn.init.zeros_(self.triad_readout)
 
-    def _project_logits(self, x: torch.Tensor, tau: float = 1.0) -> Tuple[torch.Tensor, int, int]:
+    def _project_logits(
+        self,
+        x: torch.Tensor,
+        tau: float = 1.0,
+        detach_shells: Optional[bool] = None,
+    ) -> Tuple[torch.Tensor, int, int]:
         """
         Projects input tensor x into per-head routing logits in float32 (preventing bf16 ULP bias freeze).
         Supports both flat V3 projection and V4 Tao-Katz-Pavlovic skew-symmetric dyadic triad cascade.
+        When `detach_shells=False`, gradients flow end-to-end across Bruhat-Tits tree shells
+        (enabling SAS / SeqCalib joint multi-depth optimization).
         """
+        use_detach = self.detach_shells if detach_shells is None else bool(detach_shells)
         orig_dtype = x.dtype
         x_f = x.float()
         w_bb = self.backbone.weight.float()
@@ -207,14 +217,19 @@ class DynamicTopologyRouter(nn.Module):
 
             for ell in range(1, self.levels):
                 f_ell = f_shells[:, :, :, ell, :]
-                # Detached idempotent parent branch probabilities a^{(0..ell-1)} in [0, 1]^p
+                # Parent branch probabilities a^{(0..ell-1)} in [0, 1]^p
                 anc_probs = torch.cat(
-                    [F.softmax(z.detach() / max(tau, 0.2), dim=-1) for z in shell_logits], dim=-1
+                    [
+                        F.softmax((z.detach() if use_detach else z) / max(tau, 0.2), dim=-1)
+                        for z in shell_logits
+                    ],
+                    dim=-1,
                 )
                 pad_len = self.levels * self.p - anc_probs.shape[-1]
                 if pad_len > 0:
                     anc_probs = F.pad(anc_probs, (0, pad_len))
-                parent_ctx = torch.cat([anc_probs, F.normalize(u_prev.detach(), p=2, dim=-1)], dim=-1)
+                u_ctx = u_prev.detach() if use_detach else u_prev
+                parent_ctx = torch.cat([anc_probs, F.normalize(u_ctx, p=2, dim=-1, eps=1e-6)], dim=-1)
 
                 # Skew-symmetric bilinear triad pump B_ell(parent_ctx, f_ell) in so(M)
                 triad_pump = torch.einsum("bhni,bhnj,hijm->bhnm", parent_ctx, f_ell, W_skew[:, ell - 1])
@@ -236,10 +251,13 @@ class DynamicTopologyRouter(nn.Module):
         return base_logits.clamp(min=-50000.0, max=50000.0).to(orig_dtype), batch_size, seq_len
 
     def forward(
-        self, x: torch.Tensor, tau_override: Optional[float] = None
+        self,
+        x: torch.Tensor,
+        tau_override: Optional[float] = None,
+        detach_shells: Optional[bool] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         tau = tau_override if tau_override is not None else self.tau
-        logits, batch_size, seq_len = self._project_logits(x, tau=tau)
+        logits, batch_size, seq_len = self._project_logits(x, tau=tau, detach_shells=detach_shells)
 
         if self.tree_mode:
             logits = logits.view(batch_size, seq_len, self.num_heads, self.num_internal, self.p)
@@ -391,6 +409,7 @@ class MultiPrimeTopologyRouter(DynamicTopologyRouter):
         head_dim: Optional[int] = None,
         triad_mode: bool = False,
         d_shell: int = 8,
+        detach_shells: bool = True,
     ):
         super().__init__(
             embed_dim=embed_dim,
@@ -407,6 +426,7 @@ class MultiPrimeTopologyRouter(DynamicTopologyRouter):
             prime_arities=prime_arities,
             triad_mode=triad_mode,
             d_shell=d_shell,
+            detach_shells=detach_shells,
         )
 
 
@@ -434,6 +454,7 @@ class TriadTopologyRouter(DynamicTopologyRouter):
         head_dim: Optional[int] = None,
         prime_arities: Optional[Sequence[int]] = None,
         d_shell: int = 8,
+        detach_shells: bool = True,
     ):
         super().__init__(
             embed_dim=embed_dim,
@@ -450,7 +471,30 @@ class TriadTopologyRouter(DynamicTopologyRouter):
             prime_arities=prime_arities,
             triad_mode=True,
             d_shell=d_shell,
+            detach_shells=detach_shells,
         )
+
+
+def compute_dlsa_effective_depth(
+    num_blocks: int,
+    req_depth: int,
+    arity: int = 2,
+    min_blocks_per_leaf: int = 2,
+) -> int:
+    """
+    D-LSA (arXiv:2610.42147) sublinear leaf-count cap:
+        K_leaves(NB) = min(arity^r, max(4, floor(NB / min_blocks_per_leaf)))
+    Prevents empty/singleton leaf starvation (such as 3^5 = 243 leaves over NB = 32 blocks)
+    by returning the deepest safe tree depth <= req_depth keeping leaves populated.
+    """
+    if req_depth <= 0:
+        return 0
+    if min_blocks_per_leaf <= 0 or num_blocks <= 0:
+        return int(req_depth)
+    p = max(2, int(arity))
+    max_leaves = max(4, int(num_blocks) // max(1, int(min_blocks_per_leaf)))
+    max_depth = max(1, int(math.floor(math.log(max_leaves, p) + 1e-9)))
+    return min(int(req_depth), max_depth)
 
 
 def compute_expected_block_distance(assignments: torch.Tensor, p: int = 2) -> torch.Tensor:

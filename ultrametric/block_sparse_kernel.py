@@ -34,7 +34,7 @@ from __future__ import annotations
 
 import math
 import os
-from typing import Any, Dict, List, NamedTuple, Optional, Sequence, Tuple, Union
+from typing import Any, Callable, Dict, List, NamedTuple, Optional, Sequence, Tuple, Union
 
 import torch
 import torch.nn as nn
@@ -256,13 +256,15 @@ if HAS_TRITON:
 
     @triton.jit
     def _block_sparse_gemma4_triton_fwd_kernel(
-        Q, K, V, Out, Lists, Counts, sm_scale,
+        Q, K, V, Out, Lse, Lists, Counts, sm_scale,
         stride_qz, stride_qh, stride_qm, stride_qd,
         stride_kz, stride_kh, stride_kn, stride_kd,
         stride_vz, stride_vh, stride_vn, stride_vd,
         stride_oz, stride_oh, stride_om, stride_od,
+        stride_lz, stride_lh, stride_lm,
         H, N_CTX, NUM_RB, MAX_COUNT,
         HEAD_DIM: tl.constexpr, ROUTE_BLOCK: tl.constexpr, IS_CAUSAL: tl.constexpr,
+        STORE_LSE: tl.constexpr,
         BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr,
     ):
         start_m = tl.program_id(0)
@@ -294,6 +296,7 @@ if HAS_TRITON:
         l_i = tl.zeros([BLOCK_M], dtype=tl.float32)
         acc = tl.zeros([BLOCK_M, HEAD_DIM], dtype=tl.float32)
         log2e = 1.4426950408889634
+        ln2 = 0.6931471805599453
         qk_scale = sm_scale * log2e
 
         for t in range(0, count):
@@ -309,15 +312,16 @@ if HAS_TRITON:
                     v_base + cols[:, None] * stride_vn + offs_d[None, :] * stride_vd,
                     mask=n_valid[:, None], other=0.0,
                 )
-                qk = tl.dot(q, k) * qk_scale
+                qk = tl.dot(q, k).to(tl.float32) * qk_scale
                 keep = n_valid[None, :]
                 if IS_CAUSAL:
                     keep = keep & (offs_m[:, None] >= cols[None, :])
                 qk = tl.where(keep, qk, float("-inf"))
 
                 m_ij = tl.maximum(m_i, tl.max(qk, 1))
-                p = tl.math.exp2(qk - m_ij[:, None])
-                alpha = tl.math.exp2(m_i - m_ij)
+                safe_m_ij = tl.where(m_ij > float("-inf"), m_ij, 0.0)
+                p = tl.math.exp2(qk - safe_m_ij[:, None])
+                alpha = tl.where(m_ij > float("-inf"), tl.math.exp2(m_i - m_ij), 0.0)
                 acc = acc * alpha[:, None] + tl.dot(p.to(v.dtype), v)
                 l_i = l_i * alpha + tl.sum(p, 1)
                 m_i = m_ij
@@ -327,6 +331,144 @@ if HAS_TRITON:
             o_base + offs_m[:, None] * stride_om + offs_d[None, :] * stride_od,
             acc.to(Out.dtype.element_ty), mask=m_valid[:, None],
         )
+        if STORE_LSE:
+            l_base = Lse + off_z.to(tl.int64) * stride_lz + off_h.to(tl.int64) * stride_lh
+            lse_val = tl.where(
+                l_i > 0.0,
+                m_i * ln2 + tl.math.log(tl.maximum(l_i, 1e-38)),
+                float("-inf"),
+            )
+            tl.store(l_base + offs_m * stride_lm, lse_val, mask=m_valid)
+
+
+# ============================================================================
+# HiLS Causal Landmark Block (arXiv:2607.02980)
+# ============================================================================
+
+def compute_hils_causal_landmarks(
+    k: torch.Tensor,
+    v: torch.Tensor,
+    route_block: int = ROUTE_BLOCK,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """
+    Computes 1 causal running-summary landmark (L_b^K, L_b^V) per route block b in [0, NB - 1].
+
+    Each landmark is the exact mean over valid tokens in block b (handling partial tail blocks
+    without zero-padding dilution), returned in float32 with shape (B, H, NB, D).
+    """
+    B, H, S, D = k.shape
+    RB = int(route_block)
+    NB = (S + RB - 1) // RB
+    if S == 0 or NB == 0:
+        empty = torch.empty((B, H, 0, D), dtype=torch.float32, device=k.device)
+        return empty, empty
+
+    pad_len = NB * RB - S
+    k_f = k.float()
+    v_f = v.float()
+    if pad_len > 0:
+        k_f = F.pad(k_f, (0, 0, 0, pad_len), value=0.0)
+        v_f = F.pad(v_f, (0, 0, 0, pad_len), value=0.0)
+
+    k_sum = k_f.view(B, H, NB, RB, D).sum(dim=3)
+    v_sum = v_f.view(B, H, NB, RB, D).sum(dim=3)
+
+    lens = torch.full((NB,), float(RB), dtype=torch.float32, device=k.device)
+    lens[-1] = float(S - (NB - 1) * RB)
+    inv_lens = (1.0 / lens.clamp(min=1.0)).view(1, 1, NB, 1)
+
+    return k_sum * inv_lens, v_sum * inv_lens
+
+
+def _fuse_hils_causal_landmarks(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    out_sparse: torch.Tensor,
+    lse_sparse: torch.Tensor,
+    block_lists: BlockLists,
+    route_block: int,
+    is_causal: bool,
+    sm_scale: float,
+    hils_landmark_weight: float = 1.0,
+) -> torch.Tensor:
+    """
+    Fuses strictly antecedent unrouted HiLS block landmarks (L_0..qb-1) into the sparse prefill
+    output via exact online log-sum-exp merging (arXiv:2607.02980).
+    """
+    B, H, S, D = q.shape
+    RB = int(route_block)
+    NB = (S + RB - 1) // RB
+    if NB <= 1 or S == 0:
+        return out_sparse
+
+    k_lm, v_lm = compute_hils_causal_landmarks(k, v, route_block=RB)  # (B, H, NB, D)
+
+    # Mark blocks already present in block_lists so routed blocks are never double-counted.
+    # Use scatter_add_ so zero-padded inactive slots (index 0) cannot clobber valid sink block 0.
+    routed_cnt = torch.zeros((B, H, NB, NB), dtype=torch.int32, device=q.device)
+    lists = block_lists.lists.long().clamp(0, NB - 1)
+    counts = block_lists.counts
+    max_c = int(block_lists.max_count)
+    if max_c > 0:
+        slot_idx = torch.arange(max_c, device=q.device).view(1, 1, 1, max_c)
+        slot_valid = (slot_idx < counts.unsqueeze(-1)).to(torch.int32)
+        routed_cnt.scatter_add_(-1, lists, slot_valid)
+    routed_mask = routed_cnt > 0
+
+    qb_idx = torch.arange(NB, device=q.device).view(1, 1, NB, 1)
+    kb_idx = torch.arange(NB, device=q.device).view(1, 1, 1, NB)
+    if is_causal:
+        lm_allowed = (kb_idx < qb_idx) & (~routed_mask)
+    else:
+        lm_allowed = (kb_idx != qb_idx) & (~routed_mask)
+
+    if not bool(lm_allowed.any().item()):
+        return out_sparse
+
+    lm_bias = math.log(max(float(hils_landmark_weight), 1e-12)) if hils_landmark_weight != 1.0 else 0.0
+    out_merged = out_sparse.clone()
+
+    for qb in range(NB):
+        row_lm_mask = lm_allowed[:, :, qb, :]  # (B, H, NB)
+        if not bool(row_lm_mask.any().item()):
+            continue
+        q_start = qb * RB
+        q_end = min(S, (qb + 1) * RB)
+        if q_end <= q_start:
+            continue
+
+        q_chunk = q[:, :, q_start:q_end, :].float()  # (B, H, L_q, D)
+        lm_scores = torch.matmul(q_chunk, k_lm.transpose(-2, -1)) * sm_scale
+        if lm_bias != 0.0:
+            lm_scores = lm_scores + lm_bias
+        lm_scores = lm_scores.masked_fill(~row_lm_mask.unsqueeze(2), float("-inf"))
+
+        lse_lm = torch.logsumexp(lm_scores, dim=-1)  # (B, H, L_q)
+        w_lm_local = F.softmax(lm_scores, dim=-1).nan_to_num(0.0)
+        out_lm = torch.matmul(w_lm_local, v_lm)  # (B, H, L_q, D)
+
+        lse_s = lse_sparse[:, :, q_start:q_end]  # (B, H, L_q)
+        has_lm = torch.isfinite(lse_lm)
+        has_s = torch.isfinite(lse_s)
+        both = has_lm & has_s
+
+        lse_tot = torch.logaddexp(lse_s, lse_lm)
+        alpha_s = torch.where(
+            both,
+            torch.exp(lse_s - lse_tot),
+            torch.where(has_s, torch.ones_like(lse_s), torch.zeros_like(lse_s)),
+        )
+        alpha_l = torch.where(
+            both,
+            torch.exp(lse_lm - lse_tot),
+            torch.where(has_lm, torch.ones_like(lse_lm), torch.zeros_like(lse_lm)),
+        )
+        out_s_chunk = out_sparse[:, :, q_start:q_end, :].float()
+        merged_chunk = (alpha_s.unsqueeze(-1) * out_s_chunk + alpha_l.unsqueeze(-1) * out_lm).to(q.dtype)
+        out_merged[:, :, q_start:q_end, :] = merged_chunk
+
+    return out_merged
 
 
 # ============================================================================
@@ -341,10 +483,11 @@ def _cpu_vectorized_block_gather_prefill(
     route_block: int = ROUTE_BLOCK,
     is_causal: bool = True,
     sm_scale: float = 1.0,
-) -> torch.Tensor:
+    return_lse: bool = False,
+) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
     """
-    Vectorized block-gather tile loop for CPU/MPS without materializing the dense S x S mask
-    or computing skipped key blocks.
+    Vectorized block-gather tile loop for CPU/MPS/CUDA fallback without materializing the dense
+    S x S mask or computing skipped key blocks.
 
     Tiles query sequence into blocks of size R_B = route_block (default 128).
     For each query block qb, gathers strictly the active key blocks from block_lists.lists,
@@ -358,9 +501,15 @@ def _cpu_vectorized_block_gather_prefill(
     max_count = block_lists.max_count
 
     if max_count == 0 or S == 0:
-        return torch.zeros_like(q)
+        z = torch.zeros_like(q)
+        if return_lse:
+            lse_empty = torch.full((B, H, S), float("-inf"), dtype=torch.float32, device=q.device)
+            return z, lse_empty
+        return z
 
     out = torch.empty_like(q)
+    lse_out = torch.full((B, H, S), float("-inf"), dtype=torch.float32, device=q.device) if return_lse else None
+
     pad_len = NB * RB - S
     if pad_len > 0:
         k_pad = F.pad(k, (0, 0, 0, pad_len), value=0.0)
@@ -413,10 +562,14 @@ def _cpu_vectorized_block_gather_prefill(
             valid_mask = valid_mask & (k_positions <= q_positions)
 
         scores = scores.masked_fill(~valid_mask, float("-inf"))
+        if lse_out is not None:
+            lse_out[:, :, q_start:q_end] = torch.logsumexp(scores, dim=-1)
         weights = F.softmax(scores, dim=-1).nan_to_num(0.0)
         out_chunk = torch.matmul(weights, v_active.float()).to(q.dtype)
         out[:, :, q_start:q_end, :] = out_chunk
 
+    if lse_out is not None:
+        return out, lse_out
     return out
 
 
@@ -433,6 +586,8 @@ def block_sparse_gemma4_prefill(
     route_block: int = ROUTE_BLOCK,
     is_causal: bool = True,
     sm_scale: Optional[float] = 1.0,
+    enable_hils_landmark: bool = False,
+    hils_landmark_weight: float = 1.0,
 ) -> torch.Tensor:
     """
     Physical Block-Sparse Prefill Kernel for Google Gemma 4 31B (arXiv:2607.02770).
@@ -440,21 +595,26 @@ def block_sparse_gemma4_prefill(
     Given compiled BlockLists(lists, counts, max_count) of block size R_B = 128 tokens,
     executes physical block-sparse attention over full 512-D post-RoPE (q, k) and pre-k_norm v
     exclusively over active blocks in BlockLists:
-    - Uses Triton @triton.jit on CUDA when available.
-    - Uses a vectorized block-gather tile loop on CPU/MPS without materializing the dense S x S mask
-      or computing skipped key blocks.
+    - Uses Triton @triton.jit on CUDA for both torch.bfloat16 and torch.float16 (with FP32
+      softmax and output accumulation).
+    - Uses a vectorized block-gather tile loop on CPU/MPS/fallback without materializing the
+      dense S x S mask or computing skipped key blocks.
+    - When `enable_hils_landmark=True` (HiLS, arXiv:2607.02980), fuses 1 causal running-summary
+      landmark KV per unrouted antecedent block via exact online log-sum-exp merging.
 
     Args:
-        q: (B, H_q, S, 512) post-RoPE query tensor.
-        k: (B, H_kv, S, 512) or (B, H_q, S, 512) post-RoPE key tensor.
-        v: (B, H_kv, S, 512) or (B, H_q, S, 512) value tensor (post-v_norm on pre-k_norm k_raw).
+        q: (B, H_q, S, D) post-RoPE query tensor (float32, float16, or bfloat16).
+        k: (B, H_kv, S, D) or (B, H_q, S, D) post-RoPE key tensor.
+        v: (B, H_kv, S, D) or (B, H_q, S, D) value tensor (post-v_norm on pre-k_norm k_raw).
         block_lists: Compiled BlockLists object (lists, counts, max_count).
         route_block: Block size R_B (default 128).
         is_causal: Token-level causal masking.
         sm_scale: Attention scaling factor (default 1.0 per Gemma 4 specification).
+        enable_hils_landmark: Enable HiLS causal landmark block fusion (default False).
+        hils_landmark_weight: Relative softmax weight for landmark tokens (default 1.0).
 
     Returns:
-        out: (B, H_q, S, 512) block-sparse attention output tensor in q.dtype.
+        out: (B, H_q, S, D) block-sparse attention output tensor in q.dtype.
     """
     if q.dim() != 4:
         raise ValueError(f"Expected q of shape (B, H, S, D), got {q.shape}")
@@ -467,40 +627,376 @@ def block_sparse_gemma4_prefill(
         v = _repeat_kv(v, H // v.shape[1])
 
     scale = 1.0 if sm_scale is None else float(sm_scale)
+    bm = min(16 if D >= 512 else (32 if D >= 256 else 64), route_block)
+    bn = min(16 if D >= 512 else (32 if D >= 256 else 64), route_block)
+    triton_shape_ok = (
+        D >= 16
+        and (D & (D - 1)) == 0
+        and bm >= 16
+        and bn >= 16
+        and (route_block % bm) == 0
+        and (route_block % bn) == 0
+    )
     use_cuda_triton = (
         HAS_TRITON
         and q.is_cuda
         and not _INTERPRET
-        and q.dtype == torch.float16
+        and q.dtype in (torch.float16, torch.bfloat16)
+        and triton_shape_ok
+        and S > 0
+        and int(block_lists.max_count) > 0
     )
 
     if use_cuda_triton:
+        q_t = q.contiguous()
+        k_t = k.to(q.dtype).contiguous()
+        v_t = v.to(q.dtype).contiguous()
         NB = (S + route_block - 1) // route_block
-        lists = block_lists.lists.to(torch.int32).contiguous()
-        counts = block_lists.counts.to(torch.int32).contiguous()
+        lists = block_lists.lists.to(device=q.device, dtype=torch.int32).contiguous()
+        counts = block_lists.counts.to(device=q.device, dtype=torch.int32).contiguous()
         max_count = int(block_lists.max_count)
 
-        bm = 16 if D >= 512 else (32 if D >= 256 else 64)
-        bn = 16 if D >= 512 else (32 if D >= 256 else 64)
-        out = torch.empty_like(q)
+        out = torch.empty_like(q_t)
+        lse_buf = (
+            torch.empty((B, H, S), dtype=torch.float32, device=q.device)
+            if enable_hils_landmark
+            else torch.empty((1, 1, 1), dtype=torch.float32, device=q.device)
+        )
 
         grid = (triton.cdiv(S, bm), B * H)
         _block_sparse_gemma4_triton_fwd_kernel[grid](
-            q, k, v, out, lists, counts, scale,
-            *q.stride(), *k.stride(), *v.stride(), *out.stride(),
+            q_t, k_t, v_t, out, lse_buf, lists, counts, scale,
+            *q_t.stride(), *k_t.stride(), *v_t.stride(), *out.stride(),
+            *lse_buf.stride(),
             H, S, NB, max_count,
             HEAD_DIM=D, ROUTE_BLOCK=route_block, IS_CAUSAL=bool(is_causal),
+            STORE_LSE=bool(enable_hils_landmark),
             BLOCK_M=bm, BLOCK_N=bn,
             num_warps=4, num_stages=1,
         )
+        if enable_hils_landmark:
+            out = _fuse_hils_causal_landmarks(
+                q_t, k_t, v_t, out, lse_buf, block_lists,
+                route_block=route_block,
+                is_causal=bool(is_causal),
+                sm_scale=scale,
+                hils_landmark_weight=hils_landmark_weight,
+            )
         return out
     else:
+        if enable_hils_landmark:
+            out, lse_buf = _cpu_vectorized_block_gather_prefill(
+                q, k, v, block_lists,
+                route_block=route_block,
+                is_causal=is_causal,
+                sm_scale=scale,
+                return_lse=True,
+            )
+            return _fuse_hils_causal_landmarks(
+                q, k, v, out, lse_buf, block_lists,
+                route_block=route_block,
+                is_causal=bool(is_causal),
+                sm_scale=scale,
+                hils_landmark_weight=hils_landmark_weight,
+            )
         return _cpu_vectorized_block_gather_prefill(
             q, k, v, block_lists,
             route_block=route_block,
             is_causal=is_causal,
             sm_scale=scale,
         )
+
+
+# ============================================================================
+# JSSA / CVSA / CertKV / KVFetch Decode Helpers
+# ============================================================================
+
+def compute_jssa_projection(
+    q_samples: torch.Tensor,
+    k_samples: torch.Tensor,
+    rank: int = 64,
+    eps: float = 1e-8,
+) -> torch.Tensor:
+    """
+    Computes the JSSA (arXiv:2610.19026) closed-form balanced joint Gram subspace projection:
+      G_Q_tilde = (Q_bar^T Q_bar) / tr(Q_bar^T Q_bar)
+      G_K_tilde = (K^T K) / tr(K^T K)
+      M* = TopEig(G_Q_tilde + G_K_tilde; r) in St(D, r),  r <= 64.
+
+    Args:
+        q_samples: (B, H_q, S_q, D) query samples (averaged across GQA group to H_kv).
+        k_samples: (B, H_kv, S_k, D) key samples.
+        rank: Target sketch rank (clamped to [1, min(64, D)]).
+        eps: Trace floor for degenerate zero inputs.
+
+    Returns:
+        proj: (H_kv, D, eff_rank) float32 orthonormal basis (proj^T @ proj = I).
+    """
+    if q_samples.dim() != 4 or k_samples.dim() != 4:
+        raise ValueError(
+            f"Expected 4D (B, H, S, D) tensors for q_samples and k_samples, "
+            f"got {q_samples.shape} and {k_samples.shape}"
+        )
+    B, H_q, S_q, D = q_samples.shape
+    H_kv = k_samples.shape[1]
+    eff_rank = max(1, min(int(rank), 64, D))
+    device = k_samples.device
+
+    if S_q == 0 and k_samples.shape[2] == 0:
+        eye = torch.eye(D, eff_rank, dtype=torch.float32, device=device)
+        return eye.unsqueeze(0).expand(H_kv, D, eff_rank).contiguous()
+
+    G = max(1, H_q // H_kv)
+    q_f = q_samples.float()
+    if H_q != H_kv:
+        q_bar = q_f.view(B, H_kv, G, S_q, D).mean(dim=2)
+    else:
+        q_bar = q_f
+    k_f = k_samples.float()
+
+    g_q = torch.einsum("bhsd,bhse->hde", q_bar, q_bar)
+    tr_q = g_q.diagonal(dim1=-2, dim2=-1).sum(dim=-1, keepdim=True).unsqueeze(-1)
+    g_q_norm = torch.where(tr_q > eps, g_q / tr_q.clamp(min=eps), torch.zeros_like(g_q))
+
+    g_k = torch.einsum("bhsd,bhse->hde", k_f, k_f)
+    tr_k = g_k.diagonal(dim1=-2, dim2=-1).sum(dim=-1, keepdim=True).unsqueeze(-1)
+    g_k_norm = torch.where(tr_k > eps, g_k / tr_k.clamp(min=eps), torch.zeros_like(g_k))
+
+    g_bal = 0.5 * (g_q_norm + g_k_norm)
+    g_bal = 0.5 * (g_bal + g_bal.transpose(-2, -1))
+
+    # Add tiny diagonal tie-breaker for zero-matrix stability
+    zero_gram = (g_bal.abs().amax(dim=(-2, -1)) <= eps)
+    if bool(zero_gram.any().item()):
+        eye_d = torch.eye(D, dtype=torch.float32, device=device)
+        g_bal = torch.where(zero_gram.view(H_kv, 1, 1), eye_d.unsqueeze(0), g_bal)
+
+    _, evecs = torch.linalg.eigh(g_bal)
+    proj = evecs[:, :, -eff_rank:].flip(dims=[-1]).contiguous()
+    return proj
+
+
+def _compute_block_key_means(
+    k_cache: torch.Tensor,
+    route_block: int = ROUTE_BLOCK,
+) -> torch.Tensor:
+    """Computes exact per-block key means (B, H_kv, NB, D) in float32 without padding dilution."""
+    B, H_kv, L_kv, D = k_cache.shape
+    RB = int(route_block)
+    NB = (L_kv + RB - 1) // RB
+    if L_kv == 0 or NB == 0:
+        return torch.empty((B, H_kv, 0, D), dtype=torch.float32, device=k_cache.device)
+    pad_len = NB * RB - L_kv
+    k_f = k_cache.float()
+    if pad_len > 0:
+        k_f = F.pad(k_f, (0, 0, 0, pad_len), value=0.0)
+    k_sum = k_f.view(B, H_kv, NB, RB, D).sum(dim=3)
+    lens = torch.full((NB,), float(RB), dtype=torch.float32, device=k_cache.device)
+    lens[-1] = float(L_kv - (NB - 1) * RB)
+    return k_sum / lens.clamp(min=1.0).view(1, 1, NB, 1)
+
+
+def build_jssa_block_sketches(
+    k_cache: torch.Tensor,
+    proj: Optional[torch.Tensor] = None,
+    route_block: int = ROUTE_BLOCK,
+    rank: int = 64,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """
+    Projects per-block mean keys into a rank <= 64 JSSA subspace for gather-free GQA block scoring.
+
+    Args:
+        k_cache: (B, H_kv, L_kv, D) key cache tensor.
+        proj: Optional precomputed (H_kv, D, r) or (D, r) orthonormal projection matrix.
+        route_block: Block size R_B (default 128).
+        rank: Sketch rank if `proj` is not supplied (clamped to <= 64).
+
+    Returns:
+        k_sketch: (B, H_kv, NB, r) float32 block sketches.
+        proj: (H_kv, D, r) float32 projection matrix used.
+    """
+    B, H_kv, L_kv, D = k_cache.shape
+    eff_rank = max(1, min(int(rank), 64, D))
+    k_blk = _compute_block_key_means(k_cache, route_block=route_block)  # (B, H_kv, NB, D)
+
+    if proj is None:
+        proj_use = compute_jssa_projection(k_blk, k_blk, rank=eff_rank)
+    else:
+        proj_use = proj.to(device=k_cache.device, dtype=torch.float32)
+        if proj_use.dim() == 2:
+            proj_use = proj_use.unsqueeze(0).expand(H_kv, D, proj_use.shape[-1]).contiguous()
+        elif proj_use.shape[0] == 1 and H_kv > 1:
+            proj_use = proj_use.expand(H_kv, D, proj_use.shape[-1]).contiguous()
+
+    k_sketch = torch.einsum("bhnd,hdr->bhnr", k_blk, proj_use)
+    return k_sketch, proj_use
+
+
+def _mark_blocks_in_mask(
+    mask: torch.Tensor,
+    block_indices: torch.Tensor,
+    route_block: int,
+    seq_len: int,
+) -> torch.Tensor:
+    """Vectorized marking of full route blocks into (B, H, L_kv) boolean token mask."""
+    B, H, L_kv = mask.shape
+    if L_kv <= 0 or block_indices.numel() == 0:
+        return mask
+    idx = block_indices.to(device=mask.device, dtype=torch.long)
+    if idx.dim() == 2:
+        idx = idx.unsqueeze(-1)
+    if idx.shape[1] != H:
+        idx = idx.repeat_interleave(H // idx.shape[1], dim=1)
+    NB = (seq_len + route_block - 1) // route_block
+    idx = idx.clamp(0, max(0, NB - 1))
+    rb_offs = torch.arange(route_block, device=mask.device, dtype=torch.long).view(1, 1, 1, route_block)
+    tok_pos = (idx.unsqueeze(-1) * route_block + rb_offs).reshape(B, H, -1)
+    valid = tok_pos < seq_len
+    safe_pos = tok_pos.clamp(0, seq_len - 1)
+    mask.scatter_(-1, safe_pos, mask.gather(-1, safe_pos) | valid)
+    return mask
+
+
+def _eval_sparse_decode_step(
+    q: torch.Tensor,
+    k_cache: torch.Tensor,
+    v_cache: torch.Tensor,
+    mask: torch.Tensor,
+    scale: float,
+    need_v_active_sum: bool = False,
+) -> Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor], torch.Tensor]:
+    """
+    Evaluates sparse single-token decode attention over `mask` (B, H_q, L_kv) in FP32 accumulation.
+
+    Automatically takes a gather-free GQA path (zero _repeat_kv memory amplification) whenever
+    H_kv < H_q and masks are shared within each KV head group.
+
+    Returns:
+        out_fp32: (B, H_q, 1, D) float32 attention output.
+        lse_sparse: (B, H_q) float32 log-sum-exp over active tokens.
+        v_active_sum: Optional (B, H_q, D) float32 sum of active values (when need_v_active_sum=True).
+        counts: (B, H_q) int64 number of active tokens per head.
+    """
+    B, H, _, D = q.shape
+    H_kv = k_cache.shape[1]
+    L_kv = k_cache.shape[-2]
+    device = q.device
+
+    counts = mask.sum(dim=-1)  # (B, H)
+    max_k = int(counts.max().item()) if counts.numel() > 0 else 0
+    if max_k <= 0 or L_kv <= 0:
+        out_zero = torch.zeros((B, H, 1, D), dtype=torch.float32, device=device)
+        lse_zero = torch.full((B, H), float("-inf"), dtype=torch.float32, device=device)
+        v_sum_zero = torch.zeros((B, H, D), dtype=torch.float32, device=device) if need_v_active_sum else None
+        return out_zero, lse_zero, v_sum_zero, counts
+
+    # Check if GQA group shares an identical mask -> gather strictly at H_kv (no _repeat_kv!)
+    G = H // H_kv
+    gqa_shared = False
+    if H_kv < H and H % H_kv == 0:
+        mask_grp = mask.view(B, H_kv, G, L_kv)
+        gqa_shared = bool((mask_grp == mask_grp[:, :, :1, :]).all().item())
+
+    if gqa_shared:
+        mask_kv = mask.view(B, H_kv, G, L_kv)[:, :, 0, :]  # (B, H_kv, L_kv)
+        counts_kv = mask_kv.sum(dim=-1)  # (B, H_kv)
+        max_k_kv = int(counts_kv.max().item())
+        _, idx_kv = torch.sort(mask_kv.to(torch.int8), dim=-1, descending=True)
+        gather_idx_kv = idx_kv[:, :, :max_k_kv]  # (B, H_kv, max_k_kv)
+
+        t_idx = torch.arange(max_k_kv, device=device).view(1, 1, max_k_kv)
+        valid_kv = t_idx < counts_kv.unsqueeze(-1)  # (B, H_kv, max_k_kv)
+
+        idx_exp = gather_idx_kv.unsqueeze(-1).expand(-1, -1, -1, D)
+        k_act_kv = torch.gather(k_cache, dim=2, index=idx_exp).float()  # (B, H_kv, max_k_kv, D)
+        v_act_kv = torch.gather(v_cache, dim=2, index=idx_exp).float()  # (B, H_kv, max_k_kv, D)
+
+        q_g = q.squeeze(2).view(B, H_kv, G, D).float()
+        scores = torch.einsum("bhgd,bhkd->bhgk", q_g, k_act_kv) * scale
+        scores = scores.masked_fill(~valid_kv.unsqueeze(2), float("-inf"))
+        lse_sparse = torch.logsumexp(scores, dim=-1).reshape(B, H)
+        weights = F.softmax(scores, dim=-1).nan_to_num(0.0)
+        out_fp32 = torch.einsum("bhgk,bhkd->bhgd", weights, v_act_kv).reshape(B, H, 1, D)
+
+        v_active_sum = None
+        if need_v_active_sum:
+            v_sum_kv = (v_act_kv * valid_kv.unsqueeze(-1).float()).sum(dim=2)  # (B, H_kv, D)
+            v_active_sum = v_sum_kv.repeat_interleave(G, dim=1)
+        return out_fp32, lse_sparse, v_active_sum, counts
+
+    # General per-Q-head gather path
+    k_rep = _repeat_kv(k_cache, G) if H_kv != H else k_cache
+    v_rep = _repeat_kv(v_cache, G) if H_kv != H else v_cache
+
+    _, idx = torch.sort(mask.to(torch.int8), dim=-1, descending=True)
+    gather_idx = idx[:, :, :max_k]  # (B, H, max_k)
+
+    t_idx = torch.arange(max_k, device=device).view(1, 1, max_k)
+    valid_mask = t_idx < counts.unsqueeze(-1)  # (B, H, max_k)
+
+    idx_expanded = gather_idx.unsqueeze(-1).expand(-1, -1, -1, D)
+    k_active = torch.gather(k_rep, dim=2, index=idx_expanded).float()  # (B, H, max_k, D)
+    v_active = torch.gather(v_rep, dim=2, index=idx_expanded).float()  # (B, H, max_k, D)
+
+    scores = torch.matmul(q.float(), k_active.transpose(-2, -1)) * scale  # (B, H, 1, max_k)
+    scores = scores.masked_fill(~valid_mask.unsqueeze(2), float("-inf"))
+    lse_sparse = torch.logsumexp(scores, dim=-1).squeeze(-1)  # (B, H)
+    weights = F.softmax(scores, dim=-1).nan_to_num(0.0)
+    out_fp32 = torch.matmul(weights, v_active)  # (B, H, 1, D)
+
+    v_active_sum = None
+    if need_v_active_sum:
+        v_active_sum = (v_active * valid_mask.unsqueeze(-1).float()).sum(dim=2)  # (B, H, D)
+    return out_fp32, lse_sparse, v_active_sum, counts
+
+
+def _compute_cvsa_coverage(
+    lse_sparse: torch.Tensor,
+    head_block_scores: torch.Tensor,
+    mask: torch.Tensor,
+    route_block: int,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """
+    Computes CVSA (arXiv:2611.10634) LSE attention-mass coverage:
+      lse_unrouted = logsumexp_{b: u_b > 0}(log(u_b) + s_hat_b)
+      lse_est      = logaddexp(lse_sparse, lse_unrouted)
+      coverage     = exp(lse_sparse - lse_est) in [0, 1]
+
+    Returns:
+        coverage: (B, H) float32 in [0, 1].
+        lse_est: (B, H) float32 estimated total log-sum-exp.
+        unselected_per_block: (B, H, NB) float32 count of unselected tokens per block.
+    """
+    B, H, L_kv = mask.shape
+    RB = int(route_block)
+    NB = head_block_scores.shape[-1]
+    pad_len = NB * RB - L_kv
+
+    unselected = ~mask  # (B, H, L_kv)
+    if pad_len > 0:
+        unselected_pad = F.pad(unselected, (0, pad_len), value=False)
+    else:
+        unselected_pad = unselected
+    unselected_per_block = unselected_pad.view(B, H, NB, RB).sum(dim=-1).float()  # (B, H, NB)
+
+    has_unselected = unselected_per_block > 0.0
+    log_u = torch.where(
+        has_unselected,
+        torch.log(unselected_per_block.clamp(min=1.0)) + head_block_scores,
+        torch.full_like(head_block_scores, float("-inf")),
+    )
+    lse_unrouted = torch.logsumexp(log_u, dim=-1)  # (B, H)
+    lse_est = torch.logaddexp(lse_sparse, lse_unrouted)
+
+    any_unselected = has_unselected.any(dim=-1)
+    both_finite = torch.isfinite(lse_sparse) & torch.isfinite(lse_est)
+    cov_raw = torch.exp((lse_sparse - lse_est).clamp(max=0.0))
+    coverage = torch.where(
+        ~any_unselected,
+        torch.ones_like(lse_sparse),
+        torch.where(both_finite, cov_raw, torch.zeros_like(lse_sparse)),
+    )
+    return coverage.clamp(0.0, 1.0), lse_est, unselected_per_block
 
 
 # ============================================================================
@@ -521,7 +1017,22 @@ def span_shielded_gemma4_decode(
     sm_scale: Optional[float] = 1.0,
     active_mask: Optional[torch.Tensor] = None,
     decode_k: int = 0,
-) -> torch.Tensor:
+    enable_jssa: bool = False,
+    jssa_rank: int = 64,
+    jssa_top_k: int = 4,
+    jssa_proj: Optional[torch.Tensor] = None,
+    jssa_k_sketch: Optional[torch.Tensor] = None,
+    enable_cvsa: bool = False,
+    cvsa_threshold: float = 0.90,
+    cvsa_expand_blocks: int = 2,
+    cvsa_max_rounds: int = 2,
+    enable_certkv: bool = False,
+    v_tail_mean: Optional[torch.Tensor] = None,
+    enable_kvfetch: bool = False,
+    kvfetch_prefetch_blocks: Optional[torch.Tensor] = None,
+    kvfetch_callback: Optional[Callable[[torch.Tensor], None]] = None,
+    return_stats: bool = False,
+) -> Union[torch.Tensor, Tuple[torch.Tensor, Dict[str, Any]]]:
     """
     Span-Shielded Autoregressive Decode Kernel for Google Gemma 4 31B (arXiv:2607.02770).
 
@@ -530,10 +1041,21 @@ def span_shielded_gemma4_decode(
     Query-Tail shielded token spans (_darksnail_shield_tokens), completely eliminating full-context
     O(L_kv) KV scans.
 
+    Optional Dec-2026 mathematically verified decode controls (all disabled by default for 100%
+    backward compatibility):
+      - JSSA (arXiv:2610.19026): Low-rank joint subspace block sketch scoring (rank <= 64)
+        for gather-free GQA block selection at H_kv granularity.
+      - CVSA (arXiv:2611.10634): Closed-loop LSE coverage monitor (`exp(lse_sparse - lse_est)`)
+        automatically expanding top-k unselected blocks whenever coverage < `cvsa_threshold`.
+      - CertKV (arXiv:2608.21541): 1-slot evicted-tail mean residual compensation
+        `o_cert = c * o_sparse + (1 - c) * mu_tail`.
+      - KVFetch (arXiv:2610.08811): `+1` sequential next-block prefetch hook
+        `min(b* + 1, NB - 1)`.
+
     Args:
-        q: (B, H_q, 1, 512) post-RoPE decode query vector.
-        k_cache: (B, H_kv, L_kv, 512) or (B, H_q, L_kv, 512) total key cache.
-        v_cache: (B, H_kv, L_kv, 512) or (B, H_q, L_kv, 512) total value cache.
+        q: (B, H_q, 1, D) post-RoPE decode query vector.
+        k_cache: (B, H_kv, L_kv, D) or (B, H_q, L_kv, D) total key cache.
+        v_cache: (B, H_kv, L_kv, D) or (B, H_q, L_kv, D) total value cache.
         branch_id: Optional (B, H_q, L_kv) integer routing tree branch assignments.
         shield_tokens: Optional (B, H_q, K_sh) tensor of cached top-96 Beltrami outlier tokens.
         r: Tree depth for branch matching (default 5).
@@ -543,21 +1065,91 @@ def span_shielded_gemma4_decode(
         sm_scale: Attention scaling factor (default 1.0 per Gemma 4).
         active_mask: Optional explicit (B, H_q, L_kv) boolean mask override.
         decode_k: Optional live decode neighborhood pooling tokens (default 0).
+        enable_jssa: Enable JSSA low-rank joint subspace block selection (default False).
+        jssa_rank: JSSA subspace rank <= 64 (default 64).
+        jssa_top_k: Number of top JSSA blocks selected per KV head (default 4).
+        jssa_proj: Optional precomputed (H_kv, D, r) JSSA projection matrix.
+        jssa_k_sketch: Optional precomputed (B, H_kv, NB, r) JSSA block sketches.
+        enable_cvsa: Enable CVSA closed-loop LSE coverage recovery (default False).
+        cvsa_threshold: Coverage threshold below which CVSA expands blocks (default 0.90).
+        cvsa_expand_blocks: Blocks added per CVSA recovery round (default 2).
+        cvsa_max_rounds: Maximum CVSA recovery rounds (default 2).
+        enable_certkv: Enable CertKV 1-slot evicted-tail mean compensation (default False).
+        v_tail_mean: Optional precomputed (B, H_kv|H_q, 1|None, D) evicted-tail mean value.
+        enable_kvfetch: Enable KVFetch +1 sequential next-block prefetch hook (default False).
+        kvfetch_prefetch_blocks: Optional prefetched block indices from prior decode step.
+        kvfetch_callback: Optional callback invoked with next-step prefetched block tensor.
+        return_stats: If True, return `(out, stats_dict)` with coverage/prefetch diagnostics.
 
     Returns:
-        out: (B, H_q, 1, 512) decode attention output in q.dtype.
+        out (or `(out, stats)` if `return_stats=True`): (B, H_q, 1, D) decode output in q.dtype.
     """
     B, H, _, D = q.shape
+    H_kv = k_cache.shape[1]
     L_kv = k_cache.shape[-2]
     device = q.device
     scale = 1.0 if sm_scale is None else float(sm_scale)
+    RB = int(route_block)
+    NB = (L_kv + RB - 1) // RB if L_kv > 0 else 0
 
-    if k_cache.shape[1] != H:
-        k_cache = _repeat_kv(k_cache, H // k_cache.shape[1])
-    if v_cache.shape[1] != H:
-        v_cache = _repeat_kv(v_cache, H // v_cache.shape[1])
+    if L_kv <= 0:
+        out_empty = torch.zeros_like(q)
+        if return_stats:
+            return out_empty, {
+                "coverage_initial": torch.ones((B, H), dtype=torch.float32, device=device),
+                "coverage_final": torch.ones((B, H), dtype=torch.float32, device=device),
+                "cvsa_expanded_heads": 0,
+                "cvsa_rounds": 0,
+                "active_tokens_mean": 0.0,
+                "prefetched_blocks": None,
+                "certkv_tail_weight_mean": 0.0,
+            }
+        return out_empty
+
+    G = H // H_kv
+    use_jssa = bool(enable_jssa or jssa_proj is not None or jssa_k_sketch is not None)
+    need_block_scores = bool(use_jssa or enable_cvsa or enable_certkv or enable_kvfetch)
+
+    head_block_scores: Optional[torch.Tensor] = None
+    kv_block_scores: Optional[torch.Tensor] = None
+
+    if need_block_scores:
+        q_g = q.squeeze(2).view(B, H_kv, G, D).float()
+        if use_jssa:
+            eff_rank = max(1, min(int(jssa_rank), 64, D))
+            if jssa_k_sketch is not None:
+                k_sketch = jssa_k_sketch.to(device=device, dtype=torch.float32)
+                if jssa_proj is not None:
+                    proj_use = jssa_proj.to(device=device, dtype=torch.float32)
+                    if proj_use.dim() == 2:
+                        proj_use = proj_use.unsqueeze(0).expand(H_kv, D, proj_use.shape[-1]).contiguous()
+                else:
+                    _, proj_use = build_jssa_block_sketches(
+                        k_cache, proj=None, route_block=RB, rank=k_sketch.shape[-1]
+                    )
+            else:
+                proj_in = (
+                    jssa_proj
+                    if jssa_proj is not None
+                    else compute_jssa_projection(q, k_cache, rank=eff_rank)
+                )
+                k_sketch, proj_use = build_jssa_block_sketches(
+                    k_cache, proj=proj_in, route_block=RB, rank=eff_rank
+                )
+            q_sketch = torch.einsum("bhgd,hdr->bhgr", q_g, proj_use)
+            head_block_scores = (
+                torch.einsum("bhgr,bhnr->bhgn", q_sketch, k_sketch) * scale
+            ).reshape(B, H, NB)
+            kv_block_scores = head_block_scores.view(B, H_kv, G, NB).max(dim=2).values
+        else:
+            k_blk = _compute_block_key_means(k_cache, route_block=RB)  # (B, H_kv, NB, D)
+            head_block_scores = (
+                torch.einsum("bhgd,bhnd->bhgn", q_g, k_blk) * scale
+            ).reshape(B, H, NB)
+            kv_block_scores = head_block_scores.view(B, H_kv, G, NB).max(dim=2).values
 
     # Construct active token mask if not passed explicitly
+    prefetched_blocks: Optional[torch.Tensor] = None
     if active_mask is None:
         mask = torch.zeros((B, H, L_kv), dtype=torch.bool, device=device)
 
@@ -567,7 +1159,7 @@ def span_shielded_gemma4_decode(
 
         # 2. Sink block 0 / sink token
         if sink_block:
-            sink_len = min(route_block, L_kv)
+            sink_len = min(RB, L_kv)
             mask[:, :, :sink_len] = True
 
         # 3. Ultrametric routed prefix blocks
@@ -583,37 +1175,160 @@ def span_shielded_gemma4_decode(
 
         # 5. Live decode pool if enabled
         if decode_k > 0:
-            scores_approx = torch.matmul(q.float(), k_cache.float().transpose(-2, -1)) * scale
+            k_for_pool = _repeat_kv(k_cache, G) if H_kv != H else k_cache
+            scores_approx = torch.matmul(q.float(), k_for_pool.float().transpose(-2, -1)) * scale
             live_pool = F.max_pool1d(
                 scores_approx.squeeze(2).reshape(B * H, 1, L_kv),
                 kernel_size=9, stride=1, padding=4,
             ).reshape(B, H, L_kv)
             _, live_top = live_pool.topk(min(decode_k, L_kv), dim=-1)
             mask.scatter_(-1, live_top, True)
+
+        # 6. JSSA gather-free GQA top-k block selection
+        if use_jssa and kv_block_scores is not None and jssa_top_k > 0 and NB > 0:
+            k_sel = min(int(jssa_top_k), NB)
+            _, top_blks = kv_block_scores.topk(k_sel, dim=-1)  # (B, H_kv, k_sel)
+            mask = _mark_blocks_in_mask(mask, top_blks, RB, L_kv)
+
+        # 7. KVFetch prefetched blocks from prior step
+        if kvfetch_prefetch_blocks is not None and NB > 0:
+            mask = _mark_blocks_in_mask(mask, kvfetch_prefetch_blocks, RB, L_kv)
+
+        # 8. KVFetch +1 sequential next-block prefetch
+        if enable_kvfetch and kv_block_scores is not None and NB > 0:
+            if NB > 1:
+                # Peak antecedent prefix block b* -> prefetch successor min(b* + 1, NB - 1)
+                peak_blk = kv_block_scores[:, :, :-1].argmax(dim=-1, keepdim=True)
+                next_blk = (peak_blk + 1).clamp(max=NB - 1).to(torch.int32)
+            else:
+                next_blk = torch.zeros((B, H_kv, 1), dtype=torch.int32, device=device)
+            mask = _mark_blocks_in_mask(mask, next_blk, RB, L_kv)
+            prefetched_blocks = next_blk
+            if kvfetch_callback is not None:
+                kvfetch_callback(prefetched_blocks)
     else:
-        mask = active_mask.squeeze(2) if active_mask.dim() == 4 else active_mask
+        mask = (active_mask.squeeze(2) if active_mask.dim() == 4 else active_mask).clone()
+        if kvfetch_prefetch_blocks is not None and NB > 0:
+            mask = _mark_blocks_in_mask(mask, kvfetch_prefetch_blocks, RB, L_kv)
+        if enable_kvfetch and kv_block_scores is not None and NB > 0:
+            if NB > 1:
+                peak_blk = kv_block_scores[:, :, :-1].argmax(dim=-1, keepdim=True)
+                next_blk = (peak_blk + 1).clamp(max=NB - 1).to(torch.int32)
+            else:
+                next_blk = torch.zeros((B, H_kv, 1), dtype=torch.int32, device=device)
+            mask = _mark_blocks_in_mask(mask, next_blk, RB, L_kv)
+            prefetched_blocks = next_blk
+            if kvfetch_callback is not None:
+                kvfetch_callback(prefetched_blocks)
 
-    # Gather strictly the active tokens
-    counts = mask.sum(dim=-1)  # (B, H)
-    max_k = int(counts.max().item())
-    if max_k <= 0:
-        return torch.zeros_like(q)
+    need_v_sum = bool(enable_certkv and v_tail_mean is None)
+    out_fp32, lse_sparse, v_active_sum, counts = _eval_sparse_decode_step(
+        q, k_cache, v_cache, mask, scale, need_v_active_sum=need_v_sum
+    )
 
-    # Sort puts True values at the front for contiguous active token gathering
-    _, idx = torch.sort(mask.to(torch.int8), dim=-1, descending=True)
-    gather_idx = idx[:, :, :max_k]  # (B, H, max_k)
+    coverage_initial: Optional[torch.Tensor] = None
+    coverage_final: Optional[torch.Tensor] = None
+    cvsa_expanded_heads = 0
+    cvsa_rounds = 0
 
-    t_idx = torch.arange(max_k, device=device).view(1, 1, max_k)
-    valid_mask = t_idx < counts.unsqueeze(-1)  # (B, H, max_k)
+    if head_block_scores is not None and (enable_cvsa or enable_certkv or return_stats):
+        coverage, _lse_est, unselected_per_block = _compute_cvsa_coverage(
+            lse_sparse, head_block_scores, mask, route_block=RB
+        )
+        coverage_initial = coverage.clone()
 
-    idx_expanded = gather_idx.unsqueeze(-1).expand(-1, -1, -1, D)
-    k_active = torch.gather(k_cache, dim=2, index=idx_expanded)  # (B, H, max_k, D)
-    v_active = torch.gather(v_cache, dim=2, index=idx_expanded)  # (B, H, max_k, D)
+        if enable_cvsa and cvsa_expand_blocks > 0 and cvsa_max_rounds > 0:
+            expanded_mask = torch.zeros((B, H), dtype=torch.bool, device=device)
+            for _round in range(int(cvsa_max_rounds)):
+                has_unselected_blks = (unselected_per_block > 0.0).any(dim=-1)
+                low_cov = (coverage < float(cvsa_threshold)) & has_unselected_blks
+                if not bool(low_cov.any().item()):
+                    break
 
-    scores = torch.matmul(q.float(), k_active.float().transpose(-2, -1)) * scale  # (B, H, 1, max_k)
-    scores = scores.masked_fill(~valid_mask.unsqueeze(2), float("-inf"))
-    weights = F.softmax(scores, dim=-1).nan_to_num(0.0)
-    out = torch.matmul(weights, v_active.float()).to(q.dtype)  # (B, H, 1, D)
+                expanded_mask = expanded_mask | low_cov
+                cvsa_rounds += 1
+
+                # Rank uncovered blocks by sketch score for low-coverage heads
+                cand_scores = head_block_scores.masked_fill(
+                    unselected_per_block <= 0.0, float("-inf")
+                )
+                k_exp = min(int(cvsa_expand_blocks), NB)
+                top_vals, top_blks = cand_scores.topk(k_exp, dim=-1)  # (B, H, k_exp)
+
+                # Expand strictly for heads where low_cov is True and candidate is finite
+                rb_offs = torch.arange(RB, device=device, dtype=torch.long).view(1, 1, 1, RB)
+                tok_pos = (top_blks.unsqueeze(-1) * RB + rb_offs).reshape(B, H, -1)
+                cand_ok = (
+                    (torch.isfinite(top_vals) & low_cov.unsqueeze(-1))
+                    .unsqueeze(-1)
+                    .expand(B, H, k_exp, RB)
+                    .reshape(B, H, -1)
+                )
+                valid_add = cand_ok & (tok_pos < L_kv)
+                safe_pos = tok_pos.clamp(0, L_kv - 1)
+                mask.scatter_(-1, safe_pos, mask.gather(-1, safe_pos) | valid_add)
+
+                out_fp32, lse_sparse, v_active_sum, counts = _eval_sparse_decode_step(
+                    q, k_cache, v_cache, mask, scale, need_v_active_sum=need_v_sum
+                )
+                coverage, _lse_est, unselected_per_block = _compute_cvsa_coverage(
+                    lse_sparse, head_block_scores, mask, route_block=RB
+                )
+
+            cvsa_expanded_heads = int(expanded_mask.sum().item())
+
+        coverage_final = coverage
+
+    certkv_tail_weight_mean = 0.0
+    if enable_certkv:
+        if coverage_final is None:
+            coverage_final = torch.ones((B, H), dtype=torch.float32, device=device)
+        all_active = counts >= L_kv
+        c_eff = torch.where(all_active, torch.ones_like(coverage_final), coverage_final).clamp(0.0, 1.0)
+        tail_w = 1.0 - c_eff
+        certkv_tail_weight_mean = float(tail_w.mean().item())
+
+        if v_tail_mean is not None:
+            mu_tail = v_tail_mean.to(device=device, dtype=torch.float32)
+            if mu_tail.dim() == 3:
+                mu_tail = mu_tail.unsqueeze(2)
+            if mu_tail.shape[1] != H:
+                mu_tail = mu_tail.repeat_interleave(H // mu_tail.shape[1], dim=1)
+        else:
+            v_tot_kv = v_cache.float().sum(dim=-2)  # (B, H_kv, D)
+            v_tot = v_tot_kv.repeat_interleave(G, dim=1) if H_kv != H else v_tot_kv
+            v_act_sum = (
+                v_active_sum
+                if v_active_sum is not None
+                else torch.zeros((B, H, D), dtype=torch.float32, device=device)
+            )
+            unselected_cnt = (L_kv - counts).clamp(min=1).to(torch.float32).unsqueeze(-1)
+            mu_tail = ((v_tot - v_act_sum) / unselected_cnt).unsqueeze(2)  # (B, H, 1, D)
+
+        out_fp32 = c_eff.view(B, H, 1, 1) * out_fp32 + tail_w.view(B, H, 1, 1) * mu_tail
+
+    out = out_fp32.to(q.dtype)
+    if return_stats:
+        cov_init_out = (
+            coverage_initial
+            if coverage_initial is not None
+            else torch.ones((B, H), dtype=torch.float32, device=device)
+        )
+        cov_fin_out = (
+            coverage_final
+            if coverage_final is not None
+            else cov_init_out
+        )
+        stats: Dict[str, Any] = {
+            "coverage_initial": cov_init_out,
+            "coverage_final": cov_fin_out,
+            "cvsa_expanded_heads": cvsa_expanded_heads,
+            "cvsa_rounds": cvsa_rounds,
+            "active_tokens_mean": float(counts.float().mean().item()),
+            "prefetched_blocks": prefetched_blocks,
+            "certkv_tail_weight_mean": certkv_tail_weight_mean,
+        }
+        return out, stats
     return out
 
 
@@ -628,6 +1343,9 @@ __all__ = [
     "compute_causal_budget",
     "measure_block_sparse_traffic_reduction",
     "apply_darksnail_block_bridge",
+    "compute_hils_causal_landmarks",
+    "compute_jssa_projection",
+    "build_jssa_block_sketches",
     "block_sparse_gemma4_prefill",
     "span_shielded_gemma4_decode",
 ]

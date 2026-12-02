@@ -784,6 +784,25 @@ class Gemma4BeltramiCallosalShell(nn.Module):
         diag["native_d_model"] = self.d_model
         diag["shell_native_5376"] = shell_native
 
+        # Scale-normalized contraction/flux ratio rho in [0, 1] (eliminates post-RMSNorm tanh saturation to 1.0000)
+        x_f = raw_latents.float()
+        if x_f.dim() == 3 and x_f.shape[1] > 1:
+            step_norm = torch.linalg.vector_norm(x_f[:, 1:, :] - x_f[:, :-1, :], ord=2, dim=-1)
+            denom_norm = (
+                torch.linalg.vector_norm(x_f[:, 1:, :], ord=2, dim=-1)
+                + torch.linalg.vector_norm(x_f[:, :-1, :], ord=2, dim=-1)
+                + 1e-6
+            )
+            rel_flux = (step_norm / denom_norm).clamp(0.0, 1.0)
+            q90 = torch.quantile(rel_flux.reshape(-1), 0.90)
+            rho = float((0.65 * rel_flux.mean() + 0.35 * q90).clamp(0.0, 1.0).item())
+        else:
+            rho = 0.0
+
+        diag["zeno_flux_raw"] = float(diag.get("zeno_flux", 0.0))
+        diag["zeno_flux"] = rho
+        diag["contraction_ratio"] = rho
+
         if use_bridge:
             shell_out = self.project_to_callosal_4096(shell_native)
             diag["bridged_d_model"] = self.callosal_cond_dim
@@ -945,6 +964,729 @@ def _repeat_kv(hidden_states: torch.Tensor, n_rep: int) -> torch.Tensor:
     return hidden_states.reshape(batch, num_key_value_heads * n_rep, slen, head_dim)
 
 
+# ============================================================================
+# 4B. Self-Contained Riemannian Optimization, Shielding & Blind-Head Primitives
+# ============================================================================
+
+
+def project_simplex_box(
+    v: torch.Tensor,
+    lower: float = 0.05,
+    upper: float = 1.0,
+    target_sum: Optional[float] = None,
+    tol: float = 1e-12,
+    max_iter: int = 80,
+) -> torch.Tensor:
+    """
+    Exact Euclidean projection onto the bounded hyperplane (Simplex-Box / Knapsack):
+        C = { z in [lower, upper]^d : sum_i z_i = target_sum }
+    (HeadWiseKV arXiv:2609.02029 / Dai-Fletcher SLBQP).
+
+    Uses optional `fortchuck.project_linear_box` fast path when installed, with an exact
+    100% self-contained float64 bisection fallback for standalone Colab execution.
+    """
+    orig_dtype = v.dtype
+    orig_device = v.device
+    v_flat = v.reshape(-1)
+    d = int(v_flat.numel())
+    if d == 0:
+        return v.clone()
+
+    lo = float(lower)
+    hi = float(upper)
+    if lo > hi:
+        raise ValueError(f"lower ({lo}) must be <= upper ({hi})")
+    b = float(target_sum) if target_sum is not None else float(v_flat.float().sum().item())
+    b = max(d * lo, min(d * hi, b))
+
+    # Optional fortchuck fast path (falls back transparently if not installed)
+    try:
+        import numpy as np
+        import fortchuck  # type: ignore[import-not-found]
+
+        if hasattr(fortchuck, "project_linear_box"):
+            v_np = np.ascontiguousarray(v_flat.detach().cpu().double().numpy())
+            a_np = np.ones(d, dtype=np.float64)
+            l_np = np.full(d, lo, dtype=np.float64)
+            u_np = np.full(d, hi, dtype=np.float64)
+            z_np = fortchuck.project_linear_box(v_np, a_np, b, l_np, u_np)
+            z_t = torch.from_numpy(np.asarray(z_np, dtype=np.float64)).to(device=orig_device, dtype=orig_dtype)
+            return z_t.view_as(v)
+    except Exception:
+        pass
+
+    v64 = v_flat.detach().to(torch.float64)
+    lam_lo = float((v64.min() - hi).item()) - 1.0
+    lam_hi = float((v64.max() - lo).item()) + 1.0
+
+    for _ in range(max_iter):
+        lam_mid = 0.5 * (lam_lo + lam_hi)
+        z_mid = torch.clamp(v64 - lam_mid, min=lo, max=hi)
+        s_mid = float(z_mid.sum().item())
+        if abs(s_mid - b) <= tol:
+            break
+        if s_mid > b:
+            lam_lo = lam_mid
+        else:
+            lam_hi = lam_mid
+
+    lam_star = 0.5 * (lam_lo + lam_hi)
+    z_out = torch.clamp(v64 - lam_star, min=lo, max=hi)
+    return z_out.to(device=orig_device, dtype=orig_dtype).view_as(v)
+
+
+def cayley_stiefel_step(
+    X: torch.Tensor,
+    G: torch.Tensor,
+    lr: float,
+    eps: float = 1e-8,
+) -> torch.Tensor:
+    """
+    Exact Tall-Stiefel Cayley retraction step (Skewon arXiv:2608.06218 / Stiefel-AdamW arXiv:2609.21039).
+
+    Supports both column-orthonormal matrices X of shape `(..., n, p)` with `p <= n` (`X^T X = I_p`)
+    and row-orthonormal PyTorch weight matrices of shape `(..., p, n)` with `p <= n` (`X X^T = I_p`,
+    e.g., `shell_inject` `(H, L, M, in_dim)` or `callosal_down.weight` `(bridge_dim, d_model)`).
+    Uses the O(n p^2 + p^3) Woodbury / Wen-Yin Cayley formula to maintain exact orthogonality.
+    """
+    orig_dtype = X.dtype
+    if X.dim() < 2:
+        return (X.float() - float(lr) * G.float()).to(orig_dtype)
+
+    transposed = X.shape[-2] < X.shape[-1]
+    X_f = X.float().transpose(-2, -1) if transposed else X.float()
+    G_f = G.float().transpose(-2, -1) if transposed else G.float()
+    # Now X_f has shape (..., n, p) with n >= p
+    n, p = X_f.shape[-2], X_f.shape[-1]
+    tau = float(lr)
+
+    # Tangent projection: Z = G - X * sym(X^T G)
+    XtG = torch.matmul(X_f.transpose(-2, -1), G_f)
+    sym_XtG = 0.5 * (XtG + XtG.transpose(-2, -1))
+    Z = G_f - torch.matmul(X_f, sym_XtG)
+
+    # Woodbury Cayley transform: W_skew = Z X^T - X Z^T = U V^T
+    # Y = X - tau * U @ (I_{2p} + (tau / 2) * V^T U)^{-1} @ (V^T X)
+    U = torch.cat([Z, X_f], dim=-1)    # (..., n, 2p)
+    V = torch.cat([X_f, -Z], dim=-1)   # (..., n, 2p)
+
+    VtU = torch.matmul(V.transpose(-2, -1), U)  # (..., 2p, 2p)
+    VtX = torch.matmul(V.transpose(-2, -1), X_f)  # (..., 2p, p)
+    eye_2p = torch.eye(2 * p, device=X_f.device, dtype=torch.float32)
+    lhs = eye_2p + (0.5 * tau) * VtU
+    if eps > 0.0:
+        lhs = lhs + eps * eye_2p
+
+    rhs = torch.linalg.solve(lhs, VtX)  # (..., 2p, p)
+    Y = X_f - tau * torch.matmul(U, rhs)
+
+    if transposed:
+        Y = Y.transpose(-2, -1)
+    return Y.to(orig_dtype)
+
+
+class StiefelAdamW(torch.optim.Optimizer):
+    """
+    Self-contained Riemannian Stiefel-AdamW optimizer (arXiv:2609.21039, arXiv:2608.06218).
+
+    Applies tangent-projected adaptive momentum + exact Cayley retraction on parameter groups
+    marked `stiefel=True` (keeping `X X^T = I_p` orthonormal throughout router warmup), and
+    standard decoupled AdamW on Euclidean parameter groups (`stiefel=False`).
+    """
+
+    def __init__(
+        self,
+        params: Any,
+        lr: float = 2e-3,
+        betas: Tuple[float, float] = (0.9, 0.999),
+        eps: float = 1e-8,
+        weight_decay: float = 0.01,
+        stiefel: bool = False,
+    ):
+        defaults = dict(
+            lr=float(lr),
+            betas=betas,
+            eps=float(eps),
+            weight_decay=float(weight_decay),
+            stiefel=bool(stiefel),
+        )
+        super().__init__(params, defaults)
+
+    @torch.no_grad()
+    def step(self, closure: Optional[Any] = None) -> Optional[torch.Tensor]:
+        loss = None
+        if closure is not None:
+            with torch.enable_grad():
+                loss = closure()
+
+        for group in self.param_groups:
+            lr = float(group["lr"])
+            beta1, beta2 = group["betas"]
+            eps = float(group["eps"])
+            wd = float(group["weight_decay"])
+            is_stiefel = bool(group.get("stiefel", False))
+
+            for p in group["params"]:
+                if p.grad is None:
+                    continue
+                grad = p.grad.float()
+                state = self.state[p]
+                if len(state) == 0:
+                    state["step"] = 0
+                    state["exp_avg"] = torch.zeros_like(p, dtype=torch.float32)
+                    state["exp_avg_sq"] = torch.zeros_like(p, dtype=torch.float32)
+
+                state["step"] += 1
+                step_t = state["step"]
+                exp_avg = state["exp_avg"]
+                exp_avg_sq = state["exp_avg_sq"]
+
+                bias_corr1 = 1.0 - beta1 ** step_t
+                bias_corr2 = 1.0 - beta2 ** step_t
+
+                if is_stiefel and p.dim() >= 2:
+                    # Project gradient onto Stiefel tangent space before updating momentum
+                    x_f = p.data.float()
+                    transposed = x_f.shape[-2] < x_f.shape[-1]
+                    x_c = x_f.transpose(-2, -1) if transposed else x_f
+                    g_c = grad.transpose(-2, -1) if transposed else grad
+                    xtg = torch.matmul(x_c.transpose(-2, -1), g_c)
+                    g_tan_c = g_c - torch.matmul(x_c, 0.5 * (xtg + xtg.transpose(-2, -1)))
+                    g_tan = g_tan_c.transpose(-2, -1) if transposed else g_tan_c
+
+                    exp_avg.mul_(beta1).add_(g_tan, alpha=1.0 - beta1)
+                    exp_avg_sq.mul_(beta2).addcmul_(g_tan, g_tan, value=1.0 - beta2)
+
+                    denom = (exp_avg_sq.sqrt() / math.sqrt(bias_corr2)).add_(eps)
+                    direction = (exp_avg / bias_corr1) / denom
+                    # Retract via exact Tall-Stiefel Cayley transform
+                    p_new = cayley_stiefel_step(p.data, direction, lr=lr)
+                    p.data.copy_(p_new)
+                else:
+                    if wd != 0.0:
+                        p.data.mul_(1.0 - lr * wd)
+                    exp_avg.mul_(beta1).add_(grad, alpha=1.0 - beta1)
+                    exp_avg_sq.mul_(beta2).addcmul_(grad, grad, value=1.0 - beta2)
+                    denom = (exp_avg_sq.sqrt() / math.sqrt(bias_corr2)).add_(eps)
+                    step_size = lr / bias_corr1
+                    p.data.addcdiv_(exp_avg, denom, value=-step_size)
+
+        return loss
+
+
+def morse_mad_zscore(
+    x: torch.Tensor,
+    *,
+    apply_morse: bool = True,
+    mad_floor: float = 1e-6,
+    strict_peaks_only: bool = True,
+) -> torch.Tensor:
+    """
+    Self-contained 3-point Discrete Morse strict extremum gate + robust MAD z-score.
+
+    - Robust MAD scaling (`1.4826 * median(|x - median(x)|)`) eliminates repeated-haystack
+      `std()` inflation when 55x repeated filler coexists with an isolated needle.
+    - When `apply_morse=True`, enforces the 3-point Discrete Morse criterion
+      `(v_t - v_{t-1}) * (v_t - v_{t+1}) > 0` (strict peaks when `strict_peaks_only=True`),
+      producing exact `0.0` residual on monotone ramps and flat plateaus.
+    """
+    x_f = x.float()
+    S = x_f.shape[-1]
+    if S == 0:
+        return x_f
+
+    med = x_f.median(dim=-1, keepdim=True).values
+    abs_dev = (x_f - med).abs()
+    mad = abs_dev.median(dim=-1, keepdim=True).values
+    mean_dev = abs_dev.mean(dim=-1, keepdim=True).clamp(min=mad_floor)
+    scale = torch.where(mad > mad_floor, 1.4826 * mad, mean_dev)
+    z = (x_f - med) / scale
+
+    if not apply_morse or S < 3:
+        return z
+
+    d_prev = x_f[..., 1:-1] - x_f[..., :-2]
+    d_next = x_f[..., 1:-1] - x_f[..., 2:]
+    if strict_peaks_only:
+        is_ext = (d_prev > 0.0) & (d_next > 0.0)
+    else:
+        is_ext = (d_prev * d_next) > 0.0
+
+    mask = torch.zeros_like(x_f, dtype=torch.bool)
+    mask[..., 1:-1] = is_ext
+    return torch.where(mask, z, torch.zeros_like(z))
+
+
+def swa_center_knope(k_nope: torch.Tensor, kernel_size: int = 256) -> torch.Tensor:
+    """
+    Subtracts causal/local moving average from `k_nope` (`arXiv:2609.38109`), removing the
+    implicit piecewise-linear inner-product decay induced by 5 stacked SWA layers (`W_eff ~ 5120`)
+    while preserving sharp semantic needle spikes.
+    """
+    k_f = k_nope.float()
+    if k_f.dim() != 4:
+        return k_f - k_f.mean(dim=-2, keepdim=True)
+    B, H, S, D = k_f.shape
+    if S < 4 or kernel_size <= 1:
+        return k_f - k_f.mean(dim=-2, keepdim=True)
+
+    k_eff = min(int(kernel_size), S)
+    if k_eff % 2 == 0:
+        k_eff = max(1, k_eff - 1)
+    if k_eff <= 1:
+        return k_f - k_f.mean(dim=-2, keepdim=True)
+
+    pad = k_eff // 2
+    x_t = k_f.reshape(B * H, S, D).transpose(1, 2)  # (B*H, D, S)
+    x_pad = F.pad(x_t, (pad, pad), mode="replicate")
+    local_mean = F.avg_pool1d(x_pad, kernel_size=k_eff, stride=1).transpose(1, 2).reshape(B, H, S, D)
+    return k_f - local_mean
+
+
+def compute_topocompress_ppr_block_salience(
+    k_blk_nope: torch.Tensor,
+    s0: torch.Tensor,
+    *,
+    beta: float = 0.35,
+    eta: float = 0.30,
+    steps: int = 2,
+) -> torch.Tensor:
+    """
+    TopoCompress 2-step Personalized PageRank (arXiv:2608.30811) over the `NB x NB`
+    hybrid sequential-plus-semantic block transition graph:
+        W = beta * W_seq + (1 - beta) * W_sem,   P = D^{-1} W
+        s^{(m+1)} = (1 - eta) * s^{(0)} + eta * P^T s^{(m)}
+    Propagates query-tail salience from matched Section-4 blocks back onto their
+    Section-2 cross-passage antecedent blocks even when initial s_b^{(0)} ~ 0.
+    """
+    B, H, NB, _ = k_blk_nope.shape
+    s0_f = s0.float()
+    if NB <= 2 or steps <= 0:
+        return s0_f
+
+    dev = k_blk_nope.device
+    k_unit = F.normalize(k_blk_nope.float(), p=2, dim=-1, eps=1e-6)
+    sim = torch.matmul(k_unit, k_unit.transpose(-2, -1))  # (B, H, NB, NB)
+    eye = torch.eye(NB, device=dev, dtype=torch.bool).unsqueeze(0).unsqueeze(0)
+    w_sem = F.relu(sim).masked_fill(eye, 0.0)
+
+    idx = torch.arange(NB, device=dev)
+    w_seq = ((idx.unsqueeze(0) - idx.unsqueeze(1)).abs() == 1).float().unsqueeze(0).unsqueeze(0)
+
+    W = float(beta) * w_seq + (1.0 - float(beta)) * w_sem
+    row_sum = W.sum(dim=-1, keepdim=True).clamp(min=1e-6)
+    P = W / row_sum
+
+    s = s0_f
+    for _ in range(int(steps)):
+        propagated = torch.matmul(P.transpose(-2, -1), s.unsqueeze(-1)).squeeze(-1)
+        s = (1.0 - float(eta)) * s0_f + float(eta) * propagated
+    return s
+
+
+def select_mmr_diverse_blocks(
+    blk_sal: torch.Tensor,
+    k_blk_nope: torch.Tensor,
+    k: int,
+    *,
+    lambda_1: float = 0.15,
+    lambda_2: float = -0.35,
+    blk_std: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """
+    Diversity-Aware Layer-Wise MMR block selection (arXiv:2609.30738):
+        U(i | S) = mu_i + lambda_1 * sigma_i + lambda_2 * max_{j in S} cos(k_i, k_j)
+    Accepts 1D `blk_sal` of shape `(M,)` and `k_blk_nope` of shape `(M, D)` over interior
+    candidate blocks, returning the `min(k, M)` selected local indices (unsorted `int64`).
+    """
+    M = int(blk_sal.shape[0])
+    k_eff = min(max(0, int(k)), M)
+    if k_eff == 0:
+        return torch.empty((0,), dtype=torch.long, device=blk_sal.device)
+
+    base = blk_sal.float().clone()
+    if blk_std is not None and float(lambda_1) != 0.0:
+        base = base + float(lambda_1) * blk_std.float()
+
+    k_unit = F.normalize(k_blk_nope.float(), p=2, dim=-1, eps=1e-6)
+    sim_mat = torch.matmul(k_unit, k_unit.t())  # (M, M)
+
+    chosen: List[int] = []
+    used = torch.zeros(M, dtype=torch.bool, device=blk_sal.device)
+    max_sim = torch.zeros(M, dtype=torch.float32, device=blk_sal.device)
+
+    for step_i in range(k_eff):
+        if step_i == 0:
+            score = base
+        else:
+            score = base + float(lambda_2) * max_sim
+        score = score.masked_fill(used, float("-inf"))
+        best = int(score.argmax().item())
+        chosen.append(best)
+        used[best] = True
+        max_sim = torch.maximum(max_sim, sim_mat[:, best])
+
+    return torch.tensor(chosen, dtype=torch.long, device=blk_sal.device)
+
+
+def quantize_keys_4bit_group(
+    k: torch.Tensor,
+    group_size: int = 32,
+) -> Tuple[torch.Tensor, torch.Tensor, int]:
+    """
+    4-bit symmetric group quantization for Blind-Head Max-Scoring Repair (arXiv:2611.21917).
+    Quantizes the last dimension into signed 4-bit integers in `[-7, 7]` stored as `int8`
+    alongside per-group scales (`< 0.4%` KV overhead on 4/40 flagged blind heads).
+    """
+    k_f = k.float()
+    D = int(k_f.shape[-1])
+    gs = max(1, min(int(group_size), D))
+    pad = (gs - (D % gs)) % gs
+    if pad > 0:
+        k_f = F.pad(k_f, (0, pad), value=0.0)
+    D_pad = k_f.shape[-1]
+    n_groups = D_pad // gs
+    k_grp = k_f.view(*k_f.shape[:-1], n_groups, gs)
+    amax = k_grp.abs().amax(dim=-1, keepdim=True).clamp(min=1e-8)
+    scale = amax / 7.0
+    q4 = torch.round(k_grp / scale).clamp(-7.0, 7.0).to(torch.int8)
+    return q4, scale.to(torch.float16), D
+
+
+def score_blocks_4bit_max(
+    q: torch.Tensor,
+    k_q4: torch.Tensor,
+    scales: torch.Tensor,
+    orig_dim: int,
+    *,
+    route_block: int = 128,
+    sm_scale: float = 1.0,
+) -> torch.Tensor:
+    """
+    Evaluates the 4-bit group-quantized block max-scorer (arXiv:2611.21917):
+        M_hat_b(q) = max_{t in B_b} <q, k_hat_t> * sm_scale
+    Eliminates 1/R_B block-mean needle dilution on flagged blind KV heads.
+
+    Args:
+        q: `(B, H, Q, D)` query tensor
+        k_q4: `(B, H_k, S, n_groups, gs)` int8 quantized keys
+        scales: `(B, H_k, S, n_groups, 1)` fp16 per-group scales
+        orig_dim: original head_dim `D`
+        route_block: block size `R_B`
+        sm_scale: attention scale factor
+    Returns:
+        block_max_scores: `(B, H, Q, NB)` float32 tensor
+    """
+    k_deq = (k_q4.float() * scales.float()).flatten(-2)[..., :orig_dim]  # (B, H_k, S, D)
+    B, H, Q, _ = q.shape
+    H_k, S = k_deq.shape[1], k_deq.shape[2]
+    if H_k != H:
+        k_deq = _repeat_kv(k_deq, max(1, H // max(1, H_k)))
+
+    RB = max(1, int(route_block))
+    NB = -(-S // RB)
+    scores = torch.matmul(q.float(), k_deq.transpose(-2, -1)) * float(sm_scale)  # (B, H, Q, S)
+    pad_len = NB * RB - S
+    if pad_len > 0:
+        scores = F.pad(scores, (0, pad_len), value=float("-inf"))
+    return scores.view(B, H, Q, NB, RB).max(dim=-1).values
+
+
+def diagnose_blind_heads_ig(
+    q_per_layer: Sequence[torch.Tensor],
+    k_per_layer: Sequence[torch.Tensor],
+    v_per_layer: Sequence[torch.Tensor],
+    selected_block_masks: Sequence[torch.Tensor],
+    *,
+    route_block: int = 128,
+    sm_scale: float = 1.0,
+    m_steps: int = 16,
+    top_k_blind: int = 4,
+    num_kv_heads: Optional[int] = None,
+) -> Dict[str, Any]:
+    """
+    16-point Midpoint Integrated-Gradients Blind-Head Diagnostic (Zhang & Chen, arXiv:2611.21917).
+
+    Interpolates per-(layer, kv_head) gate `g_u in [0, 1]` between the deployed block selector
+    attention output `O_sel` and the exact-mass oracle `O_oracle` (selecting the same block
+    budget using exact within-block attention mass `M_b^*(q) = sum_{j in B_b} alpha_j(q)`).
+    Computes:
+        Gamma_u = (1/m) * sum_{r=1}^m dJ/dg_u |_{g = ((r - 0.5)/m) * 1}
+    where `J(g) = -MSE(O(g), O_dense)` measures retrieval recovery gain.
+    Returns ranked `(layer_idx, kv_head_idx)` blind heads plus exact completeness error.
+    """
+    n_layers = len(q_per_layer)
+    if n_layers == 0:
+        return {"attributions": [], "blind_heads": [], "completeness_error": 0.0}
+
+    units: List[Tuple[int, int, torch.Tensor, torch.Tensor, torch.Tensor]] = []
+    RB = max(1, int(route_block))
+
+    with torch.no_grad():
+        for l_idx in range(n_layers):
+            q = q_per_layer[l_idx].float()
+            k = k_per_layer[l_idx].float()
+            v = v_per_layer[l_idx].float()
+            sel_blk = selected_block_masks[l_idx].bool()  # (B, H_q, Q, NB) or (B, H_q, NB, NB)
+
+            B, H_q, Q, D = q.shape
+            S = k.shape[2]
+            H_kv = int(num_kv_heads) if num_kv_heads is not None else int(k.shape[1])
+            g_size = max(1, H_q // max(1, H_kv))
+            k_full = _repeat_kv(k, g_size) if k.shape[1] != H_q else k
+            v_full = _repeat_kv(v, g_size) if v.shape[1] != H_q else v
+
+            NB = -(-S // RB)
+            scores = torch.matmul(q, k_full.transpose(-2, -1)) * float(sm_scale)  # (B, H_q, Q, S)
+            idx_q = torch.arange(S - Q, S, device=q.device)
+            idx_k = torch.arange(S, device=q.device)
+            causal = (idx_k.unsqueeze(0) <= idx_q.unsqueeze(1)).unsqueeze(0).unsqueeze(0)
+            scores_c = scores.masked_fill(~causal, float("-inf"))
+            w_dense = F.softmax(scores_c, dim=-1).nan_to_num(0.0)
+            o_dense = torch.matmul(w_dense, v_full)  # (B, H_q, Q, D)
+
+            # Expand block-level selection mask to token level
+            if sel_blk.shape[2] == NB and Q != NB:
+                qb_for_q = idx_q // RB
+                sel_q_blk = sel_blk[:, :, qb_for_q, :]  # (B, H_q, Q, NB)
+            else:
+                sel_q_blk = sel_blk[:, :, :Q, :NB]
+            sel_tok = sel_q_blk.repeat_interleave(RB, dim=-1)[..., :S] & causal
+
+            # Compute exact-mass oracle mask at the identical per-row block budget
+            pad_len = NB * RB - S
+            w_pad = F.pad(w_dense, (0, pad_len), value=0.0) if pad_len > 0 else w_dense
+            blk_mass = w_pad.view(B, H_q, Q, NB, RB).sum(dim=-1)  # (B, H_q, Q, NB)
+            k_budget = sel_q_blk.sum(dim=-1).clamp(min=1, max=NB)  # (B, H_q, Q)
+            max_k_b = int(k_budget.max().item())
+            _, oracle_top = blk_mass.topk(max_k_b, dim=-1)
+            rank_idx = torch.arange(max_k_b, device=q.device).view(1, 1, 1, max_k_b)
+            valid_top = rank_idx < k_budget.unsqueeze(-1)
+            oracle_q_blk = torch.zeros_like(sel_q_blk)
+            oracle_q_blk.scatter_(-1, oracle_top, valid_top)
+            oracle_tok = oracle_q_blk.repeat_interleave(RB, dim=-1)[..., :S] & causal
+
+            # Output under selector vs oracle
+            w_sel = F.softmax(scores_c.masked_fill(~sel_tok, float("-inf")), dim=-1).nan_to_num(0.0)
+            o_sel = torch.matmul(w_sel, v_full)
+            w_ora = F.softmax(scores_c.masked_fill(~oracle_tok, float("-inf")), dim=-1).nan_to_num(0.0)
+            o_ora = torch.matmul(w_ora, v_full)
+
+            for h_kv in range(H_kv):
+                h0 = h_kv * g_size
+                h1 = min(H_q, (h_kv + 1) * g_size)
+                units.append((l_idx, h_kv, o_dense[:, h0:h1], o_sel[:, h0:h1], o_ora[:, h0:h1]))
+
+    n_units = len(units)
+    dev = units[0][2].device
+    gammas = torch.zeros(n_units, dtype=torch.float64, device=dev)
+    m = max(1, int(m_steps))
+
+    def _eval_objective(g_vec: torch.Tensor) -> torch.Tensor:
+        total = torch.zeros((), dtype=torch.float64, device=dev)
+        for u_i, (_, _, o_d, o_s, o_o) in enumerate(units):
+            o_interp = (1.0 - g_vec[u_i]) * o_s.double() + g_vec[u_i] * o_o.double()
+            total = total - ((o_interp - o_d.double()) ** 2).mean()
+        return total
+
+    # 16-point midpoint Integrated Gradients
+    for r_step in range(1, m + 1):
+        alpha = (r_step - 0.5) / float(m)
+        g_vec = torch.full((n_units,), alpha, dtype=torch.float64, device=dev, requires_grad=True)
+        j_val = _eval_objective(g_vec)
+        grad_g = torch.autograd.grad(j_val, g_vec)[0]
+        gammas = gammas + grad_g.detach() / float(m)
+
+    with torch.no_grad():
+        j_0 = float(_eval_objective(torch.zeros(n_units, dtype=torch.float64, device=dev)).item())
+        j_1 = float(_eval_objective(torch.ones(n_units, dtype=torch.float64, device=dev)).item())
+        completeness_err = abs(float(gammas.sum().item()) - (j_1 - j_0))
+
+    attributions = [
+        {"layer_idx": units[i][0], "kv_head": units[i][1], "gamma": float(gammas[i].item())}
+        for i in range(n_units)
+    ]
+    attributions.sort(key=lambda item: item["gamma"], reverse=True)
+    blind_heads = [
+        (item["layer_idx"], item["kv_head"]) for item in attributions[: max(0, int(top_k_blind))]
+    ]
+    return {
+        "attributions": attributions,
+        "blind_heads": blind_heads,
+        "total_oracle_gain": float(j_1 - j_0),
+        "completeness_error": float(completeness_err),
+    }
+
+
+def compute_cobs_block_stats(
+    k_nope: torch.Tensor,
+    *,
+    route_block: int = 128,
+    rank: int = 4,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """
+    COBS Rank-4 Block Covariance Statistics (Tian et al., arXiv:2607.09052).
+
+    Computes the first cumulant (block mean `k_mean`) and rank-r second cumulant factors
+    `xi_{b,i} = sqrt(lambda_{b,i}) * u_{b,i}` capturing within-block needle variance spikes
+    that are invisible to first-order mean pooling.
+
+    Args:
+        k_nope: `(B, H, S, D)` unrotated semantic key tensor.
+        route_block: block size `R_B`.
+        rank: covariance subspace rank (default 4).
+    Returns:
+        k_mean: `(B, H, NB, D)` float32 block means.
+        basis_xi: `(B, H, NB, r_eff, D)` float32 scaled principal covariance vectors.
+    """
+    k_f = k_nope.float()
+    B, H, S, D = k_f.shape
+    RB = max(1, int(route_block))
+    NB = -(-S // RB)
+    pad_len = NB * RB - S
+    if pad_len > 0:
+        k_pad = F.pad(k_f, (0, 0, 0, pad_len), value=0.0)
+    else:
+        k_pad = k_f
+
+    idx = torch.arange(NB * RB, device=k_f.device).view(1, 1, NB, RB, 1)
+    valid = (idx < S).float()
+    counts = valid.sum(dim=3).clamp(min=1.0)  # (1, 1, NB, 1)
+
+    k_blk = k_pad.view(B, H, NB, RB, D)
+    k_mean = (k_blk * valid).sum(dim=3) / counts  # (B, H, NB, D)
+    centered = (k_blk - k_mean.unsqueeze(3)) * valid  # (B, H, NB, RB, D)
+
+    # Reshape to (N_total, RB, D) and extract top-rank right singular vectors
+    r_eff = min(max(1, int(rank)), RB, D)
+    flat_c = centered.reshape(B * H * NB, RB, D)
+    # Gram SVD on min(RB, D): fast exact covariance factors
+    _, S_vals, Vh = torch.linalg.svd(flat_c, full_matrices=False)
+    denom_sqrt = torch.sqrt(counts.expand(B, H, NB, 1).reshape(B * H * NB, 1)).clamp(min=1.0)
+    # sqrt(lambda_i) = sigma_i / sqrt(count_b)
+    sqrt_eig = S_vals[:, :r_eff] / denom_sqrt  # (B*H*NB, r_eff)
+    xi = Vh[:, :r_eff, :] * sqrt_eig.unsqueeze(-1)  # (B*H*NB, r_eff, D)
+    return k_mean, xi.view(B, H, NB, r_eff, D)
+
+
+def score_blocks_cobs(
+    q_nope: torch.Tensor,
+    k_mean: torch.Tensor,
+    basis_xi: torch.Tensor,
+    *,
+    sm_scale: float = 1.0,
+) -> torch.Tensor:
+    """
+    Evaluates the COBS 2nd-order Cumulant Generating Function block score (arXiv:2607.09052):
+        S_COBS(q, b) = (q^T k_mean_b) * s + 0.5 * s^2 * sum_{i=1}^r (xi_{b,i}^T q)^2
+
+    Args:
+        q_nope: `(B, H_q, Q, D)` query tensor
+        k_mean: `(B, H_k, NB, D)` block mean tensor
+        basis_xi: `(B, H_k, NB, r, D)` covariance basis tensor
+        sm_scale: attention scaling factor
+    Returns:
+        scores: `(B, H_q, Q, NB)` float32 COBS block scores
+    """
+    q_f = q_nope.float()
+    B, H_q, Q, _ = q_f.shape
+    H_k = k_mean.shape[1]
+    km = _repeat_kv(k_mean.float(), max(1, H_q // max(1, H_k))) if H_k != H_q else k_mean.float()
+    if H_k != H_q:
+        groups = max(1, H_q // max(1, H_k))
+        xi = basis_xi.float().repeat_interleave(groups, dim=1)
+    else:
+        xi = basis_xi.float()
+
+    s = float(sm_scale)
+    first_order = torch.matmul(q_f, km.transpose(-2, -1)) * s  # (B, H_q, Q, NB)
+    # proj: (B, H_q, Q, NB, r)
+    proj = torch.einsum("bhqd,bhnrd->bhqnr", q_f, xi)
+    second_order = 0.5 * (s * s) * (proj * proj).sum(dim=-1)
+    return first_order + second_order
+
+
+def _apply_disjoint_shield_and_prune_inplace(
+    mask_4d: torch.Tensor,
+    sh_tokens: torch.Tensor,
+    causal_tail: torch.Tensor,
+    donor_start: int,
+    n_donor: int,
+    tail_start: int,
+    w_q: int,
+    seq_len: int,
+    L_kv: int,
+    local_window: int,
+    extra_ratio: float = 0.0,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """
+    Applies query-tail outlier shielding on `tail_rows = [tail_start, seq_len)` and exact `1:1`
+    measure-preserving donor pruning strictly on `donor_rows = [donor_start, safe_donor_end)`
+    with STRICT DISJOINTNESS `W_prune ∩ W_shield == ∅` (`safe_donor_end <= tail_start`).
+
+    Caps newly added shield entries per `(b, h)` by the exact available non-local donor capacity
+    in `donor_rows` (preserving highest-salience `sh_tokens` first) so `Delta Budget == 0` holds
+    identically on every sequence length and tree depth without ever touching `tail_rows`!
+
+    Returns `(added, pruned)` int32 tensors of shape `(B, H)`.
+    """
+    dev = mask_4d.device
+    B, H = mask_4d.shape[0], mask_4d.shape[1]
+    safe_donor_end = min(donor_start + n_donor, tail_start)
+    if safe_donor_end <= donor_start or w_q <= 0:
+        zeros = torch.zeros((B, H), dtype=torch.int32, device=dev)
+        return zeros, zeros
+
+    donor_rows = torch.arange(safe_donor_end - 1, donor_start - 1, -1, device=dev, dtype=torch.long)
+    q_abs = (L_kv - seq_len) + donor_rows
+    k_lim = (q_abs - local_window).clamp(min=1)
+    k_idx = torch.arange(L_kv, device=dev, dtype=torch.long).unsqueeze(0)
+    eligible = (k_idx >= 1) & (k_idx < k_lim.unsqueeze(1))
+    donor_cand = mask_4d[:, :, donor_rows, :] & eligible.unsqueeze(0).unsqueeze(0)
+    avail_cap = donor_cand.sum(dim=(-2, -1)).to(torch.int32)  # (B, H)
+
+    # Candidate shield mask on tail rows (ordered by salience rank in sh_tokens: most salient first!)
+    sh_clamped = sh_tokens.clamp(0, L_kv - 1)  # (B, H, K_sh)
+    tail_view = mask_4d[:, :, tail_start:, :]  # (B, H, w_q, L_kv)
+
+    # Build exact new-addition mask preserving highest-salience tokens first up to avail_cap
+    sh_exp = sh_clamped.unsqueeze(2).expand(-1, -1, w_q, -1)  # (B, H, w_q, K_sh)
+    # Check which (tail_row, sh_rank) entries are causal and not already True in tail_view
+    already_true = torch.gather(tail_view, dim=-1, index=sh_exp)
+    causal_at_sh = torch.gather(causal_tail.expand(B, H, -1, -1), dim=-1, index=sh_exp)
+    is_new = (~already_true) & causal_at_sh  # (B, H, w_q, K_sh)
+
+    # Prioritize by salience rank first (K_sh outer, w_q inner) so highest-salience needles are always kept!
+    is_new_prio = is_new.permute(0, 1, 3, 2).contiguous().view(B, H, -1)
+    csum_new = is_new_prio.to(torch.int32).cumsum(dim=-1)
+    keep_new_prio = is_new_prio & (csum_new <= avail_cap.unsqueeze(-1))
+    keep_new = keep_new_prio.view(B, H, sh_clamped.shape[-1], w_q).permute(0, 1, 3, 2)  # (B, H, w_q, K_sh)
+
+    before_causal = (tail_view & causal_tail).sum(dim=(-2, -1)).to(torch.int32)
+    # Scatter only the budgeted shield entries (note: repeated indices in sh_exp are harmless)
+    scatter_vals = already_true | keep_new
+    tail_view.scatter_(-1, sh_exp, scatter_vals)
+    after_causal = (tail_view & causal_tail).sum(dim=(-2, -1)).to(torch.int32)
+    added = (after_causal - before_causal).clamp(min=0)
+
+    before_donor = donor_cand.sum(dim=(-2, -1)).to(torch.int32)
+    _prune_donor_mask_inplace(
+        mask_4d,
+        added,
+        donor_start=donor_start,
+        n_donor=safe_donor_end - donor_start,
+        tail_start=tail_start,
+        w_q=w_q,
+        seq_len=seq_len,
+        L_kv=L_kv,
+        local_window=local_window,
+        extra_ratio=extra_ratio,
+    )
+    after_donor = (mask_4d[:, :, donor_rows, :] & eligible.unsqueeze(0).unsqueeze(0)).sum(dim=(-2, -1)).to(torch.int32)
+    pruned = (before_donor - after_donor).clamp(min=0)
+    return added, pruned
+
+
 def _prune_donor_mask_inplace(
     mask_4d: torch.Tensor,
     added: torch.Tensor,
@@ -955,37 +1697,47 @@ def _prune_donor_mask_inplace(
     seq_len: int,
     L_kv: int,
     local_window: int,
+    extra_ratio: float = 0.0,
 ) -> None:
     """
-    Vectorized iso-budget donor pruning across `(B, H, Q, K)`:
-    Removes up to `add_bh + max(8, round(0.55 * add_bh))` non-local, non-sink `True` entries
-    per `(b, h)` in the exact visitation order `(donor_end-1 .. donor_start, tail_start .. tail_start+max(1, w_q-1)-1)`
-    and ascending key index `1 <= k < q_abs - local_window`.
+    Vectorized measure-preserving donor pruning across `(B, H, Q, K)`.
+
+    Fixes B3 (self-cannibalization & over-pruning):
+    - Enforces STRICT DISJOINTNESS `W_prune ∩ W_shield == ∅`: NEVER concatenates `tail_rows`
+      into `row_order`; pruning is strictly confined to `donor_rows < tail_start`.
+    - Enforces EXACT `1:1` conservation (`extra_ratio = 0.0`, `extra = 0`) instead of `1.55x`.
+    - Prunes descending key indices furthest from the sink (`k = k_lim-1 .. 1`) or ascending
+      within donor rows while protecting sink token `0` and the local band `[q_abs - local_window, q_abs]`.
     """
-    if not bool((added > 0).any().item()):
+    if not bool((added > 0).any().item()) or n_donor <= 0:
         return
     dev = mask_4d.device
-    donor_rows = torch.arange(donor_start + n_donor - 1, donor_start - 1, -1, device=dev, dtype=torch.long)
-    tail_count = min(max(1, w_q - 1), max(0, seq_len - tail_start))
-    tail_rows = torch.arange(tail_start, tail_start + tail_count, device=dev, dtype=torch.long)
-    row_order = torch.cat([donor_rows, tail_rows], dim=0)
-    if row_order.numel() == 0:
+    safe_donor_end = min(donor_start + n_donor, tail_start)
+    if safe_donor_end <= donor_start:
         return
-    q_abs = (L_kv - seq_len) + row_order
+    # Strictly disjoint donor rows: EVERY row index is strictly < tail_start (zero overlap with shield rows!)
+    donor_rows = torch.arange(safe_donor_end - 1, donor_start - 1, -1, device=dev, dtype=torch.long)
+    if donor_rows.numel() == 0:
+        return
+
+    q_abs = (L_kv - seq_len) + donor_rows
     k_lim = (q_abs - local_window).clamp(min=1)
     k_idx = torch.arange(L_kv, device=dev, dtype=torch.long).unsqueeze(0)
     eligible = (k_idx >= 1) & (k_idx < k_lim.unsqueeze(1))
 
-    m_vis = mask_4d[:, :, row_order, :]
+    m_vis = mask_4d[:, :, donor_rows, :]
     cand = m_vis & eligible.unsqueeze(0).unsqueeze(0)
     B, H, N_vis, _ = cand.shape
     cand_flat = cand.view(B, H, N_vis * L_kv)
     csum = cand_flat.to(torch.int32).cumsum(dim=-1)
 
-    extra = torch.round(added.to(torch.float64) * 0.55).to(torch.int32).clamp(min=8)
+    if extra_ratio > 0.0:
+        extra = torch.round(added.to(torch.float64) * float(extra_ratio)).to(torch.int32)
+    else:
+        extra = torch.zeros_like(added, dtype=torch.int32)
     rem = torch.where(added > 0, added.to(torch.int32) + extra, torch.zeros_like(extra))
     to_clear = cand_flat & (csum <= rem.unsqueeze(-1))
-    mask_4d[:, :, row_order, :] = m_vis & (~to_clear.view(B, H, N_vis, L_kv))
+    mask_4d[:, :, donor_rows, :] = m_vis & (~to_clear.view(B, H, N_vis, L_kv))
 
 
 class SurgicalGemma4Attention(nn.Module):
@@ -1081,22 +1833,27 @@ class SurgicalGemma4Attention(nn.Module):
 
         self.p = int(getattr(config, "surgical_p", 2))
         self.qk_mode = bool(getattr(config, "surgical_qk_mode", True))
-        self.prime_arities = getattr(config, "surgical_prime_arities", [2, 3])
+        self.prime_arities = getattr(config, "surgical_prime_arities", [2, 2])
         self.swin_shift = bool(getattr(config, "surgical_swin_shift", True))
-        self.route_stride = int(getattr(config, "surgical_route_stride", 2))
+        self.route_stride = int(getattr(config, "surgical_route_stride", 1))
         self.distill_kl = bool(getattr(config, "surgical_distill_kl", True))
         self.target_density = float(getattr(config, "surgical_target_density", 0.25))
         self.triad_mode = bool(getattr(config, "surgical_triad_mode", True))
         self.d_shell = int(getattr(config, "surgical_d_shell", 8))
+        self.kv_grouped_routing = bool(getattr(config, "surgical_kv_grouped_routing", False))
+        self.dlsa_min_blocks_per_leaf = int(getattr(config, "surgical_dlsa_min_blocks_per_leaf", 0))
+        self.detach_shells = bool(getattr(config, "surgical_detach_shells", True))
+        self._compute_dlsa_effective_depth = getattr(top_mod, "compute_dlsa_effective_depth", None)
 
         init_mode = str(getattr(config, "surgical_init_mode", "haar_dct"))
         base_init_mode = "collapse" if init_mode in ("collapse", "haar_dct") else init_mode
         router_head_dim = self.splitter.d_nope if (self.qk_mode and self.prope_nope_routing) else self.head_dim
+        router_num_heads = self.num_key_value_heads if self.kv_grouped_routing else self.num_heads
         max_pos = int(getattr(config, "max_position_embeddings", 262144))
         self.router = DynamicTopologyRouter(
             embed_dim=self.embed_dim,
             seq_len=min(max_pos, 65536),
-            num_heads=self.num_heads,
+            num_heads=router_num_heads,
             p=self.p,
             init_mode=base_init_mode,
             levels=getattr(config, "surgical_tree_depth", 5),
@@ -1106,6 +1863,7 @@ class SurgicalGemma4Attention(nn.Module):
             prime_arities=self.prime_arities,
             triad_mode=self.triad_mode,
             d_shell=self.d_shell,
+            detach_shells=self.detach_shells,
         )
         if init_mode == "haar_dct":
             _init_router_haar_dct_spectral_hash(self.router, seed=self.layer_idx)
@@ -1131,16 +1889,70 @@ class SurgicalGemma4Attention(nn.Module):
         self._cached_branch_r: Optional[int] = None
         self._cached_q_blk: Optional[torch.Tensor] = None
         self._cached_k_blk: Optional[torch.Tensor] = None
+        self._cached_k_blk_nope: Optional[torch.Tensor] = None
+        self._cached_v_tail_mean: Optional[torch.Tensor] = None
+        self._cached_jssa_proj: Optional[torch.Tensor] = None
+        self._cached_jssa_k_sketch: Optional[torch.Tensor] = None
+        self._last_k_raw_log_norm: Optional[torch.Tensor] = None
         self._darksnail_shield_tokens: Optional[torch.Tensor] = None
         self._darksnail_token_salience: Optional[torch.Tensor] = None
         self._darksnail_block_salience: Optional[torch.Tensor] = None
         self._cached_is_shielded: Optional[torch.Tensor] = None
+        self.blind_kv_heads: set[int] = set()
+        self.head_target_densities: Optional[torch.Tensor] = None
+        self._dynamic_req_depth_delta: int = 0
+        self._dynamic_bridge_blocks_delta: int = 0
+        self.last_swin_shift_applied: int = 0
         self.last_mean_allowed_keys: Optional[float] = None
         self.last_mean_causal_keys: Optional[float] = None
         self.last_block_density: Optional[float] = None
         self.last_redundant_overlap: Optional[float] = None
         self.current_penalty: Optional[torch.Tensor] = None
         self.current_distill_loss: Optional[torch.Tensor] = None
+
+    def set_blind_kv_heads(self, head_indices: Sequence[int]) -> None:
+        """Flag specific KV head indices on this layer for 4-bit Max-Scoring Repair (arXiv:2611.21917)."""
+        self.blind_kv_heads = {int(h) for h in head_indices if 0 <= int(h) < self.num_key_value_heads}
+
+    def compute_blind_head_block_scores(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        *,
+        route_block: Optional[int] = None,
+        group_size: int = 32,
+    ) -> torch.Tensor:
+        """Computes 4-bit group-quantized block max-scores M_hat_b(q) (arXiv:2611.21917) on `k_nope`."""
+        rb = int(route_block if route_block is not None else getattr(self.config, "surgical_route_block", 128))
+        q_r, k_r = self._extract_routing_qk(q, k)
+        k_q4, scales, orig_d = quantize_keys_4bit_group(k_r, group_size=group_size)
+        return score_blocks_4bit_max(q_r, k_q4, scales, orig_d, route_block=rb, sm_scale=self.scale)
+
+    def compute_cobs_block_scores(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        *,
+        route_block: Optional[int] = None,
+        rank: int = 4,
+    ) -> torch.Tensor:
+        """Computes COBS 2nd-order rank-4 block covariance scores (arXiv:2607.09052) on `k_nope`."""
+        rb = int(route_block if route_block is not None else getattr(self.config, "surgical_route_block", 128))
+        q_r, k_r = self._extract_routing_qk(q, k)
+        k_mean, basis_xi = compute_cobs_block_stats(k_r, route_block=rb, rank=rank)
+        return score_blocks_cobs(q_r, k_mean, basis_xi, sm_scale=self.scale)
+
+    def _resolve_effective_depth(self, req_depth: Optional[int], levels: int, num_blocks: int) -> int:
+        base_r = int(req_depth) if req_depth is not None else max(levels // 2, 1)
+        if base_r <= 0:
+            return 0
+        eff_r = max(1, min(levels, base_r + int(self._dynamic_req_depth_delta)))
+        min_bpl = int(getattr(self.config, "surgical_dlsa_min_blocks_per_leaf", self.dlsa_min_blocks_per_leaf))
+        if min_bpl > 0 and self._compute_dlsa_effective_depth is not None:
+            eff_r = self._compute_dlsa_effective_depth(
+                num_blocks=num_blocks, req_depth=eff_r, arity=self.p, min_blocks_per_leaf=min_bpl
+            )
+        return max(1, min(levels, eff_r))
 
     @staticmethod
     def _pool_tensor_blocks(x: torch.Tensor, route_block: int) -> torch.Tensor:
@@ -1175,6 +1987,16 @@ class SurgicalGemma4Attention(nn.Module):
             return q_nope, k_nope
         return q, k
 
+    def _route_with_optional_stride(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        tau: float,
+        past_key_value: Any = None,
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Alias to `_compute_qk_routing` with live alternating `swin_shift` and KV-grouped support."""
+        return self._compute_qk_routing(q, k, tau=tau, past_key_value=past_key_value)
+
     def _compute_qk_routing(
         self,
         q: torch.Tensor,
@@ -1183,32 +2005,22 @@ class SurgicalGemma4Attention(nn.Module):
         past_key_value: Any = None,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """
-        Audit Fix #4a: Full Prefill (`seq_len > 1`) AND Autoregressive Decode (`seq_len == 1, L > 1`)
-        post-p-RoPE `k_nope` routing with cross-layer stride cache and tail-block updates.
+        Full Prefill (`seq_len > 1`) AND Autoregressive Decode (`seq_len == 1, L > 1`)
+        post-p-RoPE `k_nope` routing with:
+        - Live alternating `swin_shift` (evaluates `swin_active` BEFORE stride cache check so
+          `route_stride=2` never dead-codes odd-layer shifts!),
+        - Default `route_stride = 1` for independent Global-layer KV projections (CLSA/HySparse2),
+        - Optional `H_kv`-aligned KV-grouped binary routing (`kv_grouped_routing=True`).
         """
         q_r, k_r = self._extract_routing_qk(q, k)
-        B, H, seq_len, D = q_r.shape
+        B, H_q, seq_len, D = q_r.shape
         L = k_r.shape[-2]
         cfg_rb = int(getattr(self.config, "surgical_route_block", 128))
         RB = max(1, min(cfg_rb, max(1, L // 8)) if L >= 8 else 1)
         stride = max(1, int(getattr(self.config, "surgical_route_stride", self.route_stride)))
         p_idx = self.patched_layer_idx
 
-        if (
-            stride > 1
-            and p_idx is not None
-            and (p_idx % stride != 0)
-            and self._route_cache_ref is not None
-        ):
-            anchor_key = (H, D, (p_idx // stride) * stride)
-            cached = self._route_cache_ref.get(anchor_key)
-            if cached is not None and cached["L"] == L and cached["B"] == B:
-                self._cached_block_assignments = cached["block_assignments"]
-                self._cached_assignments = cached["assignments"]
-                self._cached_q_blk = cached.get("q_blk")
-                self._cached_k_blk = cached.get("k_blk")
-                return cached["assignments"], cached["block_assignments"], cached["load_balance_loss"]
-
+        # Compute swin_shift FIRST so stride caching never bypasses alternating odd-layer shifts!
         swin_active = (
             bool(getattr(self.config, "surgical_swin_shift", self.swin_shift))
             and p_idx is not None
@@ -1216,21 +2028,59 @@ class SurgicalGemma4Attention(nn.Module):
             and RB > 1
         )
         shift = (RB // 2) if swin_active else 0
+        self.last_swin_shift_applied = shift
+
+        use_kv_group = self.kv_grouped_routing and self.router.num_heads == self.num_key_value_heads and H_q > self.num_key_value_heads
+        if use_kv_group:
+            g_rep = max(1, H_q // max(1, self.num_key_value_heads))
+            q_route = q_r.view(B, self.num_key_value_heads, g_rep, seq_len, D).mean(dim=2)
+            k_route = k_r[:, ::g_rep, :, :]
+            H_route = self.num_key_value_heads
+        else:
+            g_rep = 1
+            q_route = q_r
+            k_route = k_r
+            H_route = H_q
+
+        # Stride cache only reuses an anchor with MATCHING shift parity (never dead-coding swin_shift!)
+        if (
+            stride > 1
+            and p_idx is not None
+            and (p_idx % stride != 0)
+            and self._route_cache_ref is not None
+        ):
+            anchor_key = (H_q, D, (p_idx // stride) * stride, shift)
+            cached = self._route_cache_ref.get(anchor_key)
+            if cached is not None and cached["L"] == L and cached["B"] == B and cached.get("shift", 0) == shift:
+                self._cached_block_assignments = cached["block_assignments"]
+                self._cached_assignments = cached["assignments"]
+                self._cached_q_blk = cached.get("q_blk")
+                self._cached_k_blk = cached.get("k_blk")
+                return cached["assignments"], cached["block_assignments"], cached["load_balance_loss"]
 
         if past_key_value is None or seq_len > 1 or self._cached_block_assignments is None:
-            k_curr = k_r[:, :, -seq_len:, :] if L >= seq_len else k_r
-            q_in = torch.roll(q_r, shifts=shift, dims=-2) if (shift > 0 and seq_len > 1) else q_r
+            k_curr = k_route[:, :, -seq_len:, :] if L >= seq_len else k_route
+            q_in = torch.roll(q_route, shifts=shift, dims=-2) if (shift > 0 and seq_len > 1) else q_route
             k_in = torch.roll(k_curr, shifts=shift, dims=-2) if (shift > 0 and k_curr.shape[-2] > 1) else k_curr
 
             q_blk = self._pool_tensor_blocks(q_in, RB)
             k_blk = self._pool_tensor_blocks(k_in, RB)
             qk_desc = torch.cat([q_blk, k_blk], dim=-1)
 
-            block_assignments, load_balance_loss = self.router(qk_desc, tau_override=tau)
+            block_assignments_raw, load_balance_loss = self.router(qk_desc, tau_override=tau)
+            if use_kv_group:
+                block_assignments = block_assignments_raw.repeat_interleave(g_rep, dim=1)
+                q_blk_full = q_blk.repeat_interleave(g_rep, dim=1)
+                k_blk_full = k_blk.repeat_interleave(g_rep, dim=1)
+            else:
+                block_assignments = block_assignments_raw
+                q_blk_full = q_blk
+                k_blk_full = k_blk
+
             self._cached_block_assignments = block_assignments
             if self.training or self.router.training:
-                self._cached_q_blk = q_blk
-                self._cached_k_blk = k_blk
+                self._cached_q_blk = q_blk_full
+                self._cached_k_blk = k_blk_full
             else:
                 self._cached_q_blk = None
                 self._cached_k_blk = None
@@ -1251,12 +2101,15 @@ class SurgicalGemma4Attention(nn.Module):
             # Decode step: seq_len == 1 with cached history of total length L
             NB_total = -(-L // RB)
             tail_start = (NB_total - 1) * RB
-            k_tail = k_r[:, :, tail_start:L, :]
+            k_tail = k_route[:, :, tail_start:L, :]
             k_tail_blk = self._pool_tensor_blocks(k_tail, RB)[:, :, :1, :]
-            q_tail_blk = q_r  # (B, H, 1, D)
+            q_tail_blk = q_route  # (B, H_route, 1, D)
             qk_tail_desc = torch.cat([q_tail_blk, k_tail_blk], dim=-1)
 
-            tail_block_assign, load_balance_loss = self.router(qk_tail_desc, tau_override=tau)
+            tail_block_assign_raw, load_balance_loss = self.router(qk_tail_desc, tau_override=tau)
+            tail_block_assign = (
+                tail_block_assign_raw.repeat_interleave(g_rep, dim=1) if use_kv_group else tail_block_assign_raw
+            )
             prev_nb = self._cached_block_assignments.shape[2]
             if NB_total > prev_nb:
                 block_assignments = torch.cat([self._cached_block_assignments, tail_block_assign], dim=2)
@@ -1270,12 +2123,13 @@ class SurgicalGemma4Attention(nn.Module):
                 assignments = block_assignments.repeat_interleave(RB, dim=2)[:, :, :L, :, :]
             self._cached_assignments = assignments
 
-        if stride > 1 and p_idx is not None and (p_idx % stride == 0) and self._route_cache_ref is not None:
-            self._route_cache_ref[(H, D, p_idx)] = {
+        if stride > 1 and p_idx is not None and self._route_cache_ref is not None:
+            self._route_cache_ref[(H_q, D, (p_idx // stride) * stride, shift)] = {
                 "B": B,
                 "L": L,
-                "H": H,
+                "H": H_q,
                 "D": D,
+                "shift": shift,
                 "assignments": assignments,
                 "block_assignments": block_assignments,
                 "load_balance_loss": load_balance_loss,
@@ -1293,10 +2147,14 @@ class SurgicalGemma4Attention(nn.Module):
         block_assignments: Optional[torch.Tensor] = None,
         bridge_aware: bool = True,
         bridge_aware_mode: str = "residual",
+        req_depth_override: Optional[int] = None,
+        use_sas_loss: bool = False,
+        sas_weight: float = 0.5,
     ) -> torch.Tensor:
         """
         Computes `O(NB^2 * D)` block-level KL divergence between teacher QK scores (`scale = 1.0`)
-        and differentiable ultrametric cophenetic distances + Dual Lagrangian density penalty.
+        and differentiable ultrametric cophenetic distances + Dual Lagrangian density penalty +
+        optional SAS differentiable inner `log softmax` ranking loss (arXiv:2609.13141).
 
         When `bridge_aware=True` (default), isolates the unshielded target context or models the joint
         tree-plus-bridge student distribution, preventing the Bruhat-Tits prefix tree from wasting branch
@@ -1314,15 +2172,21 @@ class SurgicalGemma4Attention(nn.Module):
 
         NB = block_assignments.shape[2]
         levels = block_assignments.shape[-2]
-        surgical_req_depth = getattr(self.config, "surgical_req_depth", None)
+        surgical_req_depth = (
+            int(req_depth_override)
+            if req_depth_override is not None
+            else getattr(self.config, "surgical_req_depth", None)
+        )
         eff_req_depth = (
-            int(surgical_req_depth)
+            min(levels, int(surgical_req_depth))
             if (surgical_req_depth is not None and int(surgical_req_depth) > 0)
             else max(levels // 2, 1)
         )
         max_dist = getattr(self.config, "surgical_max_dist", None)
-        if max_dist is None:
-            max_dist = max(levels - eff_req_depth, 1)
+        if max_dist is None or req_depth_override is not None:
+            max_dist = max(levels - eff_req_depth, 0)
+            if max_dist == 0 and levels > 0:
+                max_dist = 0.5
         tau = max(float(getattr(self.config, "surgical_tau", 1.0)), 1e-4)
 
         idx_b = torch.arange(NB, device=q.device)
@@ -1452,10 +2316,36 @@ class SurgicalGemma4Attention(nn.Module):
 
         soft_block_mask = torch.sigmoid((max_dist - expected_block_dist) / 0.5)
         causal_f = causal_mask_4d.float()
-        measured_density = (soft_block_mask * causal_f).sum(dim=(-2, -1)).mean() / causal_f.sum().clamp(min=1.0)
+        per_head_density = (soft_block_mask * causal_f).sum(dim=(-2, -1)) / causal_f.sum().clamp(min=1.0)  # (B, H)
+        measured_density = per_head_density.mean()
         target_density = float(getattr(self.config, "surgical_target_density", self.target_density))
         lambda_val = self.density_lambda.detach().clone().to(measured_density.dtype)
-        lagrangian_penalty = lambda_val * (F.relu(measured_density - target_density) ** 2)
+
+        if self.head_target_densities is not None and self.head_target_densities.numel() == per_head_density.shape[1]:
+            h_targets = self.head_target_densities.to(device=per_head_density.device, dtype=per_head_density.dtype).view(1, -1)
+            lagrangian_penalty = lambda_val * (F.relu(per_head_density - h_targets) ** 2).mean()
+        else:
+            lagrangian_penalty = lambda_val * (F.relu(measured_density - target_density) ** 2)
+
+        # SAS differentiable inner log-softmax attention ranking loss (arXiv:2609.13141):
+        # softmax(q K^T / sqrt(d) + log(g_S)) vs dense teacher attention
+        sas_loss = torch.zeros((), device=q.device, dtype=kl_loss.dtype)
+        if use_sas_loss or bool(getattr(self.config, "surgical_use_sas_loss", False)):
+            gate_eff = soft_block_mask.clamp(min=1e-6)
+            if bridge_active and bridge_aware_mode == "residual":
+                sas_mask = off_diag_mask & (~is_shielded)
+                if NB > 0:
+                    sas_mask[:, :, 0, 0] = True
+                if NB > 1:
+                    sas_mask[:, :, 1, 0] = True
+                sas_teacher = F.softmax(teacher_scores.masked_fill(~sas_mask, float("-inf")), dim=-1).nan_to_num(0.0)
+            else:
+                sas_mask = off_diag_mask
+                sas_teacher = teacher_probs
+            sas_logits = (teacher_scores.detach() + torch.log(gate_eff)).masked_fill(~sas_mask, float("-inf"))
+            sas_log_probs = F.log_softmax(sas_logits, dim=-1).masked_fill(~sas_mask, 0.0)
+            sas_elem = F.kl_div(sas_log_probs, sas_teacher, reduction="none") * row_weight
+            sas_loss = sas_elem.sum() / max(1, block_assignments.shape[0] * block_assignments.shape[1] * NB)
 
         if self.training or self.router.training:
             with torch.no_grad():
@@ -1466,47 +2356,143 @@ class SurgicalGemma4Attention(nn.Module):
         self.last_block_density = float(measured_density.detach().item())
         self.last_redundant_overlap = float(overlap_penalty.detach().item()) if bridge_active else 0.0
         overlap_weight = float(getattr(self.config, "surgical_bridge_overlap_weight", 2.5))
-        return kl_loss + lagrangian_penalty + (overlap_weight * overlap_penalty if bridge_active else 0.0)
+        return (
+            kl_loss
+            + lagrangian_penalty
+            + (overlap_weight * overlap_penalty if bridge_active else 0.0)
+            + (float(sas_weight) * sas_loss if (use_sas_loss or bool(getattr(self.config, "surgical_use_sas_loss", False))) else 0.0)
+        )
 
     def _update_darksnail_shield(
-        self, q: torch.Tensor, k: torch.Tensor, k_kv: Optional[torch.Tensor] = None
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        k_kv: Optional[torch.Tensor] = None,
+        k_raw_log_norm: Optional[torch.Tensor] = None,
     ) -> None:
+        """
+        Debiased Beltrami + VestigeKV + 3-point Discrete Morse + MAD Query-Tail Outlier Shielding:
+        - Evaluates `res_scores` strictly on SWA-centered `384-D` unrotated `k_nope` (eliminating
+          both `25%` `p-RoPE` rotary recency bias and 5-layer SWA causal moving-average drift).
+        - Incorporates pre-RMSNorm `VestigeKV` (`2609.03949`) norm signal (`log(1 + ||k_raw||_2)`).
+        - Applies 3-point Discrete Morse strict peak gating + robust MAD z-scoring (eliminating
+          55x repeated-haystack `std()` inflation).
+        - Optionally propagates salience via 2-step `TopoCompress` PPR (`2608.30811`), applies
+          `COBS` rank-4 block covariance (`2607.09052`), and repairs flagged `blind_kv_heads`
+          with 4-bit Max-Scoring (`2611.21917`).
+        """
         B, H, S, _ = k.shape
         local_window = int(getattr(self.config, "surgical_local_window", 16))
         shield_k = int(getattr(self.config, "surgical_darksnail_shield_k", 96))
-        w_q = min(48, S)
+        cfg_w_q = int(getattr(self.config, "surgical_darksnail_query_window", 48))
+        w_q = min(cfg_w_q, S)
+        RB = max(1, int(getattr(self.config, "surgical_route_block", 128)))
 
         with torch.no_grad():
             k_flux_src = k_kv if (k_kv is not None and k_kv.shape[-2] == S) else k
             H_src = k_flux_src.shape[1]
-            _, k_nope = self.splitter.split(k_flux_src)
+            _, k_nope_src = self.splitter.split(k_flux_src)
+            _, q_nope = self.splitter.split(q)
+
+            # SWA-centered 384-D unrotated k_nope (arXiv:2609.38109 + arXiv:2609.22884)
+            swa_kernel = int(getattr(self.config, "surgical_swa_center_kernel", 256))
+            k_nope_centered_src = swa_center_knope(k_nope_src, kernel_size=swa_kernel)
+
+            # Cache block-level k_nope centroids for MMR bridge selection & TopoCompress PPR
+            NB = -(-S // RB)
+            k_blk_nope_src = self._pool_tensor_blocks(k_nope_src.float(), RB)  # (B, H_src, NB, d_nope)
+            self._cached_k_blk_nope = (
+                k_blk_nope_src.repeat_interleave(max(1, H // max(1, H_src)), dim=1)
+                if H_src != H
+                else k_blk_nope_src
+            )
+
+            # 1. Jump-flux dk on unrotated k_nope + 3-point Discrete Morse + MAD z-score
             dk = torch.zeros((B, H_src, S), dtype=torch.float32, device=k.device)
             if S > 1:
                 dk[:, :, 1:] = torch.linalg.vector_norm(
-                    k_nope[:, :, 1:, :] - k_nope[:, :, :-1, :], ord=2, dim=-1, dtype=torch.float32
+                    k_nope_src[:, :, 1:, :].float() - k_nope_src[:, :, :-1, :].float(), ord=2, dim=-1
                 )
             flux_norm = dk / (dk.mean(dim=-1, keepdim=True) + 1e-6)
-            flux_shield = F.max_pool1d(
-                flux_norm.reshape(B * H_src, 1, S), kernel_size=9, stride=1, padding=4
+            flux_morse_z = morse_mad_zscore(flux_norm, apply_morse=True, strict_peaks_only=True)
+            flux_mad_z = morse_mad_zscore(flux_norm, apply_morse=False)
+            flux_comb = 0.65 * flux_morse_z + 0.35 * flux_mad_z
+            ksize_f = min(9, S if S % 2 == 1 else max(1, S - 1))
+            flux_z = F.max_pool1d(
+                flux_comb.reshape(B * H_src, 1, S), kernel_size=ksize_f, stride=1, padding=ksize_f // 2
             ).reshape(B, H_src, S)
-            flux_z = (flux_shield - flux_shield.mean(dim=-1, keepdim=True)) / (
-                flux_shield.std(dim=-1, keepdim=True, correction=0) + 1e-6
-            )
             if H_src != H:
-                flux_z = flux_z.repeat_interleave(max(1, H // H_src), dim=1)
+                flux_z = flux_z.repeat_interleave(max(1, H // max(1, H_src)), dim=1)
 
-            res_scores = (torch.matmul(q[:, :, -w_q:, :], k.transpose(-2, -1)) * self.scale).to(torch.float32)
-            res_max = res_scores.max(dim=-2).values
-            res_shield = F.max_pool1d(
-                res_max.reshape(B * H, 1, S), kernel_size=13, stride=1, padding=6
-            ).reshape(B, H, S)
-
-            res_z = (res_shield - res_shield.mean(dim=-1, keepdim=True)) / (
-                res_shield.std(dim=-1, keepdim=True, correction=0) + 1e-6
+            # 2. Debiased Query-Tail Resonance strictly on SWA-centered 384-D k_nope (zero p-RoPE recency bias!)
+            k_nope_centered = (
+                k_nope_centered_src.repeat_interleave(max(1, H // max(1, H_src)), dim=1)
+                if H_src != H
+                else k_nope_centered_src
             )
+            res_scores = (
+                torch.matmul(q_nope[:, :, -w_q:, :].float(), k_nope_centered.transpose(-2, -1)) * self.scale
+            )
+            res_max = res_scores.max(dim=-2).values  # (B, H, S)
+            ksize_r = min(13, S if S % 2 == 1 else max(1, S - 1))
+            res_shield = F.max_pool1d(
+                res_max.reshape(B * H, 1, S), kernel_size=ksize_r, stride=1, padding=ksize_r // 2
+            ).reshape(B, H, S)
+            res_z = morse_mad_zscore(res_shield, apply_morse=False)
+
             salience = torch.maximum(res_z, 0.85 * flux_z) + 0.35 * (res_z + flux_z)
-            if getattr(self.config, "surgical_attention_backend", "eager") == "block_list":
-                self._darksnail_token_salience = salience
+
+            # 3. VestigeKV pre-RMSNorm intrinsic amplitude signal (arXiv:2609.03949)
+            vestige_w = float(getattr(self.config, "surgical_vestige_weight", 0.35))
+            k_raw_ln = k_raw_log_norm if k_raw_log_norm is not None else self._last_k_raw_log_norm
+            if k_raw_ln is not None and k_raw_ln.shape[-1] == S and vestige_w > 0.0:
+                v_z = morse_mad_zscore(k_raw_ln.to(device=k.device, dtype=torch.float32), apply_morse=False)
+                if v_z.shape[1] != H:
+                    v_z = v_z.repeat_interleave(max(1, H // max(1, v_z.shape[1])), dim=1)
+                salience = salience + vestige_w * v_z
+
+            # 4. Optional 2-step TopoCompress Personalized PageRank multi-hop propagation (arXiv:2608.30811)
+            enable_ppr = bool(getattr(self.config, "surgical_enable_topocompress_ppr", True))
+            if enable_ppr and NB >= 4 and S >= RB:
+                pad_len = NB * RB - S
+                sal_pad = F.pad(salience, (0, pad_len), value=float("-inf")) if pad_len > 0 else salience[:, :, : NB * RB]
+                blk_s0 = sal_pad.view(B, H, NB, RB).max(dim=-1).values
+                blk_s0 = torch.where(torch.isfinite(blk_s0), blk_s0, torch.zeros_like(blk_s0))
+                ppr_blk = compute_topocompress_ppr_block_salience(
+                    self._cached_k_blk_nope,
+                    blk_s0,
+                    beta=float(getattr(self.config, "surgical_ppr_beta", 0.35)),
+                    eta=float(getattr(self.config, "surgical_ppr_eta", 0.30)),
+                    steps=int(getattr(self.config, "surgical_ppr_steps", 2)),
+                )
+                ppr_tok = ppr_blk.repeat_interleave(RB, dim=-1)[:, :, :S]
+                salience = salience + 0.25 * morse_mad_zscore(ppr_tok, apply_morse=False)
+
+            # 5. Optional COBS rank-4 block covariance boost (arXiv:2607.09052)
+            if bool(getattr(self.config, "surgical_enable_cobs", False)) and NB >= 2:
+                cobs_rank = int(getattr(self.config, "surgical_cobs_rank", 4))
+                cobs_scores = self.compute_cobs_block_scores(
+                    q[:, :, -w_q:, :], k_flux_src, route_block=RB, rank=cobs_rank
+                ).max(dim=-2).values  # (B, H, NB)
+                cobs_tok = cobs_scores.repeat_interleave(RB, dim=-1)[:, :, :S]
+                salience = salience + 0.30 * morse_mad_zscore(cobs_tok, apply_morse=False)
+
+            # 6. Blind-Head 4-Bit Max-Scoring Repair (arXiv:2611.21917) for flagged KV heads
+            if self.blind_kv_heads and NB >= 2:
+                max4_scores = self.compute_blind_head_block_scores(
+                    q[:, :, -w_q:, :], k_flux_src, route_block=RB
+                ).max(dim=-2).values  # (B, H, NB)
+                max4_tok = morse_mad_zscore(max4_scores.repeat_interleave(RB, dim=-1)[:, :, :S], apply_morse=False)
+                g_rep = max(1, H // max(1, self.num_key_value_heads))
+                for kv_h in self.blind_kv_heads:
+                    h0 = kv_h * g_rep
+                    h1 = min(H, (kv_h + 1) * g_rep)
+                    if h0 < h1:
+                        salience[:, h0:h1, :] = salience[:, h0:h1, :] + 0.75 * max4_tok[:, h0:h1, :]
+
+            backend = getattr(self.config, "surgical_attention_backend", "eager")
+            if backend in ("block_list", "block_sparse"):
+                self._darksnail_token_salience = salience.clone()
             else:
                 self._darksnail_token_salience = None
 
@@ -1564,14 +2550,72 @@ class SurgicalGemma4Attention(nn.Module):
         if NB <= local_blocks + 3 or max_count <= 2:
             return bl
 
-        bridge_k = int(getattr(self.config, "surgical_darksnail_bridge_blocks", 4))
+        bridge_k = max(
+            1,
+            int(getattr(self.config, "surgical_darksnail_bridge_blocks", 4))
+            + int(self._dynamic_bridge_blocks_delta),
+        )
+        use_mmr = bool(getattr(self.config, "surgical_enable_mmr_bridge", True))
+        use_native = bool(getattr(self.config, "surgical_use_native_bridge", False))
+
+        # Optional Rust SparseRouteArena zero-alloc fast path when MMR is disabled
+        if use_native and not use_mmr:
+            try:
+                from darksnail._sparse_native import apply_darksnail_block_bridge as _native_bridge
+
+                res_bl = _native_bridge(
+                    lists,
+                    counts,
+                    max_count=max_count,
+                    RB=RB,
+                    S=S,
+                    local_blocks=local_blocks,
+                    token_salience=salience,
+                    bridge_k=bridge_k,
+                    fallback_on_bounds=True,
+                )
+                return BlockLists(res_bl.lists, res_bl.counts, res_bl.max_count)
+            except Exception:
+                pass
+
         pad_len = NB * RB - S
         sal_pad = F.pad(salience, (0, pad_len), value=float("-inf")) if pad_len > 0 else salience[:, :, : NB * RB]
-        blk_sal = sal_pad.view(B, H, NB, RB).max(dim=-1).values
+        sal_blocks = sal_pad.view(B, H, NB, RB)
+        blk_sal = sal_blocks.max(dim=-1).values
+        finite_sal = torch.where(torch.isfinite(sal_blocks), sal_blocks, torch.zeros_like(sal_blocks))
+        blk_std = finite_sal.std(dim=-1, correction=0)
+
+        k_blk_nope_cpu = (
+            self._cached_k_blk_nope.detach().cpu()
+            if (use_mmr and self._cached_k_blk_nope is not None and self._cached_k_blk_nope.shape[2] == NB)
+            else None
+        )
+        # Layer-wise MMR diversity: anti-redundancy on shallow/late Global layers, consolidation on mid-stack
+        is_mid_layer = self.layer_idx in (17, 23, 29, 35, 41) or self.patched_layer_idx in (2, 3, 4, 5, 6)
+        mmr_lambda1 = float(getattr(self.config, "surgical_mmr_lambda1", 0.15))
+        mmr_lambda2 = float(
+            getattr(self.config, "surgical_mmr_lambda2_mid", -0.05)
+            if is_mid_layer
+            else getattr(self.config, "surgical_mmr_lambda2_edge", -0.35)
+        )
 
         lists_cpu = lists.cpu()
         counts_cpu = counts.cpu()
         sal_cpu = blk_sal.cpu()
+        std_cpu = blk_std.cpu()
+
+        def _pick_top_interior(b_i: int, h_i: int, int_end: int, k_take: int) -> torch.Tensor:
+            if k_blk_nope_cpu is not None and k_take > 1:
+                sel_local = select_mmr_diverse_blocks(
+                    sal_cpu[b_i, h_i, 1:int_end],
+                    k_blk_nope_cpu[b_i, h_i, 1:int_end],
+                    k=k_take,
+                    lambda_1=mmr_lambda1,
+                    lambda_2=mmr_lambda2,
+                    blk_std=std_cpu[b_i, h_i, 1:int_end],
+                )
+                return sel_local + 1
+            return torch.argsort(sal_cpu[b_i, h_i, 1:int_end], descending=True)[:k_take] + 1
 
         for b_i in range(B):
             for h_i in range(H):
@@ -1582,7 +2626,7 @@ class SurgicalGemma4Attention(nn.Module):
                     n_loc2 = qb2 - int_end2 + 1
                     n_int2 = max(0, cnt2 - 1 - n_loc2)
                     if n_int2 > 0 and int_end2 > 1:
-                        top2 = torch.argsort(sal_cpu[b_i, h_i, 1:int_end2], descending=True)[:n_int2] + 1
+                        top2 = _pick_top_interior(b_i, h_i, int_end2, n_int2)
                         top2_sorted, _ = torch.sort(top2.to(torch.int32))
                         lists_cpu[b_i, h_i, qb2, 1 : 1 + n_int2] = top2_sorted
 
@@ -1618,13 +2662,217 @@ class SurgicalGemma4Attention(nn.Module):
                             donated += 1
 
                 if n_int > 0:
-                    top_int = torch.argsort(sal_cpu[b_i, h_i, 1:int_end], descending=True)[:n_int] + 1
+                    top_int = _pick_top_interior(b_i, h_i, int_end, n_int)
                     top_sorted, _ = torch.sort(top_int.to(torch.int32))
                     lists_cpu[b_i, h_i, qb, 0] = 0
                     lists_cpu[b_i, h_i, qb, 1 : 1 + n_int] = top_sorted
                     lists_cpu[b_i, h_i, qb, 1 + n_int : cnt] = torch.arange(int_end, qb + 1, dtype=torch.int32)
 
         return BlockLists(lists_cpu.to(lists.device), counts_cpu.to(counts.device), max_count)
+
+    def _block_sparse_prefill_eligible(
+        self, hidden_states: torch.Tensor, attention_mask: Optional[torch.Tensor], past_key_value: Any
+    ) -> bool:
+        """Checks whether `attention_backend='block_sparse'` should run `block_sparse_gemma4_prefill`."""
+        if getattr(self.config, "surgical_attention_backend", "eager") != "block_sparse":
+            return False
+        if hidden_states.shape[1] <= 1:
+            return False
+        if getattr(self.config, "surgical_mask_override", None) is not None:
+            return False
+        if past_key_value is not None:
+            past_len = 0
+            if hasattr(past_key_value, "get_seq_length"):
+                try:
+                    past_len = int(past_key_value.get_seq_length(self.layer_idx))
+                except TypeError:
+                    past_len = int(past_key_value.get_seq_length())
+            elif isinstance(past_key_value, tuple) and len(past_key_value) == 2:
+                past_len = int(past_key_value[0].shape[-2])
+            if past_len != 0:
+                return False
+        return True
+
+    def _block_sparse_prefill(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        assignments: torch.Tensor,
+        r: int,
+        block_assignments: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        """
+        Wires `qasper-kernel`'s `block_sparse_gemma4_prefill` (bfloat16/float16 Triton + CPU
+        block-gather fallback + optional HiLS causal landmark block) and `SparseRouteArena`
+        block bridge into `SurgicalGemma4Attention`.
+        """
+        from ultrametric.block_list import build_block_lists
+        from ultrametric.block_sparse_kernel import (
+            BlockLists as KernelBlockLists,
+            block_sparse_gemma4_prefill,
+            build_jssa_block_sketches,
+            compute_jssa_projection,
+        )
+
+        RB = int(getattr(self.config, "surgical_route_block", 128))
+        B, H, S, _ = q.shape
+        NB = -(-S // RB)
+        eff_r = self._resolve_effective_depth(r, levels=assignments.shape[-2], num_blocks=NB)
+
+        if block_assignments is not None and block_assignments.shape[2] == NB:
+            block_route = block_assignments[:, :, :NB, :eff_r, :].argmax(dim=-1).to(torch.int32)
+        else:
+            idx = assignments[:, :, :S, :eff_r, :].argmax(dim=-1)
+            votes = F.one_hot(idx, self.p).to(torch.float32)
+            if NB * RB != S:
+                votes = F.pad(votes, (0, 0, 0, 0, 0, NB * RB - S))
+            block_route = votes.view(B, H, NB, RB, eff_r, self.p).sum(3).argmax(-1).to(torch.int32)
+
+        # Cache token branch_id, v_tail_mean (CertKV), and optional JSSA sketch for decode steps
+        powers = self.p ** torch.arange(eff_r, device=assignments.device)
+        self._cached_branch_id = (assignments[:, :, :S, :eff_r, :].argmax(dim=-1) * powers).sum(dim=-1)
+        self._cached_branch_r = eff_r
+        self._cached_v_tail_mean = v.float().mean(dim=-2).detach()
+        if bool(getattr(self.config, "surgical_enable_jssa", False)):
+            jssa_rank = int(getattr(self.config, "surgical_jssa_rank", 64))
+            try:
+                proj = compute_jssa_projection(q.detach(), k.detach(), rank=jssa_rank)
+                k_sketch, proj = build_jssa_block_sketches(k.detach(), proj=proj, route_block=RB, rank=jssa_rank)
+                self._cached_jssa_proj = proj
+                self._cached_jssa_k_sketch = k_sketch
+            except Exception:
+                self._cached_jssa_proj = None
+                self._cached_jssa_k_sketch = None
+
+        local_window = int(getattr(self.config, "surgical_local_window", 16))
+        local_blocks = -(-local_window // RB) if local_window > 0 else 0
+
+        bl_kwargs: Dict[str, Any] = dict(
+            is_causal=True,
+            sink_block=True,
+            local_blocks=local_blocks,
+            arity=self.p,
+        )
+        if self.router.prime_arities is not None:
+            sig = inspect.signature(build_block_lists)
+            if "head_arities" in sig.parameters:
+                bl_kwargs["head_arities"] = self.router.head_arities
+
+        bl = build_block_lists(block_route, eff_r, **bl_kwargs)
+
+        if (
+            getattr(self.config, "surgical_darksnail_mode", False)
+            and getattr(self.config, "surgical_mask_override", None) is None
+        ):
+            bl = self._apply_darksnail_block_bridge(bl, RB=RB, S=S, local_blocks=local_blocks)
+
+        k_bl = KernelBlockLists(bl.lists, bl.counts, int(bl.max_count))
+
+        if getattr(self.config, "surgical_collect_stats", False):
+            lens = torch.full((NB,), RB, dtype=torch.float32, device=q.device)
+            lens[-1] = S - (NB - 1) * RB
+            c = k_bl.counts.to(torch.float32)
+            allowed = ((c - 1) * RB * lens + lens * (lens + 1) / 2).sum(-1)
+            self.last_mean_allowed_keys = float((allowed.mean() / S).item())
+            self.last_mean_causal_keys = float((S + 1) / 2.0)
+            self.last_block_density = float((c.sum() / (B * H * NB * (NB + 1) / 2)).item())
+
+        enable_hils = bool(getattr(self.config, "surgical_enable_hils_landmark", False))
+        hils_weight = float(getattr(self.config, "surgical_hils_landmark_weight", 1.0))
+
+        return block_sparse_gemma4_prefill(
+            q,
+            k,
+            v,
+            k_bl,
+            route_block=RB,
+            is_causal=True,
+            sm_scale=self.scale,
+            enable_hils_landmark=enable_hils,
+            hils_landmark_weight=hils_weight,
+        )
+
+    def _block_sparse_decode(
+        self,
+        q: torch.Tensor,
+        k_kv: torch.Tensor,
+        v_kv: torch.Tensor,
+        assignments: Optional[torch.Tensor],
+        r: int,
+        local_window: int,
+        darksnail_mode: bool,
+    ) -> torch.Tensor:
+        """
+        Wires `qasper-kernel`'s upgraded `span_shielded_gemma4_decode` (JSSA + CVSA + CertKV +
+        KVFetch) into `SurgicalGemma4Attention` for `seq_len == 1` autoregressive decoding.
+        """
+        from ultrametric.block_sparse_kernel import span_shielded_gemma4_decode
+
+        RB = int(getattr(self.config, "surgical_route_block", 128))
+        L_kv = k_kv.shape[-2]
+        NB = -(-L_kv // RB)
+        levels = assignments.shape[-2] if assignments is not None else 5
+        eff_r = self._resolve_effective_depth(r, levels=levels, num_blocks=NB)
+
+        branch_id = None
+        if assignments is not None:
+            powers = self.p ** torch.arange(eff_r, device=assignments.device)
+            if (
+                self._cached_branch_id is not None
+                and self._cached_branch_r == eff_r
+                and self._cached_branch_id.shape[2] == L_kv - 1
+            ):
+                new_b = (assignments[:, :, -1:, :eff_r, :].argmax(dim=-1) * powers).sum(dim=-1)
+                branch_id = torch.cat([self._cached_branch_id, new_b], dim=-1)
+            else:
+                branch_id = (assignments[:, :, :L_kv, :eff_r, :].argmax(dim=-1) * powers).sum(dim=-1)
+            self._cached_branch_id = branch_id
+            self._cached_branch_r = eff_r
+
+        shield_tokens = self._darksnail_shield_tokens if darksnail_mode else None
+        decode_k = int(getattr(self.config, "surgical_darksnail_decode_k", 64)) if darksnail_mode else 0
+        enable_jssa = bool(getattr(self.config, "surgical_enable_jssa", False))
+        enable_cvsa = bool(getattr(self.config, "surgical_enable_cvsa", False))
+        enable_certkv = bool(getattr(self.config, "surgical_enable_certkv", False))
+        enable_kvfetch = bool(getattr(self.config, "surgical_enable_kvfetch", False))
+        cvsa_threshold = float(getattr(self.config, "surgical_cvsa_threshold", 0.90))
+        jssa_rank = int(getattr(self.config, "surgical_jssa_rank", 64))
+        jssa_top_k = int(getattr(self.config, "surgical_jssa_top_k", 4))
+
+        jssa_sketch_use = (
+            self._cached_jssa_k_sketch
+            if (
+                enable_jssa
+                and self._cached_jssa_k_sketch is not None
+                and self._cached_jssa_k_sketch.shape[2] == NB
+            )
+            else None
+        )
+
+        return span_shielded_gemma4_decode(
+            q,
+            k_kv,
+            v_kv,
+            branch_id=branch_id,
+            shield_tokens=shield_tokens,
+            r=eff_r,
+            local_window=local_window,
+            sink_block=True,
+            route_block=RB,
+            sm_scale=self.scale,
+            decode_k=decode_k,
+            enable_jssa=enable_jssa,
+            jssa_rank=jssa_rank,
+            jssa_top_k=jssa_top_k,
+            jssa_proj=self._cached_jssa_proj if enable_jssa else None,
+            jssa_k_sketch=jssa_sketch_use,
+            enable_cvsa=enable_cvsa,
+            cvsa_threshold=cvsa_threshold,
+            enable_certkv=enable_certkv,
+            v_tail_mean=self._cached_v_tail_mean if enable_certkv else None,
+            enable_kvfetch=enable_kvfetch,
+        )
 
     def _block_list_prefill(
         self,
@@ -1746,10 +2994,16 @@ class SurgicalGemma4Attention(nn.Module):
         )
         is_kv_shared = has_hf_shared_kv or has_dict_shared_kv
 
+        k_raw_log_norm: Optional[torch.Tensor] = None
         if not is_kv_shared:
             k_raw = self.k_proj(hidden_states).view(
                 batch_size, seq_len, self.num_key_value_heads, self.head_dim
             )
+            # VestigeKV (arXiv:2609.03949): capture pre-RMSNorm intrinsic amplitude before k_norm flattens sphere
+            k_raw_log_norm = torch.log1p(
+                torch.linalg.vector_norm(k_raw.detach().float(), ord=2, dim=-1)
+            ).transpose(1, 2)  # (B, H_kv, seq_len)
+            self._last_k_raw_log_norm = k_raw_log_norm
             if self.v_proj is not None:
                 v_raw = self.v_proj(hidden_states).view(
                     batch_size, seq_len, self.num_key_value_heads, self.head_dim
@@ -1839,7 +3093,8 @@ class SurgicalGemma4Attention(nn.Module):
         v_exp = _repeat_kv(v, self.num_key_value_groups)
 
         # --- Step 5: Post-p-RoPE `k_nope` Ultrametric Routing & DarkSnail Outlier Shield ---
-        use_block_list = self._block_list_eligible(hidden_states, attention_mask, past_key_value)
+        use_block_sparse = self._block_sparse_prefill_eligible(hidden_states, attention_mask, past_key_value)
+        use_block_list = (not use_block_sparse) and self._block_list_eligible(hidden_states, attention_mask, past_key_value)
         tau = float(getattr(self.config, "surgical_tau", 1.0))
         L_kv = k_exp.shape[-2]
         local_window = int(getattr(self.config, "surgical_local_window", 16))
@@ -1860,7 +3115,26 @@ class SurgicalGemma4Attention(nn.Module):
             self.current_penalty = load_balance_loss
 
         if darksnail_mode and seq_len > 1 and mask_override is None:
-            self._update_darksnail_shield(q, k_exp, k_kv=k)
+            self._update_darksnail_shield(q, k_exp, k_kv=k, k_raw_log_norm=k_raw_log_norm)
+
+        if use_block_sparse:
+            if req_depth_cfg == 0:
+                if getattr(self.config, "surgical_collect_stats", False):
+                    S = q.shape[-2]
+                    self.last_mean_allowed_keys = float((S + 1) / 2.0)
+                    self.last_mean_causal_keys = float((S + 1) / 2.0)
+                    self.last_block_density = 1.0
+                out = F.scaled_dot_product_attention(q, k_exp, v_exp, is_causal=True, scale=self.scale)
+            else:
+                r = req_depth_cfg if req_depth_cfg is not None else assignments.shape[-2] // 2
+                out = self._block_sparse_prefill(
+                    q, k, v, assignments, min(r, assignments.shape[-2]), block_assignments=block_assignments
+                )
+            out = out.transpose(1, 2).contiguous().view(batch_size, seq_len, -1)
+            proj_out = self.o_proj(out)
+            if delta_h_bridge is not None:
+                proj_out = proj_out + delta_h_bridge
+            return proj_out, None
 
         if use_block_list:
             if req_depth_cfg == 0:
@@ -1883,6 +3157,26 @@ class SurgicalGemma4Attention(nn.Module):
 
         # --- Step 6: Memory-Efficient Chunked Ultrametric + Beltrami Masking ---
         want_attn_weights = bool(kwargs.get("output_attentions", False)) or (seq_len <= 64 and L_kv <= 128)
+
+        # Fast-path 6B-sparse: `attention_backend == "block_sparse"` single-token decode via `span_shielded_gemma4_decode`
+        if (
+            seq_len == 1
+            and L_kv > 1
+            and getattr(self.config, "surgical_attention_backend", "eager") == "block_sparse"
+            and mask_override is None
+            and surgical_req_depth != 0
+            and not bool(kwargs.get("output_attentions", False))
+        ):
+            levels = assignments.shape[-2] if assignments is not None else 5
+            r_dec = surgical_req_depth if surgical_req_depth is not None else (levels // 2)
+            out = self._block_sparse_decode(
+                q, k, v, assignments=assignments, r=r_dec, local_window=local_window, darksnail_mode=darksnail_mode
+            )
+            out = out.transpose(1, 2).contiguous().view(batch_size, 1, -1)
+            proj_out = self.o_proj(out)
+            if delta_h_bridge is not None:
+                proj_out = proj_out + delta_h_bridge
+            return proj_out, None
 
         # Fast-path 6A: Dense attention (`surgical_req_depth == 0` and `mask_override is None`)
         if surgical_req_depth == 0 and mask_override is None:
@@ -1948,7 +3242,8 @@ class SurgicalGemma4Attention(nn.Module):
                 um_mask_bool = win_1d.view(1, 1, 1, L_kv)
             else:
                 levels = assignments.shape[-2] if assignments is not None else 5
-                r = min(surgical_req_depth if surgical_req_depth is not None else (levels // 2), levels)
+                RB_eff = max(1, int(getattr(self.config, "surgical_route_block", 128)))
+                r = self._resolve_effective_depth(surgical_req_depth, levels=levels, num_blocks=-(-L_kv // RB_eff))
                 if assignments is not None:
                     powers = self.p ** torch.arange(r, device=assignments.device)
                     if (
@@ -2031,7 +3326,8 @@ class SurgicalGemma4Attention(nn.Module):
                     self.last_mean_allowed_keys = float(win_2d.sum(-1).float().mean().item())
             else:
                 levels = assignments.shape[-2] if assignments is not None else 5
-                r = min(surgical_req_depth if surgical_req_depth is not None else (levels // 2), levels)
+                RB_eff = max(1, int(getattr(self.config, "surgical_route_block", 128)))
+                r = self._resolve_effective_depth(surgical_req_depth, levels=levels, num_blocks=-(-L_kv // RB_eff))
                 if assignments is not None:
                     powers = self.p ** torch.arange(r, device=assignments.device)
                     branch_id = (assignments[:, :, :L_kv, :r, :].argmax(dim=-1) * powers).sum(dim=-1)
@@ -2040,10 +3336,11 @@ class SurgicalGemma4Attention(nn.Module):
                 if local_window > 0:
                     local_band_2d = torch.abs(idx_q.unsqueeze(1) - idx_k.unsqueeze(0)) <= local_window
 
-            w_q = min(16, max(1, seq_len // 8))
+            cfg_w_q = int(getattr(self.config, "surgical_darksnail_query_window", 48))
+            w_q = min(cfg_w_q, max(1, seq_len // 8))
             tail_start = seq_len - w_q
             donor_end = tail_start
-            donor_start = max(1 + local_window, donor_end - 96)
+            donor_start = max(1 + local_window, donor_end - max(96, 8 * w_q))
             n_donor = max(0, donor_end - donor_start)
             causal_tail = causal_2d[tail_start:, :].unsqueeze(0).unsqueeze(0)
             sh_tokens = self._darksnail_shield_tokens
@@ -2072,14 +3369,10 @@ class SurgicalGemma4Attention(nn.Module):
                         )
 
                     if darksnail_mode and mask_override is None and sh_tokens is not None:
-                        before_causal = (m_chunk[:, :, tail_start:, :] & causal_tail).sum(dim=(-2, -1))
-                        sh_exp = sh_tokens[:, h0:h1, :].unsqueeze(2).expand(-1, -1, w_q, -1).clamp(0, L_kv - 1)
-                        m_chunk[:, :, tail_start:, :].scatter_(-1, sh_exp, True)
-                        after_causal = (m_chunk[:, :, tail_start:, :] & causal_tail).sum(dim=(-2, -1))
-                        added = (after_causal - before_causal).clamp(min=0)
-                        _prune_donor_mask_inplace(
+                        _apply_disjoint_shield_and_prune_inplace(
                             m_chunk,
-                            added,
+                            sh_tokens[:, h0:h1, :],
+                            causal_tail=causal_tail,
                             donor_start=donor_start,
                             n_donor=n_donor,
                             tail_start=tail_start,
@@ -2087,6 +3380,7 @@ class SurgicalGemma4Attention(nn.Module):
                             seq_len=seq_len,
                             L_kv=L_kv,
                             local_window=local_window,
+                            extra_ratio=0.0,
                         )
                     elif mask_override == "oracle":
                         W = int(getattr(self.config, "surgical_window_size", 256) or 256)
@@ -2137,7 +3431,8 @@ class SurgicalGemma4Attention(nn.Module):
 
         # Short-sequence / `output_attentions=True` path (`seq_len <= 64 and L_kv <= 128`)
         levels = assignments.shape[-2] if assignments is not None else 5
-        r = min(surgical_req_depth if surgical_req_depth is not None else (levels // 2), levels)
+        RB_eff = max(1, int(getattr(self.config, "surgical_route_block", 128)))
+        r = self._resolve_effective_depth(surgical_req_depth, levels=levels, num_blocks=-(-L_kv // RB_eff))
         if assignments is not None:
             indices = assignments.argmax(dim=-1)[..., :r]
             powers = self.p ** torch.arange(r, device=indices.device)
@@ -2183,25 +3478,19 @@ class SurgicalGemma4Attention(nn.Module):
                     _, live_top = live_pool.topk(decode_k, dim=-1)
                     um_mask_bool.scatter_(-1, live_top, True)
             elif seq_len > 1 and sh_tokens is not None:
-                w_q = min(16, max(1, seq_len // 8))
+                cfg_w_q = int(getattr(self.config, "surgical_darksnail_query_window", 48))
+                w_q = min(cfg_w_q, max(1, seq_len // 8))
                 tail_start = seq_len - w_q
                 idx_q_tail = torch.arange(L_kv - w_q, L_kv, device=hidden_states.device)
                 idx_k_all = torch.arange(L_kv, device=hidden_states.device)
                 causal_tail = (idx_k_all.unsqueeze(0) <= idx_q_tail.unsqueeze(1)).unsqueeze(0).unsqueeze(0)
-                before_causal = (um_mask_bool[:, :, tail_start:, :] & causal_tail).sum(dim=(-2, -1))
-
-                sh_exp = sh_tokens.unsqueeze(2).expand(-1, -1, w_q, -1).clamp(0, L_kv - 1)
-                um_mask_bool[:, :, tail_start:, :].scatter_(-1, sh_exp, True)
-
-                after_causal = (um_mask_bool[:, :, tail_start:, :] & causal_tail).sum(dim=(-2, -1))
-                added = (after_causal - before_causal).clamp(min=0)
-
                 donor_end = tail_start
-                donor_start = max(1 + local_window, donor_end - 96)
+                donor_start = max(1 + local_window, donor_end - max(96, 8 * w_q))
                 n_donor = max(0, donor_end - donor_start)
-                _prune_donor_mask_inplace(
+                _apply_disjoint_shield_and_prune_inplace(
                     um_mask_bool,
-                    added,
+                    sh_tokens,
+                    causal_tail=causal_tail,
                     donor_start=donor_start,
                     n_donor=n_donor,
                     tail_start=tail_start,
@@ -2209,6 +3498,7 @@ class SurgicalGemma4Attention(nn.Module):
                     seq_len=seq_len,
                     L_kv=L_kv,
                     local_window=local_window,
+                    extra_ratio=0.0,
                 )
 
         if mask_override == "window":
@@ -2316,15 +3606,18 @@ def patch_gemma4_model(
     model: nn.Module,
     tree_depth: int = 5,
     arity: int = 2,
-    prime_arities: Sequence[int] = (2, 3),
+    prime_arities: Sequence[int] = (2, 2),
     swin_shift: bool = True,
-    route_stride: int = 2,
+    route_stride: int = 1,
     d_shell: int = 8,
     init_mode: str = "haar_dct",
     enable_global_hook: bool = False,
     prope_nope_routing: bool = True,
     prope_layout: Literal["contiguous_prefix", "hf_split_half"] = "hf_split_half",
     only_global_layers: bool = True,
+    kv_grouped_routing: bool = False,
+    dlsa_min_blocks_per_leaf: int = 0,
+    detach_shells: bool = True,
     **kwargs: Any,
 ) -> nn.Module:
     text_config = getattr(model.config, "text_config", model.config)
@@ -2341,6 +3634,9 @@ def patch_gemma4_model(
         setattr(cfg, "surgical_triad_mode", True)
         setattr(cfg, "surgical_d_shell", d_shell)
         setattr(cfg, "surgical_enable_global_hook", enable_global_hook)
+        setattr(cfg, "surgical_kv_grouped_routing", bool(kv_grouped_routing))
+        setattr(cfg, "surgical_dlsa_min_blocks_per_leaf", int(dlsa_min_blocks_per_leaf))
+        setattr(cfg, "surgical_detach_shells", bool(detach_shells))
         for k_extra, v_extra in kwargs.items():
             setattr(cfg, f"surgical_{k_extra}", v_extra)
 
@@ -2429,6 +3725,9 @@ def attach_gemma4_beltrami_hook(
     model: nn.Module,
     layer_idx: int = 29,
     bridge_to_callosal_4096: bool = True,
+    enable_peekkv_gating: bool = False,
+    peekkv_low_thresh: float = 0.35,
+    peekkv_high_thresh: float = 0.65,
 ) -> Gemma4BeltramiCallosalShell:
     layers = discover_gemma4_decoder_layers(model)
     total_layers = len(layers)
@@ -2457,20 +3756,65 @@ def attach_gemma4_beltrami_hook(
     shell.eval()
 
     model._darksnail_beltrami_shell = shell
-    model._darksnail_layer29_telemetry = {"zeno_flux": 0.0, "lca_variance": 0.0, "hook_layer": target_idx}
+    model._darksnail_layer29_telemetry = {
+        "zeno_flux": 0.0,
+        "contraction_ratio": 0.0,
+        "lca_variance": 0.0,
+        "peek_entropy": 0.0,
+        "peekkv_depth_delta": 0,
+        "hook_layer": target_idx,
+    }
     model._darksnail_layer16_telemetry = model._darksnail_layer29_telemetry
+    model._darksnail_last_prompt_hidden = None
 
     def _hook(module: nn.Module, inputs: Any, output: Any) -> None:
         h = output[0] if isinstance(output, tuple) else output
         if isinstance(h, torch.Tensor) and h.dim() == 3 and h.shape[1] > 1:
             with torch.no_grad():
+                # Cache last prompt token hidden state h_{-1}^{(29)} for Wagner linear answerability probe
+                model._darksnail_last_prompt_hidden = h[:, -1, :].detach().float()
+
                 h_win = h[:, -min(256, h.shape[1]) :, :].detach()
                 super_tokens, telemetry = shell(h_win, return_diagnostics=True)
                 z_val = telemetry.get("zeno_flux", 0.0)
                 l_val = telemetry.get("lca_variance", 0.0)
+                rho = float(z_val.mean().item() if isinstance(z_val, torch.Tensor) else z_val)
+
+                # PeekKV (arXiv:2610.23939) first-content-token attention entropy proxy in [0, 1]
+                h_unit = F.normalize(h_win.float(), p=2, dim=-1, eps=1e-6)
+                q_first = h_unit[:, :1, :]
+                sim_first = torch.matmul(q_first, h_unit.transpose(-2, -1)).squeeze(1) * 4.0
+                probs_first = F.softmax(sim_first, dim=-1).clamp(min=1e-8)
+                ent = -(probs_first * probs_first.log()).sum(dim=-1)
+                max_ent = max(math.log(max(2, h_win.shape[1])), 1e-6)
+                peek_ent = float((ent / max_ent).mean().clamp(0.0, 1.0).item())
+
+                gating_active = bool(
+                    enable_peekkv_gating or getattr(model.config, "surgical_enable_peekkv_gating", False)
+                )
+                depth_delta = 0
+                bridge_delta = 0
+                if gating_active:
+                    signal = 0.65 * rho + 0.35 * peek_ent
+                    if signal > float(peekkv_high_thresh):
+                        depth_delta = -1
+                        bridge_delta = 2
+                    elif signal < float(peekkv_low_thresh):
+                        depth_delta = 1
+                        bridge_delta = 0
+                    for li in range(target_idx + 1, len(layers)):
+                        attn_l = getattr(layers[li], "self_attn", None)
+                        if isinstance(attn_l, SurgicalGemma4Attention):
+                            attn_l._dynamic_req_depth_delta = depth_delta
+                            attn_l._dynamic_bridge_blocks_delta = bridge_delta
+
                 info = {
-                    "zeno_flux": float(z_val.mean().item() if isinstance(z_val, torch.Tensor) else z_val),
+                    "zeno_flux": rho,
+                    "contraction_ratio": rho,
+                    "zeno_flux_raw": float(telemetry.get("zeno_flux_raw", rho)),
                     "lca_variance": float(l_val.mean().item() if isinstance(l_val, torch.Tensor) else l_val),
+                    "peek_entropy": peek_ent,
+                    "peekkv_depth_delta": depth_delta,
                     "hook_layer": target_idx,
                     "callosal_shell_shape": tuple(super_tokens.shape),
                 }
@@ -2551,21 +3895,34 @@ def warmup_gemma4_routers_kl(
     num_steps: int = 40,
     lr: float = 2e-3,
     target_density: float = 0.25,
-    max_seq_len: int = 2048,
+    max_seq_len: int = 6000,
     save_sidecar_path: Optional[Union[str, Path]] = None,
     bridge_aware: bool = True,
     bridge_aware_mode: str = "residual",
+    supervise_depths: Sequence[int] = (2, 3, 4, 5),
+    lambda_lr: float = 0.05,
+    optimizer_type: str = "stiefel_adamw",
+    detach_shells: bool = False,
+    use_sas_loss: bool = True,
+    sas_weight: float = 0.5,
+    enable_headwise_budget_allocation: bool = True,
+    head_budget_min: float = 0.10,
 ) -> Dict[str, Any]:
     """
-    Self-supervised Block-KL + Dual Lagrangian warmup for the 10 Global `DynamicTopologyRouter`
-    modules on `google/gemma-4-31B` (`O(NB^2 * D)` block distillation, zero backbone gradients).
+    Self-supervised Multi-Depth Block-KL + SAS + Dual Lagrangian + Stiefel-AdamW warmup
+    for the 10 Global `DynamicTopologyRouter` modules on `google/gemma-4-31B`
+    (`O(NB^2 * D)` block distillation, zero backbone gradients).
 
-    Supports both pre-tokenized `calibration_input_ids` (Colab Cell 7 contract) and raw
-    `calibration_texts` + `tokenizer`, as well as both `steps` and `num_steps` kwargs.
-
-    When `bridge_aware=True` (default), runs bridge-aware directly under the Query-Tail Beltrami
-    Outlier Shield and Callosal Block Bridge, preventing the Bruhat-Tits tree from wasting capacity
-    on outlier spike blocks at deep sparsity r >= 5 (< 35% budget).
+    Dec-2026 Calibration Upgrades:
+    - Supervises full target tree depths `r in supervise_depths` (default `(2, 3, 4, 5)`,
+      not capped at `eff_req_depth = 2`) with optional end-to-end shell gradient flow
+      (`detach_shells=False`).
+    - Supports `max_seq_len >= 6000` (`NB >= 32` at `RB = 128`).
+    - Activates Dual Lagrangian multiplier adaptation (`lambda_lr > 0`, default `0.05`).
+    - Uses self-contained Riemannian `StiefelAdamW` (Cayley retraction on `shell_inject`,
+      arXiv:2609.21039 / 2608.06218) + `SAS` differentiable inner `log softmax` ranking loss
+      (arXiv:2609.13141) + coupled Simplex-Box per-head budget projection (`project_simplex_box`,
+      arXiv:2609.02029).
     """
     total_steps = int(steps if steps is not None else num_steps)
     layers = discover_gemma4_decoder_layers(model)
@@ -2581,11 +3938,13 @@ def warmup_gemma4_routers_kl(
         (
             cfg,
             getattr(cfg, "surgical_req_depth", None),
-            getattr(cfg, "surgical_route_stride", 2),
+            getattr(cfg, "surgical_route_stride", 1),
             getattr(cfg, "surgical_target_density", 0.25),
             getattr(cfg, "surgical_attention_backend", "eager"),
             getattr(cfg, "surgical_darksnail_bridge_aware", True),
             getattr(cfg, "surgical_darksnail_mode", False),
+            getattr(cfg, "surgical_lambda_lr", 0.0),
+            getattr(cfg, "surgical_use_sas_loss", False),
         )
         for cfg in configs
     ]
@@ -2596,9 +3955,17 @@ def warmup_gemma4_routers_kl(
         cfg.surgical_attention_backend = "eager"
         cfg.surgical_darksnail_bridge_aware = bool(bridge_aware)
         cfg.surgical_darksnail_mode = bool(bridge_aware)
+        cfg.surgical_lambda_lr = float(lambda_lr)
+        cfg.surgical_use_sas_loss = bool(use_sas_loss)
+
+    prev_detach_states: List[bool] = []
     for attn in global_attns:
         attn.target_density = float(target_density)
         attn.config.surgical_target_density = float(target_density)
+        attn.config.surgical_lambda_lr = float(lambda_lr)
+        prev_detach_states.append(bool(getattr(attn.router, "detach_shells", True)))
+        if hasattr(attn.router, "detach_shells"):
+            attn.router.detach_shells = bool(detach_shells)
 
     dev = next(model.parameters()).device
 
@@ -2622,8 +3989,10 @@ def warmup_gemma4_routers_kl(
             t_ids = enc["input_ids"] if isinstance(enc, dict) or hasattr(enc, "__getitem__") else enc
             cal_batches.append(t_ids.to(dev))
 
-    # Cache exact dense teacher (q_blk, k_blk) per Global layer across calibration sequences (1 pass per unique sequence)
+    # Cache exact dense teacher (q_blk, k_blk) per Global layer across calibration sequences
     cached_teacher_qk: List[List[Tuple[torch.Tensor, torch.Tensor]]] = []
+    for attn in global_attns:
+        attn.router.train()
     with torch.no_grad():
         for ids in cal_batches:
             if hasattr(model, "_surgical_route_cache") and isinstance(model._surgical_route_cache, dict):
@@ -2639,14 +4008,94 @@ def warmup_gemma4_routers_kl(
             if len(sample_qk) == len(global_attns):
                 cached_teacher_qk.append(sample_qk)
 
-    router_params: List[nn.Parameter] = []
+    # Coupled Simplex-Box per-head budget allocation (HeadWiseKV arXiv:2609.02029)
+    head_budget_map: Dict[int, List[float]] = {}
+    if enable_headwise_budget_allocation and cached_teacher_qk:
+        sens_list: List[torch.Tensor] = []
+        counts_per_layer: List[int] = []
+        with torch.no_grad():
+            for l_i, attn in enumerate(global_attns):
+                ent_acc = torch.zeros(attn.num_heads, dtype=torch.float32, device=dev)
+                for sample_qk in cached_teacher_qk:
+                    q_b, k_b = sample_qk[l_i]
+                    NB_c = q_b.shape[2]
+                    sc = torch.matmul(q_b.float(), k_b.float().transpose(-2, -1)) * attn.scale
+                    idx_b = torch.arange(NB_c, device=q_b.device)
+                    causal_c = (idx_b.unsqueeze(1) >= idx_b.unsqueeze(0)).unsqueeze(0).unsqueeze(0)
+                    pr = F.softmax(sc.masked_fill(~causal_c, float("-inf")), dim=-1).nan_to_num(0.0).clamp(min=1e-8)
+                    ent_h = -(pr * pr.log()).sum(dim=-1).mean(dim=(0, 2))  # (H,)
+                    ent_acc += ent_h
+                ent_mean = ent_acc / max(1, len(cached_teacher_qk))
+                # Normalize entropy sensitivity around target_density
+                ent_norm = (ent_mean - ent_mean.mean()) / (ent_mean.std(correction=0) + 1e-6)
+                sens_list.append(torch.full_like(ent_mean, float(target_density)) + 0.08 * ent_norm)
+                counts_per_layer.append(attn.num_heads)
+        all_raw = torch.cat(sens_list, dim=0)
+        total_h = int(all_raw.numel())
+        lo_b = min(float(head_budget_min), float(target_density))
+        projected_all = project_simplex_box(
+            all_raw, lower=lo_b, upper=1.0, target_sum=float(total_h) * float(target_density)
+        )
+        offset = 0
+        for attn, n_h in zip(global_attns, counts_per_layer):
+            h_vec = projected_all[offset : offset + n_h].detach().clone()
+            attn.head_target_densities = h_vec
+            head_budget_map[attn.layer_idx] = [round(float(x), 4) for x in h_vec.cpu().tolist()]
+            offset += n_h
+
+    stiefel_params: List[nn.Parameter] = []
+    euc_params: List[nn.Parameter] = []
     for attn in global_attns:
         attn.router.train()
-        for p in attn.router.parameters():
+        for name, p in attn.router.named_parameters():
             p.requires_grad_(True)
-            router_params.append(p)
+            if name == "shell_inject" and p.dim() >= 2:
+                stiefel_params.append(p)
+            else:
+                euc_params.append(p)
 
-    optimizer = torch.optim.AdamW(router_params, lr=lr, weight_decay=0.01)
+    if optimizer_type == "stiefel_adamw":
+        param_groups: List[Dict[str, Any]] = []
+        if stiefel_params:
+            param_groups.append({"params": stiefel_params, "stiefel": True, "weight_decay": 0.0})
+        if euc_params:
+            param_groups.append({"params": euc_params, "stiefel": False, "weight_decay": 0.01})
+        optimizer: torch.optim.Optimizer = StiefelAdamW(param_groups, lr=lr)
+    else:
+        optimizer = torch.optim.AdamW(stiefel_params + euc_params, lr=lr, weight_decay=0.01)
+
+    active_depths = [int(d) for d in supervise_depths if int(d) > 0]
+    if not active_depths:
+        active_depths = [2, 3, 4, 5]
+
+    def _run_router_and_loss(attn: SurgicalGemma4Attention, q_b: torch.Tensor, k_b: torch.Tensor, tau_val: float) -> torch.Tensor:
+        if attn.kv_grouped_routing and attn.router.num_heads == attn.num_key_value_heads and q_b.shape[1] > attn.num_key_value_heads:
+            g_rep = max(1, q_b.shape[1] // max(1, attn.num_key_value_heads))
+            q_r = q_b.view(q_b.shape[0], attn.num_key_value_heads, g_rep, q_b.shape[2], q_b.shape[3]).mean(dim=2)
+            k_r = k_b[:, ::g_rep, :, :]
+            qk_desc = torch.cat([q_r, k_r], dim=-1)
+            blk_assign_raw, lb_loss = attn.router(qk_desc, tau_override=tau_val, detach_shells=detach_shells)
+            blk_assign = blk_assign_raw.repeat_interleave(g_rep, dim=1)
+        else:
+            qk_desc = torch.cat([q_b, k_b], dim=-1)
+            blk_assign, lb_loss = attn.router(qk_desc, tau_override=tau_val, detach_shells=detach_shells)
+
+        max_lvl = blk_assign.shape[-2]
+        valid_depths = sorted({min(max_lvl, d) for d in active_depths})
+        depth_loss_acc = torch.zeros((), dtype=torch.float32, device=q_b.device)
+        for r_d in valid_depths:
+            depth_loss_acc = depth_loss_acc + attn._compute_block_kl_lagrangian_loss(
+                q_b,
+                k_b,
+                blk_assign,
+                block_assignments=blk_assign,
+                bridge_aware=bridge_aware,
+                bridge_aware_mode=bridge_aware_mode,
+                req_depth_override=r_d,
+                use_sas_loss=use_sas_loss,
+                sas_weight=sas_weight,
+            )
+        return (depth_loss_acc / float(len(valid_depths))) + 0.01 * lb_loss
 
     losses: List[float] = []
     for step in range(total_steps):
@@ -2657,17 +4106,7 @@ def warmup_gemma4_routers_kl(
         if cached_teacher_qk:
             sample_qk = cached_teacher_qk[step % len(cached_teacher_qk)]
             for attn, (q_b, k_b) in zip(global_attns, sample_qk):
-                qk_desc = torch.cat([q_b, k_b], dim=-1)
-                blk_assign, lb_loss = attn.router(qk_desc, tau_override=tau)
-                kl_loss = attn._compute_block_kl_lagrangian_loss(
-                    q_b,
-                    k_b,
-                    blk_assign,
-                    block_assignments=blk_assign,
-                    bridge_aware=bridge_aware,
-                    bridge_aware_mode=bridge_aware_mode,
-                )
-                step_loss = step_loss + kl_loss + 0.01 * lb_loss
+                step_loss = step_loss + _run_router_and_loss(attn, q_b, k_b, tau)
         else:
             ids = cal_batches[step % len(cal_batches)]
             with torch.no_grad():
@@ -2679,17 +4118,7 @@ def warmup_gemma4_routers_kl(
                 if attn._cached_q_blk is not None and attn._cached_k_blk is not None:
                     q_b = attn._cached_q_blk.detach()
                     k_b = attn._cached_k_blk.detach()
-                    qk_desc = torch.cat([q_b, k_b], dim=-1)
-                    blk_assign, lb_loss = attn.router(qk_desc, tau_override=tau)
-                    kl_loss = attn._compute_block_kl_lagrangian_loss(
-                        q_b,
-                        k_b,
-                        blk_assign,
-                        block_assignments=blk_assign,
-                        bridge_aware=bridge_aware,
-                        bridge_aware_mode=bridge_aware_mode,
-                    )
-                    step_loss = step_loss + kl_loss + 0.01 * lb_loss
+                    step_loss = step_loss + _run_router_and_loss(attn, q_b, k_b, tau)
 
         if step_loss.requires_grad:
             step_loss.backward()
@@ -2698,19 +4127,35 @@ def warmup_gemma4_routers_kl(
 
     densities = [float(attn.last_block_density) for attn in global_attns if attn.last_block_density is not None]
     mean_density = sum(densities) / len(densities) if densities else float(target_density)
+    lambdas = [float(attn.density_lambda.item()) for attn in global_attns]
+    mean_lambda = sum(lambdas) / len(lambdas) if lambdas else 5.0
 
-    for attn in global_attns:
+    for attn, prev_det in zip(global_attns, prev_detach_states):
+        if hasattr(attn.router, "detach_shells"):
+            attn.router.detach_shells = prev_det
         attn.router.eval()
         for p in attn.router.parameters():
             p.requires_grad_(False)
 
-    for cfg, prev_depth, prev_stride, prev_td, prev_backend, prev_bridge_aware, prev_ds_mode in prev_cfg_state:
+    for (
+        cfg,
+        prev_depth,
+        prev_stride,
+        prev_td,
+        prev_backend,
+        prev_bridge_aware,
+        prev_ds_mode,
+        prev_lam_lr,
+        prev_sas,
+    ) in prev_cfg_state:
         cfg.surgical_req_depth = prev_depth
         cfg.surgical_route_stride = prev_stride
         cfg.surgical_target_density = prev_td
         cfg.surgical_attention_backend = prev_backend
         cfg.surgical_darksnail_bridge_aware = prev_bridge_aware
         cfg.surgical_darksnail_mode = prev_ds_mode
+        cfg.surgical_lambda_lr = prev_lam_lr
+        cfg.surgical_use_sas_loss = prev_sas
 
     if save_sidecar_path is not None:
         save_gemma4_router_sidecar(model, save_sidecar_path)
@@ -2721,8 +4166,15 @@ def warmup_gemma4_routers_kl(
         "initial_loss": losses[0] if losses else 0.0,
         "final_loss": losses[-1] if losses else 0.0,
         "final_mean_block_density": mean_density,
+        "final_mean_density_lambda": mean_lambda,
         "bridge_aware": bridge_aware,
         "bridge_aware_mode": bridge_aware_mode,
+        "supervise_depths": active_depths,
+        "optimizer_type": optimizer_type,
+        "lambda_lr": float(lambda_lr),
+        "use_sas_loss": bool(use_sas_loss),
+        "detach_shells": bool(detach_shells),
+        "head_target_densities": head_budget_map,
     }
 
 
@@ -2734,14 +4186,21 @@ def prepare_darksnail_gemma4_model(
     attach_callosal_shell_hook: bool = True,
     hook_layer: int = 29,
     router_init_mode: Optional[str] = None,
+    prime_arities: Sequence[int] = (2, 2),
+    route_stride: int = 1,
+    kv_grouped_routing: bool = True,
+    dlsa_min_blocks_per_leaf: int = 2,
+    enable_peekkv_gating: bool = False,
     **kwargs: Any,
 ) -> nn.Module:
     """
     Drop-in Gemma 4 31B equivalent of `prepare_darksnail_llama_model`:
       1. Surgically patches only the 10 Global Full-Attention layers (`[5, 11, 17, 23, 29, 35, 41, 47, 53, 59]`)
-         with `init_mode="haar_dct"` (or `"collapse"` if a trained Gemma 4 sidecar exists).
-      2. Loads optional `gemma4_31b_router_v4.safetensors` sidecar if present.
-      3. Attaches the Global Layer-29 `Gemma4BeltramiCallosalShell` (`5376 -> 4096`) hook.
+         with binary `prime_arities=(2, 2)` and live `route_stride=1` (`swin_shift=True`),
+         using `init_mode="haar_dct"` (or `"collapse"` if a trained Gemma 4 sidecar exists).
+      2. Loads optional router `.safetensors` sidecar if present.
+      3. Attaches the Global Layer-29 `Gemma4BeltramiCallosalShell` (`5376 -> 4096`) hook
+         with scale-normalized `zeno_flux` and optional `PeekKV` late-layer depth gating.
     """
     has_sidecar = sidecar_path is not None and Path(sidecar_path).exists()
     if router_init_mode is not None:
@@ -2756,22 +4215,24 @@ def prepare_darksnail_gemma4_model(
             model,
             tree_depth=5,
             arity=2,
-            prime_arities=(2, 3),
+            prime_arities=prime_arities,
             swin_shift=True,
-            route_stride=2,
+            route_stride=route_stride,
             d_shell=8,
             init_mode=init_mode,
             enable_global_hook=enable_global_hook,
             prope_nope_routing=True,
             only_global_layers=True,
+            kv_grouped_routing=kv_grouped_routing,
+            dlsa_min_blocks_per_leaf=dlsa_min_blocks_per_leaf,
             **kwargs,
         )
 
     if has_sidecar:
         loaded = load_gemma4_router_sidecar(model, str(sidecar_path), strict=False)
         if loaded == 0:
-            # If the provided sidecar had incompatible shapes (e.g. Llama 128-D vs Gemma 384-D),
-            # re-initialize with haar_dct spectral hyperplanes so routing is never stuck at collapse!
+            # If the provided sidecar had incompatible shapes (e.g. Llama 128-D vs Gemma 384-D
+            # or legacy ternary p=3 vs binary p=2), re-initialize with haar_dct spectral hyperplanes
             for layer in layers:
                 attn = getattr(layer, "self_attn", None)
                 if isinstance(attn, SurgicalGemma4Attention):
@@ -2781,6 +4242,7 @@ def prepare_darksnail_gemma4_model(
     for cfg in ([model.config] if tcfg is model.config else [model.config, tcfg]):
         cfg.use_cache = True
         cfg.surgical_attention_backend = attention_backend
+        cfg.surgical_enable_peekkv_gating = bool(enable_peekkv_gating)
         if hasattr(cfg, "_attn_implementation") and getattr(cfg, "_attn_implementation", None) == "eager":
             cfg._attn_implementation = "sdpa"
     for layer in layers:
@@ -2790,7 +4252,12 @@ def prepare_darksnail_gemma4_model(
                 attn.config._attn_implementation = "sdpa"
 
     if attach_callosal_shell_hook:
-        attach_gemma4_beltrami_hook(model, layer_idx=hook_layer, bridge_to_callosal_4096=True)
+        attach_gemma4_beltrami_hook(
+            model,
+            layer_idx=hook_layer,
+            bridge_to_callosal_4096=True,
+            enable_peekkv_gating=bool(enable_peekkv_gating),
+        )
 
     model.eval()
     return model
@@ -2808,6 +4275,18 @@ __all__ = [
     "ProportionalRoPESubspaceSplitter",
     "DarkSnailGemma4GlobalHook",
     "Gemma4BeltramiCallosalShell",
+    "project_simplex_box",
+    "cayley_stiefel_step",
+    "StiefelAdamW",
+    "morse_mad_zscore",
+    "swa_center_knope",
+    "compute_topocompress_ppr_block_salience",
+    "select_mmr_diverse_blocks",
+    "quantize_keys_4bit_group",
+    "score_blocks_4bit_max",
+    "diagnose_blind_heads_ig",
+    "compute_cobs_block_stats",
+    "score_blocks_cobs",
     "SurgicalGemma4Attention",
     "discover_gemma4_decoder_layers",
     "is_gemma4_global_layer",
