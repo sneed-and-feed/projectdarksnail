@@ -458,17 +458,19 @@ def _exact_sphere_norm_ulp_polish(v_retracted: torch.Tensor, v_shell_0: torch.Te
     across all tokens, unroll steps, CPU SIMD backends, and PyTorch versions.
     """
     with torch.no_grad():
-        target_sq = (v_shell_0.detach() ** 2).sum(dim=-1, keepdim=True)
-        vp = v_retracted.detach().clone()
-        cur_err = ((vp ** 2).sum(dim=-1, keepdim=True) - target_sq).abs()
-        mask0 = cur_err.squeeze(-1) != 0.0
+        # Match the exact full-tensor `keepdim=False` reduction kernel used by `SlowFastTriadCascade`
+        # so SIMD horizontal-reduction ordering cannot diverge between masked subsets and full `vp`.
+        target_full = (v_shell_0.detach() ** 2).sum(dim=-1)
+        vp = v_retracted.detach().clone().contiguous()
+        cur_err_full = ((vp ** 2).sum(dim=-1) - target_full).abs()
+        mask0 = cur_err_full != 0.0
         if not bool(mask0.any().item()):
             return v_retracted
 
         M = vp.shape[-1]
         sub_v = vp[mask0]
-        sub_t = target_sq[mask0]
-        sub_err = cur_err[mask0]
+        sub_t = target_full[mask0].unsqueeze(-1)
+        sub_err = cur_err_full[mask0].unsqueeze(-1)
         sub_order = sub_v.abs().argsort(dim=-1, descending=True)
         sub_inf = torch.full_like(sub_t, float("inf"))
 
@@ -521,79 +523,89 @@ def _exact_sphere_norm_ulp_polish(v_retracted: torch.Tensor, v_shell_0: torch.Te
                 rem_v = torch.where(imp, w, rem_v)
                 rem_err = torch.minimum(rem_err, ew)
             sub_v[rem_mask] = rem_v
-            sub_err[rem_mask] = rem_err
-
-        # Pass 3: Discrete-IVT IEEE-754 float32 bit-bisection on smallest-magnitude coordinates
-        # Guarantees exact 0.0 drift whenever M >= 4 because 2*|v_min|*ulp(|v_min|) <= 0.5*ulp(T).
-        rem_idx = torch.nonzero(sub_err.squeeze(-1) != 0.0, as_tuple=False).squeeze(-1)
-        if rem_idx.numel() > 0:
-            max_f32_bits = 0x7F7FFFFF
-            for r_i in rem_idx.tolist():
-                v_row = sub_v[r_i].clone()
-                t_val = float(sub_t[r_i, 0].item())
-                if not math.isfinite(t_val) or t_val <= 0.0:
-                    continue
-                coord_order = v_row.abs().argsort(descending=False).tolist()
-                solved = False
-                for j in coord_order:
-                    orig_j = v_row[j].clone()
-                    s_cur = float((v_row ** 2).sum(dim=-1).item())
-                    if s_cur == t_val:
-                        solved = True
-                        break
-                    v_j_val = float(orig_j.item())
-                    sgn = 1.0 if v_j_val >= 0.0 else -1.0
-                    mag_est = math.sqrt(max(0.0, v_j_val * v_j_val + (t_val - s_cur)))
-                    b_est = int(
-                        torch.tensor(mag_est, dtype=torch.float32, device=v_row.device)
-                        .view(torch.int32)
-                        .item()
-                    )
-
-                    def _eval_bits(b_int: int) -> float:
-                        val_b = (
-                            torch.tensor(b_int, dtype=torch.int32, device=v_row.device)
-                            .view(torch.float32)
-                            * sgn
-                        )
-                        v_row[j] = val_b
-                        return float((v_row ** 2).sum(dim=-1).item())
-
-                    s_est = _eval_bits(b_est)
-                    if s_est == t_val:
-                        solved = True
-                        break
-                    lo, hi = b_est, b_est
-                    step = 16
-                    if s_est < t_val:
-                        while hi < max_f32_bits and _eval_bits(hi) < t_val:
-                            lo = hi
-                            hi = min(max_f32_bits, hi + step)
-                            step *= 2
-                    else:
-                        while lo > 0 and _eval_bits(lo) > t_val:
-                            hi = lo
-                            lo = max(0, lo - step)
-                            step *= 2
-
-                    if _eval_bits(lo) <= t_val <= _eval_bits(hi):
-                        while lo <= hi:
-                            mid = (lo + hi) // 2
-                            s_mid = _eval_bits(mid)
-                            if s_mid == t_val:
-                                solved = True
-                                break
-                            if s_mid < t_val:
-                                lo = mid + 1
-                            else:
-                                hi = mid - 1
-                    if solved:
-                        break
-                    v_row[j] = orig_j
-                if solved:
-                    sub_v[r_i] = v_row
 
         vp[mask0] = sub_v
+
+        # Pass 3: Full-tensor vectorized IEEE-754 Parity-Unlock + Discrete-IVT bit-bisection.
+        # Evaluates `(vp ** 2).sum(dim=-1)` directly on full-shape `vp` (exact same SIMD kernel
+        # as `SlowFastTriadCascade`) and cycles odd-stride bit nudges on other coordinates to
+        # break IEEE-754 round-to-nearest-even tie locks when |v_j| sits just above a power of 2.
+        target_flat = target_full.reshape(-1)
+        vp_flat = vp.view(-1, M)
+        s_full = (vp ** 2).sum(dim=-1).reshape(-1)
+        if bool((s_full != target_flat).any().item()):
+            max_f32_bits = 0x7F7FFFFF
+            perturb_schedule = [(0, 0)] + [
+                (j_p, d_p)
+                for d_p in (1, -1, 17, -17, 131, -131, 1021, -1021, 8191, -8191, 65535, -65535)
+                for j_p in range(M - 1, -1, -1)
+            ]
+            for j_pert, parity_delta in perturb_schedule:
+                s_check = (vp ** 2).sum(dim=-1).reshape(-1)
+                rem_all = torch.nonzero(
+                    (s_check != target_flat) & torch.isfinite(target_flat) & (target_flat > 0.0),
+                    as_tuple=False,
+                ).squeeze(-1)
+                if rem_all.numel() == 0:
+                    break
+
+                saved_rows = vp_flat[rem_all].clone()
+                if parity_delta != 0:
+                    vp_c = vp_flat[rem_all, j_pert]
+                    sgn_p = torch.where(vp_c >= 0.0, torch.ones_like(vp_c), -torch.ones_like(vp_c))
+                    b_p = (
+                        vp_c.abs().contiguous().view(torch.int32).to(torch.int64) + parity_delta
+                    ).clamp(0, max_f32_bits)
+                    vp_flat[rem_all, j_pert] = b_p.to(torch.int32).view(torch.float32) * sgn_p
+
+                for rank_asc in range(M):
+                    s_cur = (vp ** 2).sum(dim=-1).reshape(-1)
+                    rem = rem_all[s_cur[rem_all] != target_flat[rem_all]]
+                    if rem.numel() == 0:
+                        break
+
+                    j_vec = vp_flat[rem].abs().argsort(dim=-1, descending=False)[:, rank_asc]
+                    orig_vals = vp_flat[rem, j_vec].clone()
+                    sgn = torch.where(
+                        orig_vals >= 0.0, torch.ones_like(orig_vals), -torch.ones_like(orig_vals)
+                    )
+                    t_rem = target_flat[rem]
+                    lo = torch.zeros_like(rem, dtype=torch.int64)
+                    hi = (
+                        torch.sqrt(t_rem).contiguous().view(torch.int32).to(torch.int64) + 16
+                    ).clamp(max=max_f32_bits)
+
+                    vp_flat[rem, j_vec] = lo.to(torch.int32).view(torch.float32) * sgn
+                    s_lo = (vp ** 2).sum(dim=-1).reshape(-1)[rem]
+                    vp_flat[rem, j_vec] = hi.to(torch.int32).view(torch.float32) * sgn
+                    s_hi = (vp ** 2).sum(dim=-1).reshape(-1)[rem]
+                    bracketed = (s_lo <= t_rem) & (t_rem <= s_hi)
+
+                    best_bits = torch.zeros_like(lo)
+                    solved = torch.zeros_like(bracketed)
+                    for _ in range(32):
+                        active = bracketed & (~solved) & (lo <= hi)
+                        if not bool(active.any().item()):
+                            break
+                        mid = (lo + hi) // 2
+                        vp_flat[rem, j_vec] = mid.to(torch.int32).view(torch.float32) * sgn
+                        s_mid = (vp ** 2).sum(dim=-1).reshape(-1)[rem]
+                        hit = active & (s_mid == t_rem)
+                        best_bits = torch.where(hit, mid, best_bits)
+                        solved = solved | hit
+                        lo = torch.where(active & (s_mid < t_rem), mid + 1, lo)
+                        hi = torch.where(active & (s_mid > t_rem), mid - 1, hi)
+
+                    vp_flat[rem, j_vec] = torch.where(
+                        solved,
+                        best_bits.to(torch.int32).view(torch.float32) * sgn,
+                        orig_vals,
+                    )
+
+                s_after = (vp ** 2).sum(dim=-1).reshape(-1)[rem_all]
+                unsolved_mask = s_after != target_flat[rem_all]
+                if bool(unsolved_mask.any().item()):
+                    vp_flat[rem_all[unsolved_mask]] = saved_rows[unsolved_mask]
 
     if not v_retracted.requires_grad:
         return vp
