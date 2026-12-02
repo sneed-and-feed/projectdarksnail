@@ -36,8 +36,34 @@ ROOT_DIR = Path(__file__).resolve().parent.parent
 if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
-from arc_agi import Arcade, OperationMode
-from arcengine import GameAction, GameState
+try:
+    from arc_agi import Arcade, OperationMode
+except ImportError as _exc:
+    Arcade = None  # type: ignore[assignment]
+    OperationMode = None  # type: ignore[assignment]
+    _ARC_AGI_IMPORT_ERROR: Optional[ImportError] = _exc
+else:
+    _ARC_AGI_IMPORT_ERROR = None
+
+try:
+    from arcengine import GameAction, GameState
+except ImportError as _exc:
+    GameAction = None  # type: ignore[assignment]
+    GameState = None  # type: ignore[assignment]
+    _ARCENGINE_IMPORT_ERROR: Optional[ImportError] = _exc
+else:
+    _ARCENGINE_IMPORT_ERROR = None
+
+
+def _require_arc_runtime() -> None:
+    if Arcade is None or OperationMode is None:
+        raise ImportError(
+            "arc_agi is required to run live/offline ARC-AGI-3 evaluation episodes."
+        ) from _ARC_AGI_IMPORT_ERROR
+    if GameAction is None or GameState is None:
+        raise ImportError(
+            "arcengine is required to run live/offline ARC-AGI-3 evaluation episodes."
+        ) from _ARCENGINE_IMPORT_ERROR
 
 from darksnail.arc3 import DarkSnailArc3Agent, _frame_to_2d_numpy
 from darksnail.arc3_system2 import Arc3System2Bridge
@@ -349,6 +375,7 @@ def evaluate_condition(
     system2_mode: str = "symbolic_offline",
     hook_layer: int = 29,
 ) -> Dict[str, Any]:
+    _require_arc_runtime()
     arc = Arcade(operation_mode=OperationMode.OFFLINE, environments_dir=str(env_dir))
     scorecard_id = arc.create_scorecard()
     t0 = time.perf_counter()
@@ -544,6 +571,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
             system2_mode=effective_system2_mode,
         )
 
+    _require_arc_runtime()
     env_dir = Path(args.env_dir)
     probe_arc = Arcade(operation_mode=OperationMode.OFFLINE, environments_dir=str(env_dir))
     all_game_ids = sorted({e.game_id.split("-")[0] for e in probe_arc.available_environments})

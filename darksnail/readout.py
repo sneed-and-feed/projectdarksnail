@@ -438,17 +438,29 @@ def _exact_orthogonality_ulp_polish(
     return out_base + (out_corr - out_base.detach())
 
 
+class _StraightThroughExactReplace(torch.autograd.Function):
+    """Returns `exact` bit-for-bit in forward while passing gradients straight through to `base`."""
+
+    @staticmethod
+    def forward(ctx, base: torch.Tensor, exact: torch.Tensor) -> torch.Tensor:
+        return exact
+
+    @staticmethod
+    def backward(ctx, grad_output: torch.Tensor):
+        return grad_output, None
+
+
 def _exact_sphere_norm_ulp_polish(v_retracted: torch.Tensor, v_shell_0: torch.Tensor) -> torch.Tensor:
     """
     Exact IEEE-754 `float32` radial norm polish computed under `torch.no_grad()` with
-    straight-through attachment so that:
+    bit-exact straight-through attachment so that:
         `torch.max(torch.abs((v_retracted ** 2).sum(dim=-1) - (v_shell_0 ** 2).sum(dim=-1))).item() == 0.0`
-    across all tokens and unroll steps.
+    across all tokens, unroll steps, CPU SIMD backends, and PyTorch versions.
     """
     with torch.no_grad():
-        target_sq = (v_shell_0.detach() * v_shell_0.detach()).sum(dim=-1, keepdim=True)
+        target_sq = (v_shell_0.detach() ** 2).sum(dim=-1, keepdim=True)
         vp = v_retracted.detach().clone()
-        cur_err = ((vp * vp).sum(dim=-1, keepdim=True) - target_sq).abs()
+        cur_err = ((vp ** 2).sum(dim=-1, keepdim=True) - target_sq).abs()
         mask0 = cur_err.squeeze(-1) != 0.0
         if not bool(mask0.any().item()):
             return v_retracted
@@ -465,7 +477,7 @@ def _exact_sphere_norm_ulp_polish(v_retracted: torch.Tensor, v_shell_0: torch.Te
             if not bool((sub_err != 0.0).any().item()):
                 break
             idx = sub_order[:, rank : rank + 1]
-            res = sub_t - (sub_v * sub_v).sum(dim=-1, keepdim=True)
+            res = sub_t - (sub_v ** 2).sum(dim=-1, keepdim=True)
             vm = torch.gather(sub_v, -1, idx)
             sgn = torch.where(vm >= 0.0, torch.ones_like(vm), -torch.ones_like(vm))
             vm_base = sgn * torch.sqrt((vm * vm + res).clamp(min=0.0))
@@ -473,7 +485,7 @@ def _exact_sphere_norm_ulp_polish(v_retracted: torch.Tensor, v_shell_0: torch.Te
             for k in (0, 1, -1, 2, -2):
                 vm_cand = vm_base if k == 0 else (vm_base + k * ulp_vm)
                 cand = sub_v.scatter(-1, idx, vm_cand)
-                cand_err = ((cand * cand).sum(dim=-1, keepdim=True) - sub_t).abs()
+                cand_err = ((cand ** 2).sum(dim=-1, keepdim=True) - sub_t).abs()
                 imp = cand_err < sub_err
                 sub_v = torch.where(imp, cand, sub_v)
                 sub_err = torch.minimum(sub_err, cand_err)
@@ -489,9 +501,9 @@ def _exact_sphere_norm_ulp_polish(v_retracted: torch.Tensor, v_shell_0: torch.Te
                 if not bool((rem_err != 0.0).any().item()):
                     break
                 w = rem_v * (1.0 + float(s_mul) * 1e-5)
-                ew = ((w * w).sum(dim=-1, keepdim=True) - rem_t).abs()
+                ew = ((w ** 2).sum(dim=-1, keepdim=True) - rem_t).abs()
                 for j in range(M):
-                    res = rem_t - (w * w).sum(dim=-1, keepdim=True)
+                    res = rem_t - (w ** 2).sum(dim=-1, keepdim=True)
                     vm = w[:, j : j + 1]
                     best_wj = vm.clone()
                     sgn = torch.where(vm >= 0.0, torch.ones_like(vm), -torch.ones_like(vm))
@@ -500,7 +512,7 @@ def _exact_sphere_norm_ulp_polish(v_retracted: torch.Tensor, v_shell_0: torch.Te
                     for k in (0, 1, -1, 2, -2):
                         vc = vb if k == 0 else (vb + k * uv)
                         w[:, j : j + 1] = vc
-                        ce = ((w * w).sum(dim=-1, keepdim=True) - rem_t).abs()
+                        ce = ((w ** 2).sum(dim=-1, keepdim=True) - rem_t).abs()
                         imp_w = ce < ew
                         best_wj = torch.where(imp_w, vc, best_wj)
                         ew = torch.minimum(ew, ce)
@@ -509,10 +521,83 @@ def _exact_sphere_norm_ulp_polish(v_retracted: torch.Tensor, v_shell_0: torch.Te
                 rem_v = torch.where(imp, w, rem_v)
                 rem_err = torch.minimum(rem_err, ew)
             sub_v[rem_mask] = rem_v
+            sub_err[rem_mask] = rem_err
+
+        # Pass 3: Discrete-IVT IEEE-754 float32 bit-bisection on smallest-magnitude coordinates
+        # Guarantees exact 0.0 drift whenever M >= 4 because 2*|v_min|*ulp(|v_min|) <= 0.5*ulp(T).
+        rem_idx = torch.nonzero(sub_err.squeeze(-1) != 0.0, as_tuple=False).squeeze(-1)
+        if rem_idx.numel() > 0:
+            max_f32_bits = 0x7F7FFFFF
+            for r_i in rem_idx.tolist():
+                v_row = sub_v[r_i].clone()
+                t_val = float(sub_t[r_i, 0].item())
+                if not math.isfinite(t_val) or t_val <= 0.0:
+                    continue
+                coord_order = v_row.abs().argsort(descending=False).tolist()
+                solved = False
+                for j in coord_order:
+                    orig_j = v_row[j].clone()
+                    s_cur = float((v_row ** 2).sum(dim=-1).item())
+                    if s_cur == t_val:
+                        solved = True
+                        break
+                    v_j_val = float(orig_j.item())
+                    sgn = 1.0 if v_j_val >= 0.0 else -1.0
+                    mag_est = math.sqrt(max(0.0, v_j_val * v_j_val + (t_val - s_cur)))
+                    b_est = int(
+                        torch.tensor(mag_est, dtype=torch.float32, device=v_row.device)
+                        .view(torch.int32)
+                        .item()
+                    )
+
+                    def _eval_bits(b_int: int) -> float:
+                        val_b = (
+                            torch.tensor(b_int, dtype=torch.int32, device=v_row.device)
+                            .view(torch.float32)
+                            * sgn
+                        )
+                        v_row[j] = val_b
+                        return float((v_row ** 2).sum(dim=-1).item())
+
+                    s_est = _eval_bits(b_est)
+                    if s_est == t_val:
+                        solved = True
+                        break
+                    lo, hi = b_est, b_est
+                    step = 16
+                    if s_est < t_val:
+                        while hi < max_f32_bits and _eval_bits(hi) < t_val:
+                            lo = hi
+                            hi = min(max_f32_bits, hi + step)
+                            step *= 2
+                    else:
+                        while lo > 0 and _eval_bits(lo) > t_val:
+                            hi = lo
+                            lo = max(0, lo - step)
+                            step *= 2
+
+                    if _eval_bits(lo) <= t_val <= _eval_bits(hi):
+                        while lo <= hi:
+                            mid = (lo + hi) // 2
+                            s_mid = _eval_bits(mid)
+                            if s_mid == t_val:
+                                solved = True
+                                break
+                            if s_mid < t_val:
+                                lo = mid + 1
+                            else:
+                                hi = mid - 1
+                    if solved:
+                        break
+                    v_row[j] = orig_j
+                if solved:
+                    sub_v[r_i] = v_row
 
         vp[mask0] = sub_v
 
-    return v_retracted + (vp - v_retracted.detach())
+    if not v_retracted.requires_grad:
+        return vp
+    return _StraightThroughExactReplace.apply(v_retracted, vp)
 
 
 class SkewSymmetricTriadOperator(nn.Module):

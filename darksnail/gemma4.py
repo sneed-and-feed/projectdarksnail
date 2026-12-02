@@ -2184,9 +2184,7 @@ class SurgicalGemma4Attention(nn.Module):
         )
         max_dist = getattr(self.config, "surgical_max_dist", None)
         if max_dist is None or req_depth_override is not None:
-            max_dist = max(levels - eff_req_depth, 0)
-            if max_dist == 0 and levels > 0:
-                max_dist = 0.5
+            max_dist = max(levels - eff_req_depth, 1)
         tau = max(float(getattr(self.config, "surgical_tau", 1.0)), 1e-4)
 
         idx_b = torch.arange(NB, device=q.device)
