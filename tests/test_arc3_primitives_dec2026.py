@@ -500,3 +500,95 @@ def test_arc3_system2_bridge_level1_ungated_and_hotpath_integration() -> None:
     s0 = agent.world_model.score_action_candidate(sh, (6, 14, 14), zero_triad, candidate_info=cands[0][2])
     s1 = agent.world_model.score_action_candidate(sh, (6, 38, 38), zero_triad, candidate_info=cands[1][2])
     assert (s1 - s0) > 0.05  # Orders of magnitude above legacy 1e-5 clamp!
+
+
+def test_stage2_hazard_induction_overlapping_gfq_wave_spotlight_and_petri_exhaustion() -> None:
+    """
+    Purely synthetic tests for Stage-2 wired domain-general primitives:
+      1. Empirical lethal-contact color induction + autonomous patrol 1-step collision avoidance.
+      2. Overlapping GF(2) remote-actuator toggle composition + `synthesize_exact_gfq_panel_plan`.
+      3. `subframe_wave_accumulator` causal spotlight boosting unclicked wave-locus medoids.
+      4. `detect_dissipative_resource_exhaustion` via `tropical_sheaf.get_petri_net_invariants()`.
+    """
+    # 1. Empirical lethal-contact color induction & patrol collision prediction
+    wm = DarkSnailArc3WorldModel()
+    g0 = np.zeros((24, 24), dtype=np.int32)
+    g0[10:12, 10:12] = 14  # Ego sprite
+    g0[10:12, 12:14] = 8   # Hazard color 8 directly right (+2 cols)
+    wm.splitter.initialize_level(g0)
+    wm.relational_dreamer.ego_colors.add(14)
+    wm.relational_dreamer.kinematic_generators[4] = (0, 2, 1)
+    wm.relational_dreamer.kinematic_generators[3] = (0, -2, 1)
+
+    # Record 2 GAME_OVER steps into color 8 -> confirmed lethal color
+    wm.record_transition(g0, g0.copy(), action_key=4, is_game_over=True)
+    wm.record_transition(g0, g0.copy(), action_key=4, is_game_over=True)
+    assert 8 in wm.confirmed_lethal_colors
+    assert wm.predict_directional_hazard(g0, 4) is True
+    assert wm.predict_directional_hazard(g0, 3) is False
+
+    # Score candidate 4 vs safe candidate 3 at a fresh state with color 8 on the right
+    g_fresh = np.zeros((24, 24), dtype=np.int32)
+    g_fresh[14:16, 10:12] = 14
+    g_fresh[14:16, 12:14] = 8
+    sh_f = wm.register_state(g_fresh, step_idx=5)
+    zero_triad = np.zeros(8, dtype=np.float32)
+    assert wm.score_action_candidate(sh_f, 3, zero_triad) > wm.score_action_candidate(sh_f, 4, zero_triad) + 3.0
+
+    # 2. Overlapping GF(2) remote-actuator toggle composition + exact panel solver
+    wm_gf = DarkSnailArc3WorldModel()
+    f0 = np.zeros((32, 32), dtype=np.int32)
+    # Reference panel on top-left (rows 2:8, cols 2:8)
+    f0[2:8, 2:8] = 5
+    f0[2:5, 2:5] = 9  # Top-left quadrant of reference is color 9
+    f0[5:8, 5:8] = 9  # Bottom-right quadrant of reference is color 9
+    # Editable playfield panel on bottom-right (rows 16:22, cols 16:22), initially all color 5
+    f0[16:22, 16:22] = 5
+    wm_gf.splitter.initialize_level(f0)
+
+    # Button A toggles top-left + middle strip (rows 16:19, cols 16:22): 5 <-> 9
+    f_a = f0.copy()
+    f_a[16:19, 16:22] = 9
+    wm_gf._induce_spatial_operator(f0, f_a, (6, 2, 26))
+    # Button B toggles right column strip (rows 16:22, cols 19:22): 5 <-> 9 (overlaps A on 16:19, 19:22!)
+    f_b = f0.copy()
+    f_b[16:22, 19:22] = 9
+    wm_gf._induce_spatial_operator(f0, f_b, (6, 6, 26))
+    # Also teach reverse transitions so LUTs are bijective {5: 9, 9: 5}
+    wm_gf.learned_operators[(6, 2, 26)]["lut"][9] = 5
+    wm_gf.learned_operators[(6, 6, 26)]["lut"][9] = 5
+
+    # Pressing A then B yields XOR: (16:19, 16:19)=9 and (19:22, 19:22)=9 -> EXACT match to reference!
+    gf_plan = wm_gf.synthesize_exact_gfq_panel_plan(f0, max_steps=6)
+    assert set(gf_plan) == {(6, 2, 26), (6, 6, 26)}
+    assert len(gf_plan) == 2
+
+    # 3. Subframe validation-wave causal spotlight
+    wm_w = DarkSnailArc3WorldModel()
+    gw = np.zeros((32, 32), dtype=np.int32)
+    gw[8:12, 8:12] = 11
+    gw[20:24, 20:24] = 11
+    sh_w = wm_w.register_state(gw, step_idx=0)
+    sf_mid = gw.copy()
+    sf_mid[20:24, 20:24] = 14
+    wm_w.record_transition(gw, gw.copy(), action_key=5, subframes=[gw, sf_mid, gw.copy()])
+    c_quiet = {"x": 10, "y": 10, "kind": "cc_object", "bbox": (4, 4), "area": 16, "color": 11, "salience": 1.0}
+    c_wave = {"x": 22, "y": 22, "kind": "cc_object", "bbox": (4, 4), "area": 16, "color": 11, "salience": 1.0}
+    sc_quiet = wm_w.score_action_candidate(sh_w, (6, 10, 10), zero_triad, candidate_info=c_quiet)
+    sc_wave = wm_w.score_action_candidate(sh_w, (6, 22, 22), zero_triad, candidate_info=c_wave)
+    assert sc_wave > sc_quiet + 0.5
+
+    # 4. Petri-net strictly dissipative resource exhaustion
+    wm_p = DarkSnailArc3WorldModel()
+    gp0 = np.zeros((16, 16), dtype=np.int32)
+    gp0[2, 2] = 7
+    gp0[2, 4] = 7
+    gp1 = gp0.copy()
+    gp1[2, 2] = 0
+    gp2 = gp1.copy()
+    gp2[2, 4] = 0
+    wm_p.record_transition(gp0, gp1, action_key=1)
+    wm_p.record_transition(gp1, gp2, action_key=1)
+    exh = wm_p.detect_dissipative_resource_exhaustion(gp2)
+    assert exh["exhausted"] is True
+    assert 7 in exh["exhausted_colors"]

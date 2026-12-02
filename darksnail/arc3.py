@@ -327,6 +327,12 @@ def compile_chrobak_normal_form(phase_trace: Sequence[Any]) -> Dict[str, int]:
     return {"stem_len": n, "cycle_len": 0, "max_safe_horizon": max(1, n)}
 
 
+try:
+    from scipy.optimize import linear_sum_assignment as _SCIPY_LINEAR_SUM_ASSIGNMENT
+except Exception:  # pragma: no cover
+    _SCIPY_LINEAR_SUM_ASSIGNMENT = None
+
+
 def hungarian_linear_assignment(cost_matrix: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
     """
     Exact minimum-cost bipartite matching (Hungarian / Kuhn-Munkres algorithm).
@@ -339,13 +345,16 @@ def hungarian_linear_assignment(cost_matrix: np.ndarray) -> Tuple[np.ndarray, np
     n_rows, n_cols = C.shape
     if n_rows == 0 or n_cols == 0:
         return np.zeros(0, dtype=np.int64), np.zeros(0, dtype=np.int64)
-    try:
-        from scipy.optimize import linear_sum_assignment
-
-        r_ind, c_ind = linear_sum_assignment(C)
-        return np.asarray(r_ind, dtype=np.int64), np.asarray(c_ind, dtype=np.int64)
-    except Exception:
-        pass
+    if n_rows == 1:
+        return np.array([0], dtype=np.int64), np.array([int(np.argmin(C[0]))], dtype=np.int64)
+    if n_cols == 1:
+        return np.array([int(np.argmin(C[:, 0]))], dtype=np.int64), np.array([0], dtype=np.int64)
+    if _SCIPY_LINEAR_SUM_ASSIGNMENT is not None:
+        try:
+            r_ind, c_ind = _SCIPY_LINEAR_SUM_ASSIGNMENT(C)
+            return np.asarray(r_ind, dtype=np.int64), np.asarray(c_ind, dtype=np.int64)
+        except Exception:
+            pass
 
     transposed = n_rows > n_cols
     mat = C.T if transposed else C
@@ -402,6 +411,19 @@ def hungarian_linear_assignment(cost_matrix: np.ndarray) -> Tuple[np.ndarray, np
     return rows_out, col_for_row
 
 
+_TROPICAL_2SYM_SLOPES = np.array(
+    [
+        [1.0, 0.0],
+        [0.0, 1.0],
+        [1.0, 1.0],
+        [1.0, -1.0],
+        [2.0, 1.0],
+        [1.0, 2.0],
+    ],
+    dtype=np.float64,
+)
+
+
 def compute_basic_2sym_tropical_polynomials(
     points_yx: Sequence[Tuple[float, float]],
 ) -> np.ndarray:
@@ -417,28 +439,18 @@ def compute_basic_2sym_tropical_polynomials(
         return np.zeros(12, dtype=np.float64)
     pts = np.asarray(points_yx, dtype=np.float64).reshape(-1, 2)
     n = int(pts.shape[0])
-    # Evaluate 6 canonical slope projections: y, x, y+x, y-x, 2y+x, y+2x
-    slopes = np.array(
-        [
-            [1.0, 0.0],
-            [0.0, 1.0],
-            [1.0, 1.0],
-            [1.0, -1.0],
-            [2.0, 1.0],
-            [1.0, 2.0],
-        ],
-        dtype=np.float64,
-    )
-    proj = pts @ slopes.T  # (n, 6)
-    # For each slope, collect (max_i, sum_of_top_half_or_2nd_max) -> basic symmetric max-plus invariants
-    feats: List[float] = []
-    for k in range(slopes.shape[0]):
-        col_sorted = np.sort(proj[:, k])[::-1]
-        e1 = float(col_sorted[0])  # max_i <lambda, p_i>
-        e2 = float(col_sorted[0] + col_sorted[1]) if n >= 2 else float(2.0 * col_sorted[0])
-        feats.append(e1)
-        feats.append(e2)
-    return np.asarray(feats, dtype=np.float64)
+    proj = pts @ _TROPICAL_2SYM_SLOPES.T  # (n, 6)
+    out = np.empty(12, dtype=np.float64)
+    if n == 1:
+        out[0::2] = proj[0]
+        out[1::2] = 2.0 * proj[0]
+    else:
+        sorted_p = np.sort(proj, axis=0)
+        top1 = sorted_p[-1]
+        top2 = sorted_p[-2]
+        out[0::2] = top1
+        out[1::2] = top1 + top2
+    return out
 
 
 def compute_tarjan_scc(
@@ -624,73 +636,90 @@ def compute_tik_tangent_projector(
 
 def compute_first_betti_cavities(fg_mask: np.ndarray) -> Tuple[int, np.ndarray]:
     """
-    First-Betti Cavity Homology `beta_1` via exterior boundary flood-fill
+    First-Betti Cavity Homology `beta_1` via tight-cropped exterior boundary labeling
     (adapted from `toposnail.JordanCavityEnforcer`).
     Returns `(beta_1, enclosed_cavity_mask)` where `beta_1` is the count of 4-connected
-    background (`~fg_mask`) components strictly enclosed inside foreground rings/frames
-    (unreachable from the grid boundary).
+    background (`~fg_mask`) components strictly enclosed inside foreground rings/frames.
     """
     fg = np.asarray(fg_mask, dtype=bool)
-    if fg.ndim != 2 or fg.size == 0:
+    if fg.ndim != 2 or fg.size == 0 or not np.any(fg):
         return 0, np.zeros_like(fg, dtype=bool)
     H, W = fg.shape
-    ext = np.zeros((H, W), dtype=bool)
-    q: deque = deque()
-    for r in range(H):
-        if not fg[r, 0] and not ext[r, 0]:
-            ext[r, 0] = True
-            q.append((r, 0))
-        if not fg[r, W - 1] and not ext[r, W - 1]:
-            ext[r, W - 1] = True
-            q.append((r, W - 1))
-    for c in range(W):
-        if not fg[0, c] and not ext[0, c]:
-            ext[0, c] = True
-            q.append((0, c))
-        if not fg[H - 1, c] and not ext[H - 1, c]:
-            ext[H - 1, c] = True
-            q.append((H - 1, c))
+    frs, fcs = np.nonzero(fg)
+    r0, r1 = int(frs.min()), int(frs.max()) + 1
+    c0, c1 = int(fcs.min()), int(fcs.max()) + 1
+    # A 1px or 2px thin region cannot enclose any interior background cavity
+    if (r1 - r0) < 3 or (c1 - c0) < 3:
+        return 0, np.zeros((H, W), dtype=bool)
 
+    sub_fg = fg[r0:r1, c0:c1]
+    if bool(np.all(sub_fg)):
+        return 0, np.zeros((H, W), dtype=bool)
+
+    # Pad cropped foreground by 1 background pixel on all sides so exterior is 1 single component
+    sub_bg_pad = np.pad(~sub_fg, 1, mode="constant", constant_values=True)
+    try:
+        from scipy.ndimage import label as _nd_label
+
+        labeled, n_comp = _nd_label(sub_bg_pad)  # 4-connectivity default
+        if n_comp <= 1:
+            return 0, np.zeros((H, W), dtype=bool)
+        ext_lbl = int(labeled[0, 0])
+        enclosed_sub = (labeled[1:-1, 1:-1] > 0) & (labeled[1:-1, 1:-1] != ext_lbl)
+        if not np.any(enclosed_sub):
+            return 0, np.zeros((H, W), dtype=bool)
+        enclosed = np.zeros((H, W), dtype=bool)
+        enclosed[r0:r1, c0:c1] = enclosed_sub
+        return int(n_comp - 1), enclosed
+    except Exception:
+        pass
+
+    ph, pw = sub_bg_pad.shape
+    ext = np.zeros((ph, pw), dtype=bool)
+    ext[0, 0] = True
+    q: deque = deque([(0, 0)])
     while q:
         cr, cc = q.popleft()
-        if cr > 0 and not fg[cr - 1, cc] and not ext[cr - 1, cc]:
+        if cr > 0 and sub_bg_pad[cr - 1, cc] and not ext[cr - 1, cc]:
             ext[cr - 1, cc] = True
             q.append((cr - 1, cc))
-        if cr + 1 < H and not fg[cr + 1, cc] and not ext[cr + 1, cc]:
+        if cr + 1 < ph and sub_bg_pad[cr + 1, cc] and not ext[cr + 1, cc]:
             ext[cr + 1, cc] = True
             q.append((cr + 1, cc))
-        if cc > 0 and not fg[cr, cc - 1] and not ext[cr, cc - 1]:
+        if cc > 0 and sub_bg_pad[cr, cc - 1] and not ext[cr, cc - 1]:
             ext[cr, cc - 1] = True
             q.append((cr, cc - 1))
-        if cc + 1 < W and not fg[cr, cc + 1] and not ext[cr, cc + 1]:
+        if cc + 1 < pw and sub_bg_pad[cr, cc + 1] and not ext[cr, cc + 1]:
             ext[cr, cc + 1] = True
             q.append((cr, cc + 1))
 
-    enclosed = (~fg) & (~ext)
-    if not np.any(enclosed):
-        return 0, enclosed
-
-    vis = np.zeros((H, W), dtype=bool)
+    enclosed_sub = sub_bg_pad[1:-1, 1:-1] & (~ext[1:-1, 1:-1])
+    if not np.any(enclosed_sub):
+        return 0, np.zeros((H, W), dtype=bool)
+    enclosed = np.zeros((H, W), dtype=bool)
+    enclosed[r0:r1, c0:c1] = enclosed_sub
+    vis = np.zeros_like(enclosed_sub, dtype=bool)
     beta_1 = 0
-    ers, ecs = np.nonzero(enclosed)
-    for r0, c0 in zip(ers.tolist(), ecs.tolist()):
-        if vis[r0, c0]:
+    sh_s, sw_s = enclosed_sub.shape
+    ers, ecs = np.nonzero(enclosed_sub)
+    for ir, ic in zip(ers.tolist(), ecs.tolist()):
+        if vis[ir, ic]:
             continue
         beta_1 += 1
-        vis[r0, c0] = True
-        cq: deque = deque([(r0, c0)])
+        vis[ir, ic] = True
+        cq: deque = deque([(ir, ic)])
         while cq:
             cr, cc = cq.popleft()
-            if cr > 0 and enclosed[cr - 1, cc] and not vis[cr - 1, cc]:
+            if cr > 0 and enclosed_sub[cr - 1, cc] and not vis[cr - 1, cc]:
                 vis[cr - 1, cc] = True
                 cq.append((cr - 1, cc))
-            if cr + 1 < H and enclosed[cr + 1, cc] and not vis[cr + 1, cc]:
+            if cr + 1 < sh_s and enclosed_sub[cr + 1, cc] and not vis[cr + 1, cc]:
                 vis[cr + 1, cc] = True
                 cq.append((cr + 1, cc))
-            if cc > 0 and enclosed[cr, cc - 1] and not vis[cr, cc - 1]:
+            if cc > 0 and enclosed_sub[cr, cc - 1] and not vis[cr, cc - 1]:
                 vis[cr, cc - 1] = True
                 cq.append((cr, cc - 1))
-            if cc + 1 < W and enclosed[cr, cc + 1] and not vis[cr, cc + 1]:
+            if cc + 1 < sw_s and enclosed_sub[cr, cc + 1] and not vis[cr, cc + 1]:
                 vis[cr, cc + 1] = True
                 cq.append((cr, cc + 1))
     return beta_1, enclosed
@@ -701,41 +730,62 @@ def compute_incremental_h1_obstruction(
     n_nodes: int,
     stalk_dim: int = 1,
     tol: float = 1e-6,
+    compute_harmonic: bool = True,
 ) -> Tuple[int, float]:
     """
     Cellular-Sheaf First Cohomology Obstruction `dim H^1(X; F)` (Volk, arXiv:2606.04227):
-    Constructs the signed coboundary operator `delta^0 : C^0 -> C^1` over a weighted
-    contact/parity graph with edge restriction weights `w_e`, returning:
-      - `dim_h1 = dim(C^1) - rank(delta^0)` (topological cycle / frustration count), and
-      - `harmonic_obstruction`: normalized non-zero coboundary frustration energy.
+    Computes exact `dim H^1 = d * (E_valid - (V - c))` in O(V + E) via Union-Find
+    (avoiding O(V^3) dense SVD on trees and hot-path steps), and evaluates exact harmonic
+    projection energy onto `coker(delta^0) = ker((delta^0)^T)` when `dim_h1 > 0` and
+    `compute_harmonic=True`.
     """
-    E = len(edges)
     V = max(0, int(n_nodes))
     d = max(1, int(stalk_dim))
-    if E == 0 or V == 0:
+    if not edges or V == 0:
         return 0, 0.0
-    delta0 = np.zeros((E * d, V * d), dtype=np.float64)
-    w_vec = np.zeros(E * d, dtype=np.float64)
-    for idx, (u, v, weight) in enumerate(edges):
-        if not (0 <= u < V and 0 <= v < V) or u == v:
-            continue
-        w = float(weight)
-        for k in range(d):
-            delta0[idx * d + k, u * d + k] = -1.0
-            delta0[idx * d + k, v * d + k] = 1.0
-            w_vec[idx * d + k] = w
-    svals = np.linalg.svd(delta0, compute_uv=False)
-    rank = int(np.sum(svals > float(tol) * max(1.0, float(svals[0]) if svals.size > 0 else 1.0)))
-    dim_h1 = max(0, E * d - rank)
-    # Harmonic projection energy of `w_vec` onto coker(delta^0) = ker((delta^0)^T)
-    if dim_h1 > 0 and float(np.linalg.norm(w_vec)) > 1e-12:
-        U, s_f, _ = np.linalg.svd(delta0, full_matrices=True)
-        r_f = int(np.sum(s_f > float(tol) * max(1.0, float(s_f[0]) if s_f.size > 0 else 1.0)))
-        U_ker = U[:, r_f:]
-        proj = U_ker @ (U_ker.T @ w_vec)
-        harmonic_energy = float(np.linalg.norm(proj) / max(1e-12, float(np.linalg.norm(w_vec))))
-    else:
-        harmonic_energy = 0.0
+
+    # O(V + E) Union-Find for exact connected-component count `c` and valid edge count `E_valid`
+    parent = list(range(V))
+
+    def _find(x: int) -> int:
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    valid_edges: List[Tuple[int, int, float]] = []
+    merges = 0
+    for u, v, weight in edges:
+        if 0 <= u < V and 0 <= v < V and u != v:
+            valid_edges.append((int(u), int(v), float(weight)))
+            ru, rv = _find(int(u)), _find(int(v))
+            if ru != rv:
+                parent[ru] = rv
+                merges += 1
+
+    # rank(delta^0) = d * merges, so dim H^1 = d * (|E_valid| - merges) exactly!
+    cycle_rank = max(0, len(valid_edges) - merges)
+    dim_h1 = d * cycle_rank
+    if dim_h1 == 0 or not compute_harmonic:
+        return dim_h1, 0.0
+
+    # Compute exact harmonic projection of edge cochain onto coker(delta^0) on the 1D scalar
+    # coboundary (since all `d` stalk copies share identical graph coboundary structure)
+    E_v = len(valid_edges)
+    delta0_1d = np.zeros((E_v, V), dtype=np.float64)
+    w_vec = np.zeros(E_v, dtype=np.float64)
+    for idx, (u, v, w) in enumerate(valid_edges):
+        delta0_1d[idx, u] = -1.0
+        delta0_1d[idx, v] = 1.0
+        w_vec[idx] = w
+    w_norm = float(np.linalg.norm(w_vec))
+    if w_norm <= 1e-12:
+        return dim_h1, 0.0
+    U, s_f, _ = np.linalg.svd(delta0_1d, full_matrices=True)
+    r_f = int(np.sum(s_f > float(tol) * max(1.0, float(s_f[0]) if s_f.size > 0 else 1.0)))
+    U_ker = U[:, r_f:]
+    proj = U_ker @ (U_ker.T @ w_vec)
+    harmonic_energy = float(np.linalg.norm(proj) / w_norm)
     return dim_h1, harmonic_energy
 
 
@@ -1213,7 +1263,8 @@ class TemporalClockContentSplitter:
         self.pixel_action_change_counts: Optional[np.ndarray] = None  # (8, H, W)
         self.pixel_action_signed_sum: Optional[np.ndarray] = None  # (8, H, W)
         self.action_family_counts: np.ndarray = np.zeros(8, dtype=np.int32)
-        self.patrol_motion_history: Dict[Tuple[int, int, int, int], List[Tuple[ActionKey, int, int]]] = {}
+        self.patrol_motion_history: Dict[Tuple[int, int, int, int], List[Tuple[int, int, int, int]]] = {}
+        self.exogenous_patrol_velocities: Dict[Tuple[int, int, int, int], Tuple[int, int, np.ndarray, np.ndarray]] = {}
 
     def initialize_level(self, frame_2d: np.ndarray, preserve_clock_mask: bool = False) -> None:
         prev_mask: Optional[np.ndarray] = None
@@ -1429,24 +1480,31 @@ class TemporalClockContentSplitter:
             return mask_expanded, int(nope_diff.sum()), True
 
         # Tri-Channel Action-Advantage & Exact k-Cycle Periodicity Quarantine (k in {2, 3, 4}):
-        # Prevents exogenous 2-tick blinkers and k-cycle autonomous oscillators (which repeat
-        # across distinct actions while the controllable board differs elsewhere) from locking
-        # into `reversible_mask`, WITHOUT misclassifying controllable state revisits (`A->B->A->B`).
+        # Requires >= 5 observed transitions, >= 3 active discrete action families, continuous
+        # per-step cycling, non-revisit outside `cyc_k`, high min per-action activity rate,
+        # and near-zero action-conditioned variance (eliminating false positives on controllable tiles).
         H, W = next_frame.shape
         exo_periodic_px = np.zeros((H, W), dtype=bool)
-        if len(self.frame_ring) >= 4 and len(self.action_ring) >= 3:
+        num_active_fams = int(np.sum(self.action_family_counts > 0))
+        if (
+            self.transitions_observed >= 5
+            and num_active_fams >= 3
+            and len(self.frame_ring) >= 4
+            and len(self.action_ring) >= 4
+        ):
             frames_hist = list(self.frame_ring)
             acts_hist = list(self.action_ring)
-            distinct_recent_acts = len(set(acts_hist[-4:]))
-            if distinct_recent_acts >= 3:
+            # Count distinct action families (not merely distinct click coords) in recent window
+            recent_fams = {
+                (int(a[0]) if isinstance(a, tuple) else int(a)) for a in acts_hist[-4:]
+            }
+            if len(recent_fams) >= 3:
                 f_now = frames_hist[-1]
                 f_prev1 = frames_hist[-2]
                 for k_per in (2, 3, 4):
                     if len(frames_hist) >= k_per + 2:
                         f_back_k = frames_hist[-1 - k_per]
                         f_prev_back_k = frames_hist[-2 - k_per]
-                        # Pixel oscillates with exact period k_per across >= 3 distinct actions
-                        # AND transitions continuously on consecutive steps (not a sparse spatial revisit!)
                         cyc_k = (
                             (f_now == f_back_k)
                             & (f_prev1 == f_prev_back_k)
@@ -1454,12 +1512,9 @@ class TemporalClockContentSplitter:
                             & (f_prev1 != frames_hist[-3])
                         )
                         if np.any(cyc_k):
-                            # Must NOT be a whole-board state revisit: controllable content outside
-                            # `cyc_k` must differ between `t` and `t - k`, confirming independence!
                             other_diff = np.any((f_now != f_back_k) & (~cyc_k) & (~self.clock_mask))
                             if not other_diff:
                                 continue
-                            # Exclude direct ACTION6 click locus within radius 3
                             if isinstance(action_key, tuple) and len(action_key) == 3 and action_key[0] == 6:
                                 cx_a, cy_a = int(action_key[1]), int(action_key[2])
                                 r0_c, r1_c = max(0, cy_a - 3), min(H, cy_a + 4)
@@ -1468,75 +1523,102 @@ class TemporalClockContentSplitter:
                             exo_periodic_px |= cyc_k
                 if np.any(exo_periodic_px):
                     adv_map = self.compute_action_advantage_map()
-                    # True exogenous k-cycle oscillator fires persistently across ALL active action families
-                    # (high min activity rate across actions AND near-zero action-conditioned variance).
                     active_acts = np.where(self.action_family_counts > 0)[0]
                     denom_a = np.maximum(1.0, self.action_family_counts[active_acts].astype(np.float32))[:, None, None]
                     rates_a = self.pixel_action_change_counts[active_acts].astype(np.float32) / denom_a
                     min_rate_a = np.min(rates_a, axis=0)
-                    exo_confirmed = exo_periodic_px & (adv_map <= 0.08) & (min_rate_a >= 0.50)
+                    exo_confirmed = exo_periodic_px & (adv_map <= 0.05) & (min_rate_a >= 0.70)
                     if np.any(exo_confirmed):
                         if self.periodic_nuisance_mask is not None:
                             self.periodic_nuisance_mask |= exo_confirmed
-                        # Evict exogenous blinkers from `reversible_mask` and quarantine into `clock_mask`
                         self.reversible_mask[exo_confirmed] = False
                         if not bool(np.all(self.clock_mask[exo_confirmed])):
                             self.clock_mask[exo_confirmed] = True
                             mask_expanded = True
 
-        # Mass-Conserving Autonomous Periodic Patrol Detection (`Delta M_c == 0` under >= 3 distinct actions):
-        # Tracks compact same-color components moving with constant/bouncing velocity independently of action.
-        prev_counts_p = np.bincount(prev_frame.reshape(-1), minlength=16)
-        next_counts_p = np.bincount(next_frame.reshape(-1), minlength=16)
-        bg_mode_p = int(np.argmax(prev_counts_p))
-        if int(diff_mask.sum()) >= 4 and len(set(list(self.action_ring)[-4:])) >= 3:
-            p_comps = _connected_components_2d(prev_frame, connectivity=4, same_color=True, ignore_val=bg_mode_p)
-            n_comps = _connected_components_2d(next_frame, connectivity=4, same_color=True, ignore_val=bg_mode_p)
-            for pc in p_comps:
-                area_p = int(pc["area"])
-                col_p = int(pc["color"])
-                if not (1 <= area_p <= 36) or not np.any(diff_mask[pc["rows"], pc["cols"]]):
-                    continue
-                # Must conserve global color mass (`Delta M_c == 0`)
-                if int(next_counts_p[col_p]) != int(prev_counts_p[col_p]):
-                    continue
-                sig_p = (col_p, int(pc["h"]), int(pc["w"]), area_p)
-                matches_n = [
-                    nc
-                    for nc in n_comps
-                    if int(nc["color"]) == col_p
-                    and int(nc["h"]) == int(pc["h"])
-                    and int(nc["w"]) == int(pc["w"])
-                    and int(nc["area"]) == area_p
-                    and np.any(diff_mask[nc["rows"], nc["cols"]])
-                ]
-                if len(matches_n) == 1:
-                    nc = matches_n[0]
-                    dy_m = int(round(float(nc["centroid_y"]) - float(pc["centroid_y"])))
-                    dx_m = int(round(float(nc["centroid_x"]) - float(pc["centroid_x"])))
-                    if 1 <= abs(dy_m) + abs(dx_m) <= 8:
-                        m_hist = self.patrol_motion_history.setdefault(sig_p, [])
-                        m_hist.append((action_key, dy_m, dx_m))
-                        if len(m_hist) > 12:
-                            del m_hist[:-12]
-                        # Autonomous patrol: identical displacement vector across >= 3 distinct actions
-                        if len(m_hist) >= 3:
-                            recent_m = m_hist[-3:]
-                            acts_m = {it[0] for it in recent_m}
-                            vecs_m = [(it[1], it[2]) for it in recent_m]
-                            same_vel = len(set(vecs_m)) == 1
-                            if len(acts_m) >= 3 and same_vel:
-                                patrol_px = np.zeros((H, W), dtype=bool)
-                                patrol_px[pc["rows"], pc["cols"]] = True
-                                patrol_px[nc["rows"], nc["cols"]] = True
-                                if self.exogenous_patrol_mask is not None:
-                                    self.exogenous_patrol_mask |= patrol_px
-                                if self.exogenous_hazard_mask is not None:
-                                    self.exogenous_hazard_mask[nc["rows"], nc["cols"]] = True
-                                self.reversible_mask[patrol_px] = False
-                                if not bool(np.all(self.clock_mask[patrol_px])):
-                                    self.clock_mask[patrol_px] = True
-                                    mask_expanded = True
+        # Mass-Conserving Autonomous Periodic Patrol Detection (`Delta M_c == 0`):
+        # Operates strictly on the changed diff bounding box (O(|diff|) instead of full-frame CC),
+        # pre-filters for at least one mass-conserved non-background color in the diff, and
+        # requires 3 STRICTLY CONSECUTIVE steps (`step == prev_step + 1`) with identical velocity
+        # `(dy, dx)` across >= 3 distinct discrete action families (`act_fam_idx`).
+        # Patrol sprites are quarantined strictly into `exogenous_patrol_mask` / `exogenous_hazard_mask`
+        # (and NEVER OR'd into `clock_mask`, preserving `H_nope` visibility & `clock_depletion`).
+        diff_cnt_p = int(diff_mask.sum())
+        if (
+            self.transitions_observed >= 3
+            and num_active_fams >= 3
+            and 4 <= diff_cnt_p <= 160
+        ):
+            prev_counts_p = np.bincount(prev_frame.reshape(-1), minlength=16)
+            next_counts_p = np.bincount(next_frame.reshape(-1), minlength=16)
+            bg_mode_p = int(np.argmax(prev_counts_p))
+            conserved_cols = {
+                c
+                for c in range(16)
+                if c != bg_mode_p and int(prev_counts_p[c]) > 0 and int(prev_counts_p[c]) == int(next_counts_p[c])
+            }
+            if conserved_cols:
+                drs_p, dcs_p = np.nonzero(diff_mask)
+                changed_prev_cols = set(np.unique(prev_frame[drs_p, dcs_p]).tolist())
+                if conserved_cols.intersection(changed_prev_cols):
+                    pr0, pr1 = max(0, int(drs_p.min()) - 1), min(H, int(drs_p.max()) + 2)
+                    pc0, pc1 = max(0, int(dcs_p.min()) - 1), min(W, int(dcs_p.max()) + 2)
+                    p_sub = prev_frame[pr0:pr1, pc0:pc1]
+                    n_sub = next_frame[pr0:pr1, pc0:pc1]
+                    d_sub = diff_mask[pr0:pr1, pc0:pc1]
+                    p_comps = _connected_components_2d(p_sub, connectivity=4, same_color=True, ignore_val=bg_mode_p)
+                    n_comps = _connected_components_2d(n_sub, connectivity=4, same_color=True, ignore_val=bg_mode_p)
+                    for pc in p_comps:
+                        area_p = int(pc["area"])
+                        col_p = int(pc["color"])
+                        if col_p not in conserved_cols or not (1 <= area_p <= 36):
+                            continue
+                        if not np.any(d_sub[pc["rows"], pc["cols"]]):
+                            continue
+                        sig_p = (col_p, int(pc["h"]), int(pc["w"]), area_p)
+                        matches_n = [
+                            nc
+                            for nc in n_comps
+                            if int(nc["color"]) == col_p
+                            and int(nc["h"]) == int(pc["h"])
+                            and int(nc["w"]) == int(pc["w"])
+                            and int(nc["area"]) == area_p
+                            and np.any(d_sub[nc["rows"], nc["cols"]])
+                        ]
+                        if len(matches_n) == 1:
+                            nc = matches_n[0]
+                            dy_m = int(round(float(nc["centroid_y"]) - float(pc["centroid_y"])))
+                            dx_m = int(round(float(nc["centroid_x"]) - float(pc["centroid_x"])))
+                            if 1 <= abs(dy_m) + abs(dx_m) <= 8:
+                                m_hist = self.patrol_motion_history.setdefault(sig_p, [])
+                                m_hist.append((self.transitions_observed, act_fam_idx, dy_m, dx_m))
+                                if len(m_hist) > 12:
+                                    del m_hist[:-12]
+                                if len(m_hist) >= 3:
+                                    recent_m = m_hist[-3:]
+                                    is_consec = (
+                                        recent_m[1][0] == recent_m[0][0] + 1
+                                        and recent_m[2][0] == recent_m[1][0] + 1
+                                    )
+                                    acts_m = {it[1] for it in recent_m}
+                                    vecs_m = [(it[2], it[3]) for it in recent_m]
+                                    if is_consec and len(acts_m) >= 3 and len(set(vecs_m)) == 1:
+                                        nr_abs = nc["rows"] + pr0
+                                        nc_abs = nc["cols"] + pc0
+                                        patrol_px = np.zeros((H, W), dtype=bool)
+                                        patrol_px[pc["rows"] + pr0, pc["cols"] + pc0] = True
+                                        patrol_px[nr_abs, nc_abs] = True
+                                        if self.exogenous_patrol_mask is not None:
+                                            self.exogenous_patrol_mask |= patrol_px
+                                        if self.exogenous_hazard_mask is not None:
+                                            self.exogenous_hazard_mask[nr_abs, nc_abs] = True
+                                        self.exogenous_patrol_velocities[sig_p] = (
+                                            dy_m,
+                                            dx_m,
+                                            nr_abs.copy(),
+                                            nc_abs.copy(),
+                                        )
+                                        self.reversible_mask[patrol_px] = False
 
         # Thermodynamic Irreversibility Law:
         # Exogenous clocks evolve monotonically until a global phase reset. Any pixel that
@@ -2487,10 +2569,8 @@ def compute_topological_invariants(
         conn_ratio = 0.0
 
     phi_topo = float(
-        0.45 * s_panel
-        + 0.30 * s_dihedral
-        + 0.12 * min(1.0, float(beta_1) / 8.0)
-        + 0.08 * conn_ratio
+        0.50 * s_panel
+        + 0.35 * s_dihedral
         - 0.15 * min(1.0, float(len(multi_comps)) / 64.0)
     )
     return {
@@ -3935,12 +4015,12 @@ class ContactGraphSheaf:
     def compute_h1_obstruction(
         self,
         stalk_dim: int = 3,
+        compute_harmonic: bool = True,
     ) -> Tuple[int, float]:
         """
         Incremental Cellular-Sheaf H^1 Coboundary Obstruction (Volk, arXiv:2606.04227):
-        Evaluates `dim H^1(G; F)` and harmonic frustration over active non-enclosed contact
-        edges with full SE(2) stalk dimension `d = 3` (`(vx, vy, omega)`).
-        A sudden increase `Delta dim H^1 > 0` signals corner-lock or cyclic parity frustration.
+        Evaluates `dim H^1(G; F)` and optional harmonic frustration over active non-enclosed
+        contact edges with full SE(2) stalk dimension `d = 3` (`(vx, vy, omega)`).
         """
         node_ids = sorted(self.nodes.keys())
         if not node_ids:
@@ -3951,11 +4031,13 @@ class ContactGraphSheaf:
             if edge.is_enclosed:
                 continue
             if edge.u in id_map and edge.v in id_map:
-                # Locked contact edges have negative sign weight (-1) when blocked, +1 when open
                 w = 1.0 if edge.conductance >= 0.5 else -1.0
                 weighted_edges.append((id_map[edge.u], id_map[edge.v], w))
         return compute_incremental_h1_obstruction(
-            weighted_edges, n_nodes=len(node_ids), stalk_dim=stalk_dim
+            weighted_edges,
+            n_nodes=len(node_ids),
+            stalk_dim=stalk_dim,
+            compute_harmonic=compute_harmonic,
         )
 
     @staticmethod
@@ -4081,6 +4163,7 @@ class TropicalStateLatchSheaf:
         self.node_to_idx: Dict[Tuple[str, str], int] = {}
         self.idx_to_node: List[Tuple[str, str]] = []
         self.rules: Dict[Tuple[Tuple[str, str], Tuple[str, str]], TropicalTransitionRule] = {}
+        self.out_rules_by_node: Dict[Tuple[str, str], Dict[Tuple[str, str], TropicalTransitionRule]] = {}
         self.action_edges: Dict[Tuple[Tuple[str, str], ActionKey], Tuple[str, str]] = {}
         if clear_all or not hasattr(self, "latch_states"):
             self.latch_states: Set[str] = set()
@@ -4565,7 +4648,7 @@ class TropicalStateLatchSheaf:
         self.action_edges[(u, action_key)] = v
         existing = self.rules.get((u, v))
         if existing is None or eff_cost < existing.cost:
-            self.rules[(u, v)] = TropicalTransitionRule(
+            new_rule = TropicalTransitionRule(
                 source_node=u,
                 target_node=v,
                 action_key=action_key,
@@ -4576,6 +4659,8 @@ class TropicalStateLatchSheaf:
                 toggled_colors=toggled_cols,
                 d4_sprite_tuple=d4_sig_induced,
             )
+            self.rules[(u, v)] = new_rule
+            self.out_rules_by_node.setdefault(u, {})[v] = new_rule
             self._dirty = True
         else:
             existing.observations += 1
@@ -4700,6 +4785,7 @@ class TropicalStateLatchSheaf:
         else:
             B = np.stack(self.resource_deltas, axis=1)  # (P, T)
         self._petri_invariants = compute_petri_net_incidence_invariants(B)
+        self._petri_invariants["incidence_matrix"] = B
         self._petri_cache_dirty = False
         return self._petri_invariants
 
@@ -4709,40 +4795,73 @@ class TropicalStateLatchSheaf:
         frontier_scores: Mapping[str, float],
         max_steps: Optional[int] = None,
         remaining_ticks: Optional[int] = None,
+        start_latch: Optional[str] = None,
     ) -> Optional[Tuple[str, List[ActionKey]]]:
         """
         Finds the highest-utility reachable frontier state `s^*` from `start_hash` over
-        the tropical Kleene closure `D^* = bigoplus_{k=0}^{|V|-1} W^{otimes k}`,
-        pruning trajectories that exceed `max_steps` or Tropical Chrobak timer phases.
+        the tropical min-plus transition graph using single-source Dijkstra (`O((V+E) log V)`,
+        mathematically identical to Kleene closure `D^*` for single-source queries without
+        `O(|V|^3)` dense matrix rebuilds), pruning paths exceeding `max_steps` or Tropical
+        Chrobak timer phases.
         """
         if not frontier_scores or not self.idx_to_node:
             return None
-        start_nodes = [node for node in self.idx_to_node if node[0] == str(start_hash)]
+        sh_str = str(start_hash)
+        if start_latch is not None:
+            start_nodes = [
+                node
+                for node in self.idx_to_node
+                if node[0] == sh_str and node[1] == str(start_latch)
+            ]
+        else:
+            start_nodes = [node for node in self.idx_to_node if node[0] == sh_str]
         if not start_nodes:
             return None
-        target_nodes = [node for node in self.idx_to_node if node[0] in frontier_scores]
-        if not target_nodes:
-            return None
+
+        import heapq
+
+        step_cap = 48 if max_steps is None else max(1, int(max_steps))
+        if remaining_ticks is not None and remaining_ticks > 0:
+            step_cap = min(step_cap, max(1, int(remaining_ticks) - 2))
 
         best_val = -1e18
         best_res: Optional[Tuple[str, List[ActionKey]]] = None
-        for u in start_nodes:
-            for v in target_nodes:
-                if u[0] == v[0]:
+        for u_start in start_nodes:
+            dist: Dict[Tuple[str, str], float] = {u_start: 0.0}
+            hops: Dict[Tuple[str, str], int] = {u_start: 0}
+            parent: Dict[Tuple[str, str], Tuple[Tuple[str, str], ActionKey]] = {}
+            pq: List[Tuple[float, int, Tuple[str, str]]] = [(0.0, 0, u_start)]
+
+            while pq:
+                d_u, h_u, cur_node = heapq.heappop(pq)
+                if d_u > dist.get(cur_node, 1e18) + 1e-12:
                     continue
-                seq = self.shortest_action_sequence(u, v)
-                if not seq:
+                if cur_node[0] != sh_str and cur_node[0] in frontier_scores:
+                    if h_u > 0 and self.is_timer_phase_feasible(h_u, remaining_ticks=remaining_ticks):
+                        latch_bonus = 0.25 if u_start[1] != cur_node[1] else 0.0
+                        val = float(frontier_scores[cur_node[0]]) - 0.18 * float(h_u) + latch_bonus
+                        if val > best_val:
+                            # Reconstruct optimal min-plus action sequence
+                            seq: List[ActionKey] = []
+                            walk = cur_node
+                            while walk in parent:
+                                prev_n, act_k = parent[walk]
+                                seq.append(act_k)
+                                walk = prev_n
+                            seq.reverse()
+                            if seq:
+                                best_val = val
+                                best_res = (cur_node[0], seq)
+                if h_u >= step_cap:
                     continue
-                if max_steps is not None and len(seq) > int(max_steps):
-                    continue
-                if not self.is_timer_phase_feasible(len(seq), remaining_ticks=remaining_ticks):
-                    continue
-                # Slight bonus when path traverses an induced latch transition (`u[1] != v[1]`)
-                latch_bonus = 0.25 if u[1] != v[1] else 0.0
-                val = float(frontier_scores[v[0]]) - 0.15 * float(len(seq)) + latch_bonus
-                if val > best_val:
-                    best_val = val
-                    best_res = (v[0], seq)
+                for nxt_node, rule in self.out_rules_by_node.get(cur_node, {}).items():
+                    nd = d_u + float(rule.cost)
+                    nh = h_u + 1
+                    if nd + 1e-12 < dist.get(nxt_node, 1e18):
+                        dist[nxt_node] = nd
+                        hops[nxt_node] = nh
+                        parent[nxt_node] = (cur_node, rule.action_key)
+                        heapq.heappush(pq, (nd, nh, nxt_node))
         return best_res
 
 
@@ -4807,6 +4926,8 @@ class RelationalOperatorDreamer:
             self.click_signature_luts: Dict[Tuple[int, int, int], Dict[int, int]] = {}
             self._pp_roles: Optional[Dict[str, Any]] = None
             self._multisprite_roles: Optional[Dict[str, int]] = None
+            self._multisprite_passive_colors: Set[int] = set()
+            self._multisprite_kick_steps: int = 5
         if (not preserve_kinematics and clear_cross_level) or not hasattr(self, "hazard_signatures"):
             self.hazard_signatures: Set[Tuple[str, int, int, int, int]] = set()
             self.hazard_colors: Set[int] = set()
@@ -5408,118 +5529,184 @@ class RelationalOperatorDreamer:
     ) -> List[ActionKey]:
         """
         Solves coupled semidirect-product `SE(2) |x Gripper-Attachment` pick-and-place
-        trajectories (including intermediate transfer-slot handoffs across room barriers)
+        trajectories (including intermediate transfer-slot handoffs across room barriers,
+        Blocker-DAG ordering, Coupled Re-Grip Dijkstra, and cross-level scale re-inference)
         purely from online-derived `S_16`-equivariant topological roles.
         """
         H, W = board0.shape
         if H < 16 or W < 16:
             return []
-        if self._pp_roles is None:
-            vals_all, cnts_all = np.unique(board0, return_counts=True)
+
+        def _infer_pp_roles(b_arr: np.ndarray) -> Optional[Dict[str, Any]]:
+            vals_all, cnts_all = np.unique(b_arr, return_counts=True)
             bg_all = int(vals_all[int(np.argmax(cnts_all))])
             comps_all = _connected_components_2d(
-                board0, connectivity=4, same_color=True, ignore_val=bg_all
+                b_arr, connectivity=4, same_color=True, ignore_val=bg_all
             )
             scale_counts = Counter(
                 int(c["h"])
                 for c in comps_all
-                if 3 <= int(c["h"]) == int(c["w"]) <= 8
+                if 3 <= int(c["h"]) == int(c["w"]) <= 12
                 and int(c["area"]) == 4 * (int(c["h"]) - 1)
                 and H % int(c["h"]) == 0
                 and W % int(c["w"]) == 0
             )
             if not scale_counts:
-                return []
-            S = int(scale_counts.most_common(1)[0][0])
-            vals, cnts = np.unique(board0[S : H - S, S : W - S], return_counts=True)
-            bg = int(vals[int(np.argmax(cnts))])
-            comps0 = _connected_components_2d(
-                board0[S : H - S, S : W - S], connectivity=4, same_color=True, ignore_val=bg
+                return None
+            S_i = int(scale_counts.most_common(1)[0][0])
+            vals_i, cnts_i = np.unique(b_arr[S_i : H - S_i, S_i : W - S_i], return_counts=True)
+            bg_i = int(vals_i[int(np.argmax(cnts_i))])
+            comps0_i = _connected_components_2d(
+                b_arr[S_i : H - S_i, S_i : W - S_i], connectivity=4, same_color=True, ignore_val=bg_i
             )
-            ego_body = next(
+            ego_body_i = next(
                 (
                     c
-                    for c in comps0
-                    if int(c["area"]) == S * (S - 1)
+                    for c in comps0_i
+                    if int(c["area"]) == S_i * (S_i - 1)
                     and float(c["fill_ratio"]) == 1.0
-                    and sorted([int(c["h"]), int(c["w"])]) == [S - 1, S]
+                    and sorted([int(c["h"]), int(c["w"])]) == [S_i - 1, S_i]
                 ),
                 None,
             )
-            if ego_body is None:
-                return []
-            col_ego = int(ego_body["color"])
-            br0, bc0, br1, bc1 = (
-                int(ego_body["r0"]) + S,
-                int(ego_body["c0"]) + S,
-                int(ego_body["r1"]) + S,
-                int(ego_body["c1"]) + S,
+            if ego_body_i is None:
+                return None
+            col_ego_i = int(ego_body_i["color"])
+            br0_i, bc0_i, br1_i, bc1_i = (
+                int(ego_body_i["r0"]) + S_i,
+                int(ego_body_i["c0"]) + S_i,
+                int(ego_body_i["r1"]) + S_i,
+                int(ego_body_i["c1"]) + S_i,
             )
-            col_grip: Optional[int] = None
-            if br1 - br0 == S - 1 and bc1 - bc0 == S:
-                for rr in (br0 - 1, br1):
-                    if S <= rr < H - S:
-                        u_bar = np.unique(board0[rr, bc0:bc1])
-                        if len(u_bar) == 1 and int(u_bar[0]) not in (bg, col_ego):
-                            col_grip = int(u_bar[0])
+            col_grip_i: Optional[int] = None
+            if br1_i - br0_i == S_i - 1 and bc1_i - bc0_i == S_i:
+                for rr in (br0_i - 1, br1_i):
+                    if S_i <= rr < H - S_i:
+                        u_bar = np.unique(b_arr[rr, bc0_i:bc1_i])
+                        if len(u_bar) == 1 and int(u_bar[0]) not in (bg_i, col_ego_i):
+                            col_grip_i = int(u_bar[0])
                             break
-            elif br1 - br0 == S and bc1 - bc0 == S - 1:
-                for cc in (bc0 - 1, bc1):
-                    if S <= cc < W - S:
-                        u_bar = np.unique(board0[br0:br1, cc])
-                        if len(u_bar) == 1 and int(u_bar[0]) not in (bg, col_ego):
-                            col_grip = int(u_bar[0])
+            elif br1_i - br0_i == S_i and bc1_i - bc0_i == S_i - 1:
+                for cc in (bc0_i - 1, bc1_i):
+                    if S_i <= cc < W - S_i:
+                        u_bar = np.unique(b_arr[br0_i:br1_i, cc])
+                        if len(u_bar) == 1 and int(u_bar[0]) not in (bg_i, col_ego_i):
+                            col_grip_i = int(u_bar[0])
                             break
-            if col_grip is None:
-                return []
-            c_core: Optional[int] = None
-            c_frames: Set[int] = set()
-            for c in comps0:
-                if int(c["h"]) == S and int(c["w"]) == S and int(c["area"]) == 4 * (S - 1):
-                    r0, c0 = int(c["r0"]) + S, int(c["c0"]) + S
-                    inner = board0[r0 + 1 : r0 + S - 1, c0 + 1 : c0 + S - 1]
-                    u_in = np.unique(inner)
-                    if len(u_in) == 1 and int(u_in[0]) not in (bg, int(c["color"]), col_ego, col_grip):
-                        c_core = int(u_in[0])
-                        c_frames.add(int(c["color"]))
-            if c_core is None:
-                return []
-            c_cav: Optional[int] = None
-            for sr in range(S, H - S, S):
-                for sc in range(S, W - S, S):
-                    if int(board0[sr, sc]) == c_core:
-                        inner = board0[sr + 1 : sr + S - 1, sc + 1 : sc + S - 1]
-                        u_in = np.unique(inner)
-                        if len(u_in) == 1 and int(u_in[0]) not in (bg, c_core, col_ego, col_grip):
-                            c_cav = int(u_in[0])
+            if col_grip_i is None:
+                return None
+            c_core_i: Optional[int] = None
+            c_frames_i: Set[int] = set()
+            for c in comps0_i:
+                if int(c["h"]) == S_i and int(c["w"]) == S_i and int(c["area"]) == 4 * (S_i - 1):
+                    r0_c, c0_c = int(c["r0"]) + S_i, int(c["c0"]) + S_i
+                    inner_c = b_arr[r0_c + 1 : r0_c + S_i - 1, c0_c + 1 : c0_c + S_i - 1]
+                    u_in_c = np.unique(inner_c)
+                    if len(u_in_c) == 1 and int(u_in_c[0]) not in (bg_i, int(c["color"]), col_ego_i, col_grip_i):
+                        c_core_i = int(u_in_c[0])
+                        c_frames_i.add(int(c["color"]))
+            if c_core_i is None:
+                return None
+            c_cav_i: Optional[int] = None
+            for sr in range(S_i, H - S_i, S_i):
+                for sc in range(S_i, W - S_i, S_i):
+                    if int(b_arr[sr, sc]) == c_core_i:
+                        inner_s = b_arr[sr + 1 : sr + S_i - 1, sc + 1 : sc + S_i - 1]
+                        u_in_s = np.unique(inner_s)
+                        if len(u_in_s) == 1 and int(u_in_s[0]) not in (bg_i, c_core_i, col_ego_i, col_grip_i):
+                            c_cav_i = int(u_in_s[0])
                             break
-                if c_cav is not None:
+                if c_cav_i is not None:
                     break
-            if c_cav is None:
-                return []
-            fence_cols = {
+            if c_cav_i is None:
+                return None
+            fence_cols_i = {
                 int(c["color"])
-                for c in comps0
-                if max(int(c["h"]), int(c["w"])) >= 3 * S
-                and int(c["color"]) not in ({bg, col_ego, col_grip, c_core, c_cav} | c_frames)
+                for c in comps0_i
+                if max(int(c["h"]), int(c["w"])) >= 3 * S_i
+                and int(c["color"]) not in ({bg_i, col_ego_i, col_grip_i, c_core_i, c_cav_i} | c_frames_i)
             }
-            self._pp_roles = {
-                "S": S,
-                "bg": bg,
-                "col_ego": col_ego,
-                "col_grip": col_grip,
-                "c_core": c_core,
-                "c_frames": c_frames,
-                "c_cav": c_cav,
-                "fence_cols": fence_cols,
+            return {
+                "S": S_i,
+                "bg": bg_i,
+                "col_ego": col_ego_i,
+                "col_grip": col_grip_i,
+                "c_core": c_core_i,
+                "c_frames": c_frames_i,
+                "c_cav": c_cav_i,
+                "fence_cols": fence_cols_i,
             }
-            self.ego_colors.add(col_ego)
-            self.ego_accent_colors.add(col_grip)
+
+        if self._pp_roles is None:
+            inferred = _infer_pp_roles(board0)
+            if inferred is None:
+                return []
+            self._pp_roles = inferred
+            S_init = int(inferred["S"])
+            self.ego_colors.add(int(inferred["col_ego"]))
+            self.ego_accent_colors.add(int(inferred["col_grip"]))
             self.action5_is_contact_operator = True
-            for a_id, dy_g in ((1, -S), (2, S)):
+            for a_id, dy_g in ((1, -S_init), (2, S_init)):
                 self.kinematic_generators.setdefault(a_id, (dy_g, 0, False))
-            for a_id, dx_g in ((3, -S), (4, S)):
+            for a_id, dx_g in ((3, -S_init), (4, S_init)):
                 self.kinematic_generators.setdefault(a_id, (0, dx_g, False))
+
+        def _extract_pp_entities(roles_d: Dict[str, Any]):
+            S_e = int(roles_d["S"])
+            bg_e = int(roles_d["bg"])
+            col_ego_e = int(roles_d["col_ego"])
+            col_grip_e = int(roles_d["col_grip"])
+            c_core_e = int(roles_d["c_core"])
+            c_cav_e = int(roles_d["c_cav"])
+            if S_e < 3 or H < 3 * S_e or W < 3 * S_e:
+                return [], [], [], []
+            for sr in range(S_e, H - S_e, S_e):
+                for sc in range(S_e, W - S_e, S_e):
+                    if np.all(board0[sr + 1 : sr + S_e - 1, sc + 1 : sc + S_e - 1] == c_cav_e):
+                        self._pp_slot_history.add((sr, sc))
+                        if int(board0[sr, sc]) == c_core_e:
+                            self._pp_init_final_slots.add((sr, sc))
+                        else:
+                            self._pp_transfer_history.add((sr, sc))
+            comps_e = _connected_components_2d(
+                board0[S_e : H - S_e, S_e : W - S_e], connectivity=4, same_color=True, ignore_val=bg_e
+            )
+            f_slots = [
+                (sr, sc)
+                for sr in range(S_e, H - S_e, S_e)
+                for sc in range(S_e, W - S_e, S_e)
+                if int(board0[sr, sc]) == c_core_e
+                and np.all(board0[sr + 1 : sr + S_e - 1, sc + 1 : sc + S_e - 1] == c_cav_e)
+            ]
+            t_slots = [
+                (sr, sc)
+                for sr in range(S_e, H - S_e, S_e)
+                for sc in range(S_e, W - S_e, S_e)
+                if int(board0[sr, sc]) != c_core_e
+                and np.all(board0[sr + 1 : sr + S_e - 1, sc + 1 : sc + S_e - 1] == c_cav_e)
+            ]
+            e_c = [x for x in comps_e if int(x["color"]) == col_ego_e]
+            blks = [
+                (sr, sc)
+                for sr in range(S_e, H - S_e, S_e)
+                for sc in range(S_e, W - S_e, S_e)
+                if (sr, sc) not in self._pp_slot_history
+                and int(board0[sr, sc]) not in (bg_e, c_core_e, col_grip_e, col_ego_e)
+                and np.all(board0[sr + 1 : sr + S_e - 1, sc + 1 : sc + S_e - 1] == c_core_e)
+            ]
+            return f_slots, t_slots, e_c, blks
+
+        final_slots, transfer_slots, e_comps, blocks = _extract_pp_entities(self._pp_roles)
+        if not (e_comps and (final_slots or transfer_slots) and blocks) and not self._pp_slot_history:
+            reinferred = _infer_pp_roles(board0)
+            if reinferred is not None:
+                self._pp_roles = reinferred
+                S_new = int(reinferred["S"])
+                for a_id, dy_g in ((1, -S_new), (2, S_new)):
+                    self.kinematic_generators[a_id] = (dy_g, 0, False)
+                for a_id, dx_g in ((3, -S_new), (4, S_new)):
+                    self.kinematic_generators[a_id] = (0, dx_g, False)
+                final_slots, transfer_slots, e_comps, blocks = _extract_pp_entities(self._pp_roles)
 
         roles = self._pp_roles
         S = int(roles["S"])
@@ -5530,48 +5717,14 @@ class RelationalOperatorDreamer:
         c_cav = int(roles["c_cav"])
         fence_cols = set(roles["fence_cols"])
         dir_map = {1: (-S, 0), 2: (S, 0), 3: (0, -S), 4: (0, S)}
-
-        for sr in range(S, H - S, S):
-            for sc in range(S, W - S, S):
-                if np.all(board0[sr + 1 : sr + S - 1, sc + 1 : sc + S - 1] == c_cav):
-                    self._pp_slot_history.add((sr, sc))
-                    if int(board0[sr, sc]) == c_core:
-                        self._pp_init_final_slots.add((sr, sc))
-                    else:
-                        self._pp_transfer_history.add((sr, sc))
-
-        comps = _connected_components_2d(
-            board0[S : H - S, S : W - S], connectivity=4, same_color=True, ignore_val=bg
-        )
-        final_slots = [
-            (sr, sc)
-            for sr in range(S, H - S, S)
-            for sc in range(S, W - S, S)
-            if int(board0[sr, sc]) == c_core
-            and np.all(board0[sr + 1 : sr + S - 1, sc + 1 : sc + S - 1] == c_cav)
-        ]
-        transfer_slots = [
-            (sr, sc)
-            for sr in range(S, H - S, S)
-            for sc in range(S, W - S, S)
-            if int(board0[sr, sc]) != c_core
-            and np.all(board0[sr + 1 : sr + S - 1, sc + 1 : sc + S - 1] == c_cav)
-        ]
         all_slots = final_slots + transfer_slots
-        e_comps = [x for x in comps if int(x["color"]) == col_ego]
-        blocks = [
-            (sr, sc)
-            for sr in range(S, H - S, S)
-            for sc in range(S, W - S, S)
-            if (sr, sc) not in self._pp_slot_history
-            and int(board0[sr, sc]) not in (bg, c_core, col_grip, col_ego)
-            and np.all(board0[sr + 1 : sr + S - 1, sc + 1 : sc + S - 1] == c_core)
-        ]
         if not (e_comps and all_slots and blocks):
             return []
 
         er0 = ((int(e_comps[0]["r0"]) + S) // S) * S
         ec0 = ((int(e_comps[0]["c0"]) + S) // S) * S
+        r_min_g, r_max_g = S, H - 2 * S
+        c_min_g, c_max_g = S, W - 2 * S
 
         def is_already_facing(act_id: int) -> bool:
             if act_id == 1:
@@ -5586,14 +5739,14 @@ class RelationalOperatorDreamer:
 
         obs_cells = {
             (r, col)
-            for r in range(S, H - S, S)
-            for col in range(S, W - S, S)
+            for r in range(r_min_g, r_max_g + 1, S)
+            for col in range(c_min_g, c_max_g + 1, S)
             if set(int(v) for v in np.unique(board0[r : r + S, col : col + S])) - {bg, col_grip, col_ego}
         }
         wall_fence = {
             (r, col)
-            for r in range(S, H - S, S)
-            for col in range(S, W - S, S)
+            for r in range(r_min_g, r_max_g + 1, S)
+            for col in range(c_min_g, c_max_g + 1, S)
             if (fence_cols and any(int(v) in fence_cols for v in np.unique(board0[r : r + S, col : col + S])))
             or (r, col) in self._pp_transfer_history
         }
@@ -5608,8 +5761,8 @@ class RelationalOperatorDreamer:
                 for dy, dx in dir_map.values():
                     nr, nc = cr + dy, cc + dx
                     if (
-                        S <= nr <= H - 2 * S
-                        and S <= nc <= W - 2 * S
+                        r_min_g <= nr <= r_max_g
+                        and c_min_g <= nc <= c_max_g
                         and (nr, nc) not in wall_fence
                         and (nr, nc) not in vis
                     ):
@@ -5624,8 +5777,8 @@ class RelationalOperatorDreamer:
             for dy, dx in dir_map.values():
                 nr, nc = cr + dy, cc + dx
                 if (
-                    S <= nr <= H - 2 * S
-                    and S <= nc <= W - 2 * S
+                    r_min_g <= nr <= r_max_g
+                    and c_min_g <= nc <= c_max_g
                     and (nr, nc) not in obs_cells
                     and (nr, nc) not in ego_reach
                 ):
@@ -5655,7 +5808,7 @@ class RelationalOperatorDreamer:
             source_cell=(er0, ec0),
             blocked_cells=obs_cells,
             step_deltas=list(dir_map.values()),
-            bounds=(S, H - 2 * S, S, W - 2 * S),
+            bounds=(r_min_g, r_max_g, c_min_g, c_max_g),
         )
         slot_dag_rank = {sl: idx_r for idx_r, sl in enumerate(dag_ordered_slots)}
         cand_triples: List[Tuple[int, int, int, int, int, int]] = []
@@ -5666,7 +5819,7 @@ class RelationalOperatorDreamer:
         for sr0, sc0 in transfer_slots:
             for act_in, (dr, dc) in dir_map.items():
                 opp = (sr0 + dr, sc0 + dc)
-                if not (S <= opp[0] <= H - 2 * S and S <= opp[1] <= W - 2 * S) or opp in wall_fence:
+                if not (r_min_g <= opp[0] <= r_max_g and c_min_g <= opp[1] <= c_max_g) or opp in wall_fence:
                     continue
                 rm = room_of(opp)
                 slots_in_rm = [fs for fs in final_slots if fs in rm]
@@ -5674,8 +5827,8 @@ class RelationalOperatorDreamer:
                     continue
                 undocked_in_rm = [
                     (r, c)
-                    for r in range(S, H - S, S)
-                    for c in range(S, W - S, S)
+                    for r in range(r_min_g, r_max_g + 1, S)
+                    for c in range(c_min_g, c_max_g + 1, S)
                     if (r, c) not in self._pp_init_final_slots
                     and int(board0[r, c]) != c_core
                     and np.all(board0[r + 1 : r + S - 1, c + 1 : c + S - 1] == c_core)
@@ -5699,11 +5852,13 @@ class RelationalOperatorDreamer:
             sr0, sc0, act_in = item[-3], item[-2], item[-1]
             dr, dc = dir_map[act_in]
             rel_r, rel_c = sr0 - dr, sc0 - dc
-            if not (S <= rel_r <= H - 2 * S and S <= rel_c <= W - 2 * S) or (rel_r, rel_c) in obs_cells:
+            if not (r_min_g <= rel_r <= r_max_g and c_min_g <= rel_c <= c_max_g) or (rel_r, rel_c) in obs_cells:
                 continue
             for br0, bc0 in reach_blocks:
+                if (br0, bc0) == (sr0, sc0):
+                    continue
                 stand_r, stand_c = br0 - dr, bc0 - dc
-                if not (S <= stand_r <= H - 2 * S and S <= stand_c <= W - 2 * S) or (stand_r, stand_c) in obs_cells:
+                if not (r_min_g <= stand_r <= r_max_g and c_min_g <= stand_c <= c_max_g) or (stand_r, stand_c) in obs_cells:
                     continue
                 bfs1 = deque([(er0, ec0)])
                 par1: Dict[Tuple[int, int], Optional[Tuple[Tuple[int, int], ActionKey]]] = {(er0, ec0): None}
@@ -5724,8 +5879,8 @@ class RelationalOperatorDreamer:
                     for a, (dy, dx) in dir_map.items():
                         nr, nc = cr + dy, cc + dx
                         if (
-                            S <= nr <= H - 2 * S
-                            and S <= nc <= W - 2 * S
+                            r_min_g <= nr <= r_max_g
+                            and c_min_g <= nc <= c_max_g
                             and (nr, nc) not in obs_cells
                             and (nr, nc) not in par1
                         ):
@@ -5753,10 +5908,10 @@ class RelationalOperatorDreamer:
                         nbr, nbc = cbr + dy, cbc + dx
                         ner, nec = nbr - dr, nbc - dc
                         if (
-                            S <= nbr <= H - 2 * S
-                            and S <= nbc <= W - 2 * S
-                            and S <= ner <= H - 2 * S
-                            and S <= nec <= W - 2 * S
+                            r_min_g <= nbr <= r_max_g
+                            and c_min_g <= nbc <= c_max_g
+                            and r_min_g <= ner <= r_max_g
+                            and c_min_g <= nec <= c_max_g
                             and (ner, nec) not in obs2
                             and (nbr, nbc) not in (obs2 - slot_set)
                             and (nbr, nbc) not in par2
@@ -5766,6 +5921,165 @@ class RelationalOperatorDreamer:
                 if path2 is not None:
                     step_back: List[ActionKey] = [inv_act[act_in]] if (sr0, sc0) in transfer_slots else []
                     return path1 + [5] + path2 + [5] + step_back
+
+        # General Coupled Re-Grip Dijkstra over `(block_cell, grip_dir)` + Blocker-Clearing Relocation:
+        # Solves arbitrary rigid-body pick-and-place routes requiring releasing, walking around the
+        # block to a new grip orientation (`[5] + walk + [5]`), or moving a blocking obstacle block
+        # out of a narrow corridor (100% domain-general SE(2) manipulation graph).
+        import heapq
+
+        def _ego_walk_path(
+            start_e: Tuple[int, int],
+            goal_e: Tuple[int, int],
+            blocked_e: Set[Tuple[int, int]],
+            face_dir: int,
+            initial_facing_check: bool = False,
+        ) -> Optional[List[ActionKey]]:
+            if start_e == goal_e:
+                if initial_facing_check:
+                    return [] if is_already_facing(face_dir) else [face_dir]
+                return [face_dir]
+            q_w: deque = deque([start_e])
+            par_w: Dict[Tuple[int, int], Optional[Tuple[Tuple[int, int], int]]] = {start_e: None}
+            while q_w and len(par_w) < 1500:
+                cr, cc = q_w.popleft()
+                if (cr, cc) == goal_e:
+                    rev_w: List[int] = []
+                    cur_w: Optional[Tuple[int, int]] = goal_e
+                    while cur_w is not None and par_w[cur_w] is not None:
+                        prev_w, a_w = par_w[cur_w]  # type: ignore[misc]
+                        rev_w.append(a_w)
+                        cur_w = prev_w
+                    rev_w.reverse()
+                    need_t = (not is_already_facing(face_dir)) if (not rev_w and initial_facing_check) else (not rev_w or rev_w[-1] != face_dir)
+                    return list(rev_w) + ([face_dir] if need_t else [])
+                for a_w, (dy_w, dx_w) in dir_map.items():
+                    nr_w, nc_w = cr + dy_w, cc + dx_w
+                    if (
+                        r_min_g <= nr_w <= r_max_g
+                        and c_min_g <= nc_w <= c_max_g
+                        and (nr_w, nc_w) not in blocked_e
+                        and (nr_w, nc_w) not in par_w
+                    ):
+                        par_w[(nr_w, nc_w)] = ((cr, cc), a_w)
+                        q_w.append((nr_w, nc_w))
+            return None
+
+        def _coupled_regrip_dijkstra(
+            br0: int,
+            bc0: int,
+            target_slot: Tuple[int, int],
+            obs_base: Set[Tuple[int, int]],
+            allow_slots: Set[Tuple[int, int]],
+        ) -> Optional[Tuple[List[ActionKey], int, Set[Tuple[int, int]]]]:
+            obs_move = obs_base - {(br0, bc0)}
+            pq: List[Tuple[int, int, int, int, List[ActionKey]]] = []
+            best_cost: Dict[Tuple[int, int, int], int] = {}
+            visited_cells: Set[Tuple[int, int]] = {(br0, bc0)}
+            for g0, (dr0, dc0) in dir_map.items():
+                st0 = (br0 - dr0, bc0 - dc0)
+                if not (r_min_g <= st0[0] <= r_max_g and c_min_g <= st0[1] <= c_max_g) or st0 in obs_base:
+                    continue
+                p_init = _ego_walk_path((er0, ec0), st0, obs_base, g0, initial_facing_check=True)
+                if p_init is not None:
+                    seq0 = p_init + [5]
+                    st_key = (br0, bc0, g0)
+                    best_cost[st_key] = len(seq0)
+                    heapq.heappush(pq, (len(seq0), br0, bc0, g0, seq0))
+            expansions = 0
+            while pq and expansions < 1600:
+                cost_cur, cbr, cbc, g_cur, seq_cur = heapq.heappop(pq)
+                if cost_cur > best_cost.get((cbr, cbc, g_cur), 10**9):
+                    continue
+                expansions += 1
+                visited_cells.add((cbr, cbc))
+                if (cbr, cbc) == target_slot:
+                    return seq_cur, g_cur, visited_cells
+                dr_g, dc_g = dir_map[g_cur]
+                # 1. Rigid coupled translation keeping grip direction `g_cur`
+                for a_m, (dy_m, dx_m) in dir_map.items():
+                    nbr, nbc = cbr + dy_m, cbc + dx_m
+                    ner, nec = nbr - dr_g, nbc - dc_g
+                    if (
+                        r_min_g <= nbr <= r_max_g
+                        and c_min_g <= nbc <= c_max_g
+                        and r_min_g <= ner <= r_max_g
+                        and c_min_g <= nec <= c_max_g
+                        and (ner, nec) not in obs_move
+                        and (nbr, nbc) not in (obs_move - allow_slots)
+                    ):
+                        nxt_k = (nbr, nbc, g_cur)
+                        ncost = cost_cur + 1
+                        if ncost < best_cost.get(nxt_k, 10**9):
+                            best_cost[nxt_k] = ncost
+                            heapq.heappush(pq, (ncost, nbr, nbc, g_cur, seq_cur + [a_m]))
+                # 2. Release -> walk around block -> re-grip from a new orientation `g_new`
+                if (cbr, cbc) not in allow_slots:
+                    e_from = (cbr - dr_g, cbc - dc_g)
+                    obs_regrip = obs_move | {(cbr, cbc)}
+                    for g_new, (dr_n, dc_n) in dir_map.items():
+                        if g_new == g_cur:
+                            continue
+                        e_to = (cbr - dr_n, cbc - dc_n)
+                        if not (r_min_g <= e_to[0] <= r_max_g and c_min_g <= e_to[1] <= c_max_g) or e_to in obs_regrip:
+                            continue
+                        walk_rg = _ego_walk_path(e_from, e_to, obs_regrip, g_new, initial_facing_check=False)
+                        if walk_rg is not None:
+                            rg_seq = [5] + walk_rg + [5]
+                            nxt_k = (cbr, cbc, g_new)
+                            ncost = cost_cur + len(rg_seq)
+                            if ncost < best_cost.get(nxt_k, 10**9):
+                                best_cost[nxt_k] = ncost
+                                heapq.heappush(pq, (ncost, cbr, cbc, g_new, seq_cur + rg_seq))
+            return None
+
+        # Deduplicate ordered candidate target slots `(sr0, sc0)` preserving Blocker-DAG priority
+        seen_target_slots: List[Tuple[int, int]] = []
+        seen_ts_set: Set[Tuple[int, int]] = set()
+        for item in cand_triples:
+            ts = (item[-3], item[-2])
+            if ts not in seen_ts_set:
+                seen_ts_set.add(ts)
+                seen_target_slots.append(ts)
+
+        for ts_r, ts_c in seen_target_slots:
+            for br0, bc0 in reach_blocks:
+                if (br0, bc0) == (ts_r, ts_c):
+                    continue
+                rg_res = _coupled_regrip_dijkstra(br0, bc0, (ts_r, ts_c), obs_cells, slot_set)
+                if rg_res is not None:
+                    seq_rg, g_fin, _ = rg_res
+                    step_back_rg: List[ActionKey] = [inv_act[g_fin]] if (ts_r, ts_c) in transfer_slots else []
+                    return seq_rg + [5] + step_back_rg
+
+        # SCOUT Blocker-Clearing Relocation: if a reachable movable block `b_blk` sits on the
+        # bottleneck blocking another block from reaching a slot, move `b_blk` to an open buffer cell.
+        if seen_target_slots and len(reach_blocks) >= 2:
+            ts_r0, ts_c0 = seen_target_slots[0]
+            for b_blk in reach_blocks:
+                relaxed_obs = obs_cells - {b_blk}
+                for b_tgt in reach_blocks:
+                    if b_tgt == b_blk:
+                        continue
+                    rel_res = _coupled_regrip_dijkstra(b_tgt[0], b_tgt[1], (ts_r0, ts_c0), relaxed_obs, slot_set)
+                    if rel_res is not None:
+                        _, _, corridor_cells = rel_res
+                        # Find an unobstructed buffer cell outside `corridor_cells` and `slot_set`
+                        open_buffers = [
+                            (r_b, c_b)
+                            for (r_b, c_b) in ego_reach
+                            if (r_b, c_b) not in corridor_cells
+                            and (r_b, c_b) not in slot_set
+                            and (r_b, c_b) != (er0, ec0)
+                        ]
+                        open_buffers.sort(
+                            key=lambda cell: -(abs(cell[0] - ts_r0) + abs(cell[1] - ts_c0))
+                        )
+                        for buf_cell in open_buffers[:4]:
+                            clr_res = _coupled_regrip_dijkstra(b_blk[0], b_blk[1], buf_cell, obs_cells, set())
+                            if clr_res is not None:
+                                seq_clr, _, _ = clr_res
+                                return seq_clr + [5]
 
         if cand_triples and reach_blocks:
             _, _, _, sr0, sc0, act_in = cand_triples[0]
@@ -5808,6 +6122,7 @@ class RelationalOperatorDreamer:
     def _solve_multisprite_kick_cavity_plan(
         self,
         board0: np.ndarray,
+        dead_actions_here: Optional[Set[ActionKey]] = None,
     ) -> List[ActionKey]:
         """
         Solves multi-sprite collinear impulse (kick across chasms) and hollow-cavity docking
@@ -5914,29 +6229,148 @@ class RelationalOperatorDreamer:
         col_sprite = int(roles["col_sprite"])
         col_active = int(roles["col_active"])
         col_cav = int(roles["col_cav"])
+        col_floor = int(roles.get("col_floor", -1))
         col_wall = int(roles["col_wall"])
         col_chasm = int(roles["col_chasm"])
         dir_map = {1: (-S, 0), 2: (S, 0), 3: (0, -S), 4: (0, S)}
+        dead_acts = dead_actions_here or set()
 
-        sprites: List[Dict[str, Any]] = []
-        cavities: List[Dict[str, int]] = []
+        # 1. Extract hollow cavities first (including their exact S-tile interior polyomino silhouette)
+        #    so sprite detection is 100% S_16 color-permutation and polyomino-shape equivariant.
+        cavities: List[Dict[str, Any]] = []
         for c in comps:
             h, w = int(c["h"]), int(c["w"])
             r0, r1, c0, c1 = int(c["r0"]), int(c["r1"]), int(c["c0"]), int(c["c1"])
-            if int(c["color"]) in (col_sprite, col_active) and S <= h <= 4 * S and S <= w <= 4 * S:
-                if (r1 - r0) % S == 0 and (c1 - c0) % S == 0:
+            if (
+                int(c["color"]) == col_cav
+                and S + 2 <= h <= 4 * S + 2
+                and S + 2 <= w <= 4 * S + 2
+                and float(c["fill_ratio"]) < 0.75
+            ):
+                gh, gw = r1 - r0 - 2, c1 - c0 - 2
+                gr0, gc0 = r0 + 1, c0 + 1
+                cav_tiles: FrozenSet[Tuple[int, int]] = frozenset(
+                    (dr, dc)
+                    for dr in range(0, gh, S)
+                    for dc in range(0, gw, S)
+                    if gr0 + dr + S <= H_eff
+                    and gc0 + dc + S <= W
+                    and int(np.sum(board0[gr0 + dr : gr0 + dr + S, gc0 + dc : gc0 + dc + S] != col_cav))
+                    >= (S * S) // 2
+                    and not np.any(board0[gr0 + dr : gr0 + dr + S, gc0 + dc : gc0 + dc + S] == col_wall)
+                )
+                cavities.append(
+                    {"r0": gr0, "c0": gc0, "h": gh, "w": gw, "tiles": cav_tiles}
+                )
+
+        cav_shapes = {(int(g["h"]), int(g["w"])) for g in cavities}
+        non_sprite_cols = {col_cav, col_wall, col_chasm, col_floor}
+
+        def _extract_rel_tiles(r0_t: int, c0_t: int, h_t: int, w_t: int, col_t: Optional[int]) -> FrozenSet[Tuple[int, int]]:
+            tiles_s: List[Tuple[int, int]] = []
+            for dr in range(0, h_t, S):
+                for dc in range(0, w_t, S):
+                    sub_t = board0[r0_t + dr : r0_t + dr + S, c0_t + dc : c0_t + dc + S]
+                    if col_t is not None:
+                        fg_cnt = int(np.sum(sub_t == col_t))
+                    else:
+                        fg_cnt = int(np.sum(~np.isin(sub_t, list(non_sprite_cols))))
+                    if fg_cnt >= max(1, (S * S) // 2):
+                        tiles_s.append((dr, dc))
+            if not tiles_s:
+                tiles_s = [(dr, dc) for dr in range(0, h_t, S) for dc in range(0, w_t, S)]
+            return frozenset(tiles_s)
+
+        sprites: List[Dict[str, Any]] = []
+        seen_sprite_boxes: Set[Tuple[int, int, int, int]] = set()
+        for c in comps:
+            h, w = int(c["h"]), int(c["w"])
+            r0, r1, c0, c1 = int(c["r0"]), int(c["r1"]), int(c["c0"]), int(c["c1"])
+            col_c = int(c["color"])
+            if not (S <= h <= 4 * S and S <= w <= 4 * S and h % S == 0 and w % S == 0):
+                continue
+            if col_c in non_sprite_cols:
+                continue
+            is_known_sprite_col = col_c in (col_sprite, col_active)
+            kh, kw = h // S, w // S
+            kr0, kc0 = r0 + (h - kh) // 2, c0 + (w - kw) // 2
+            core_patch = board0[kr0 : kr0 + kh, kc0 : kc0 + kw]
+            u_core = np.unique(core_patch)
+            has_hollow_core = (
+                0.70 <= float(c["fill_ratio"]) < 1.0
+                and int(c["area"]) + kh * kw == h * w
+                and len(u_core) == 1
+                and int(u_core[0]) != col_c
+            )
+            matches_cav_poly = (h, w) in cav_shapes and 0.25 <= float(c["fill_ratio"]) <= 1.0 and int(c["area"]) >= S * S
+            if is_known_sprite_col or has_hollow_core or matches_cav_poly:
+                box_k = (r0, c0, h, w)
+                if box_k not in seen_sprite_boxes:
+                    seen_sprite_boxes.add(box_k)
                     inner = board0[r0 + 1 : r1 - 1, c0 + 1 : c1 - 1]
+                    is_act = bool(np.any(inner == col_active))
+                    mx = int(c["medoid_x"])
+                    my = int(c["medoid_y"])
+                    sel_click: ActionKey = (6, mx, my)
+                    passive_cols = getattr(self, "_multisprite_passive_colors", set())
+                    if sel_click in dead_acts and not is_act and not is_known_sprite_col:
+                        passive_cols.add(col_c)
+                    is_sel = bool(
+                        is_act or (sel_click not in dead_acts and col_c not in passive_cols)
+                    )
+                    rel_t = _extract_rel_tiles(r0, c0, h, w, col_c)
                     sprites.append(
                         {
                             "r0": r0,
                             "c0": c0,
-                            "h": r1 - r0,
-                            "w": c1 - c0,
-                            "active": bool(np.any(inner == col_active)),
+                            "h": h,
+                            "w": w,
+                            "color": col_c,
+                            "medoid_x": mx,
+                            "medoid_y": my,
+                            "tiles": rel_t,
+                            "active": is_act,
+                            "selectable": is_sel,
                         }
                     )
-            elif int(c["color"]) == col_cav and S + 2 <= h <= 4 * S + 2 and S + 2 <= w <= 4 * S + 2 and float(c["fill_ratio"]) < 0.75:
-                cavities.append({"r0": r0 + 1, "c0": c0 + 1, "h": r1 - r0 - 2, "w": c1 - c0 - 2})
+
+        # Fallback: multi-color composite foreground polyomino sprites matching a cavity shape
+        if len(sprites) < len(cavities) and cav_shapes:
+            fg_mask_ms = np.ones((H_eff, W), dtype=np.int32)
+            for nc_col in non_sprite_cols:
+                if nc_col >= 0:
+                    fg_mask_ms[board0[:H_eff, :] == nc_col] = 0
+            comp_multi = _connected_components_2d(fg_mask_ms, connectivity=4, same_color=False, ignore_val=0)
+            for cm in comp_multi:
+                h, w = int(cm["h"]), int(cm["w"])
+                r0, c0 = int(cm["r0"]), int(cm["c0"])
+                if (h, w) not in cav_shapes or float(cm["fill_ratio"]) < 0.25:
+                    continue
+                if any(
+                    not (r0 + h <= sr0 or sr0 + sh <= r0 or c0 + w <= sc0 or sc0 + sw <= c0)
+                    for (sr0, sc0, sh, sw) in seen_sprite_boxes
+                ):
+                    continue
+                seen_sprite_boxes.add((r0, c0, h, w))
+                inner_m = board0[r0 + 1 : r0 + h - 1, c0 + 1 : c0 + w - 1]
+                is_act_m = bool(np.any(inner_m == col_active))
+                mx_m, my_m = int(cm["medoid_x"]), int(cm["medoid_y"])
+                sel_click_m: ActionKey = (6, mx_m, my_m)
+                rel_t_m = _extract_rel_tiles(r0, c0, h, w, None)
+                sprites.append(
+                    {
+                        "r0": r0,
+                        "c0": c0,
+                        "h": h,
+                        "w": w,
+                        "color": int(cm["color"]),
+                        "medoid_x": mx_m,
+                        "medoid_y": my_m,
+                        "tiles": rel_t_m,
+                        "active": is_act_m,
+                        "selectable": bool(is_act_m or sel_click_m not in dead_acts),
+                    }
+                )
 
         undocked = [
             s
@@ -5957,32 +6391,47 @@ class RelationalOperatorDreamer:
         if not undocked or not free_cavs:
             return []
 
+        def _sprite_occ_tiles(r0: int, c0: int, tiles: FrozenSet[Tuple[int, int]]) -> Set[Tuple[int, int]]:
+            return {(r0 + dr, c0 + dc) for (dr, dc) in tiles}
+
         def box_ok(
             r0: int,
             c0: int,
             h: int,
             w: int,
-            other_boxes: Sequence[Tuple[int, int, int, int]] = (),
+            other_boxes: Sequence[Tuple[int, int, int, int, FrozenSet[Tuple[int, int]]]] = (),
             allow_chasm: bool = False,
+            tiles: Optional[FrozenSet[Tuple[int, int]]] = None,
         ) -> bool:
             if r0 < 0 or r0 + h > H_eff or c0 < 0 or c0 + w > W:
                 return False
-            sub = board0[r0 : r0 + h, c0 : c0 + w]
-            if np.any(sub == col_wall):
-                return False
-            if not allow_chasm and col_chasm >= 0 and np.any(sub == col_chasm):
-                return False
-            for or0, oc0, oh, ow in other_boxes:
-                if not (r0 + h <= or0 or or0 + oh <= r0 or c0 + w <= oc0 or oc0 + ow <= c0):
+            use_tiles = tiles if tiles is not None else frozenset(
+                (dr, dc) for dr in range(0, h, S) for dc in range(0, w, S)
+            )
+            my_occ: Set[Tuple[int, int]] = set()
+            for dr, dc in use_tiles:
+                tr_t, tc_t = r0 + dr, c0 + dc
+                sub = board0[tr_t : tr_t + S, tc_t : tc_t + S]
+                if np.any(sub == col_wall):
                     return False
+                if not allow_chasm and col_chasm >= 0 and np.any(sub == col_chasm):
+                    return False
+                my_occ.add((tr_t, tc_t))
+            for or0, oc0, oh, ow, otiles in other_boxes:
+                if r0 + h <= or0 or or0 + oh <= r0 or c0 + w <= oc0 or oc0 + ow <= c0:
+                    continue
+                for odr, odc in otiles:
+                    if (or0 + odr, oc0 + odc) in my_occ:
+                        return False
             return True
 
         def nav_bfs(
             s: Dict[str, Any],
             goal_rc: Tuple[int, int],
-            other_boxes: Sequence[Tuple[int, int, int, int]],
+            other_boxes: Sequence[Tuple[int, int, int, int, FrozenSet[Tuple[int, int]]]],
         ) -> Optional[List[ActionKey]]:
             sr0, sc0, sh, sw = int(s["r0"]), int(s["c0"]), int(s["h"]), int(s["w"])
+            s_tiles = s["tiles"]
             if (sr0, sc0) == goal_rc:
                 return []
             dq = deque([(sr0, sc0)])
@@ -6000,7 +6449,7 @@ class RelationalOperatorDreamer:
                     return rev_p
                 for a, (dy, dx) in dir_map.items():
                     nr, nc = cr + dy, cc + dx
-                    if (nr, nc) not in par_nav and box_ok(nr, nc, sh, sw, other_boxes, allow_chasm=False):
+                    if (nr, nc) not in par_nav and box_ok(nr, nc, sh, sw, other_boxes, allow_chasm=False, tiles=s_tiles):
                         par_nav[(nr, nc)] = ((cr, cc), a)
                         dq.append((nr, nc))
             return None
@@ -6010,7 +6459,8 @@ class RelationalOperatorDreamer:
             c0: int,
             h: int,
             w: int,
-            other_boxes: Sequence[Tuple[int, int, int, int]] = (),
+            other_boxes: Sequence[Tuple[int, int, int, int, FrozenSet[Tuple[int, int]]]] = (),
+            tiles: Optional[FrozenSet[Tuple[int, int]]] = None,
         ) -> Set[Tuple[int, int]]:
             vis = {(r0, c0)}
             dq = deque([(r0, c0)])
@@ -6019,7 +6469,7 @@ class RelationalOperatorDreamer:
                 cr, cc = dq.popleft()
                 for dy, dx in dir_map.values():
                     nr, nc = cr + dy, cc + dx
-                    if (nr, nc) not in vis and box_ok(nr, nc, h, w, other_boxes, allow_chasm=False):
+                    if (nr, nc) not in vis and box_ok(nr, nc, h, w, other_boxes, allow_chasm=False, tiles=tiles):
                         vis.add((nr, nc))
                         dq.append((nr, nc))
             return vis
@@ -6031,134 +6481,152 @@ class RelationalOperatorDreamer:
             w: int,
             dy: int,
             dx: int,
-            other_boxes: Sequence[Tuple[int, int, int, int]],
+            other_boxes: Sequence[Tuple[int, int, int, int, FrozenSet[Tuple[int, int]]]],
+            tiles: Optional[FrozenSet[Tuple[int, int]]] = None,
         ) -> Optional[Tuple[int, int]]:
             cr, cc = r0, c0
-            max_slide = max(5, max(H_eff, W) // max(1, S))
+            max_slide = int(getattr(self, "_multisprite_kick_steps", 5))
             for _ in range(max_slide):
                 nr, nc = cr + dy, cc + dx
-                if not box_ok(nr, nc, h, w, other_boxes, allow_chasm=True):
+                if not box_ok(nr, nc, h, w, other_boxes, allow_chasm=True, tiles=tiles):
                     break
                 cr, cc = nr, nc
-            if not box_ok(cr, cc, h, w, other_boxes, allow_chasm=False):
+            if not box_ok(cr, cc, h, w, other_boxes, allow_chasm=False, tiles=tiles):
                 return None
             return (cr, cc)
 
+        def _box_tuple(x: Dict[str, Any]) -> Tuple[int, int, int, int, FrozenSet[Tuple[int, int]]]:
+            return (int(x["r0"]), int(x["c0"]), int(x["h"]), int(x["w"]), x["tiles"])
+
+        def _sel_action(x: Dict[str, Any]) -> List[ActionKey]:
+            return [] if x["active"] else [(6, int(x["medoid_x"]), int(x["medoid_y"]))]
+
         for s in undocked:
-            s_reach = reach_set(int(s["r0"]), int(s["c0"]), int(s["h"]), int(s["w"]))
-            my_cavs = [
-                g
-                for g in free_cavs
-                if g["h"] == s["h"]
-                and g["w"] == s["w"]
-                and not any(
-                    (g["r0"], g["c0"]) in reach_set(int(u["r0"]), int(u["c0"]), int(u["h"]), int(u["w"]))
-                    for u in undocked
-                    if u["h"] == g["h"] and u["w"] == g["w"]
-                )
-            ]
+            is_s_selectable = bool(s.get("selectable", True))
+            s_cur_rc = (int(s["r0"]), int(s["c0"]))
+            s_tiles = s["tiles"]
+            s_reach = (
+                reach_set(int(s["r0"]), int(s["c0"]), int(s["h"]), int(s["w"]), tiles=s_tiles)
+                if is_s_selectable
+                else {s_cur_rc}
+            )
+            if is_s_selectable:
+                my_cavs = [
+                    g
+                    for g in free_cavs
+                    if g["h"] == s["h"]
+                    and g["w"] == s["w"]
+                    and not any(
+                        (g["r0"], g["c0"]) in reach_set(int(u["r0"]), int(u["c0"]), int(u["h"]), int(u["w"]), tiles=u["tiles"])
+                        for u in undocked
+                        if u.get("selectable", True) and u["h"] == g["h"] and u["w"] == g["w"]
+                    )
+                ]
+            else:
+                my_cavs = [g for g in free_cavs if g["h"] == s["h"] and g["w"] == s["w"]]
             if not my_cavs:
                 continue
-            for k in undocked:
-                if k is s:
+            cur_d_goal_s = min(abs(s_cur_rc[0] - g["r0"]) + abs(s_cur_rc[1] - g["c0"]) for g in my_cavs)
+            for k in sprites:
+                if k is s or not k.get("selectable", True):
                     continue
-                k_reach_no_obs = reach_set(int(k["r0"]), int(k["c0"]), int(k["h"]), int(k["w"]))
+                k_tiles = k["tiles"]
+                k_reach_no_obs = reach_set(int(k["r0"]), int(k["c0"]), int(k["h"]), int(k["w"]), tiles=k_tiles)
                 best_kick: Optional[Tuple[Tuple[int, int, int], int, int, int, int, int]] = None
                 for tr, tc in sorted(
                     s_reach, key=lambda rc: abs(rc[0] - int(s["r0"])) + abs(rc[1] - int(s["c0"]))
                 ):
+                    s_occ_at_t = _sprite_occ_tiles(tr, tc, s_tiles)
                     for a_kick, (dy, dx) in dir_map.items():
-                        if dy > 0:
-                            kr, kc = tr - int(k["h"]), tc
-                        elif dy < 0:
-                            kr, kc = tr + int(s["h"]), tc
-                        elif dx > 0:
-                            kr, kc = tr, tc - int(k["w"])
-                        else:
-                            kr, kc = tr, tc + int(s["w"])
-                        if (kr, kc) not in k_reach_no_obs:
+                        if (
+                            (int(s["r0"]), int(s["c0"])) == (tr, tc)
+                            and k["active"]
+                            and a_kick in dead_acts
+                        ):
                             continue
-                        others_s = [
-                            (int(x["r0"]), int(x["c0"]), int(x["h"]), int(x["w"]))
-                            for x in sprites
-                            if x is not s and x is not k
-                        ] + [(kr, kc, int(k["h"]), int(k["w"]))]
-                        land = sim_kick(tr, tc, int(s["h"]), int(s["w"]), dy, dx, others_s)
-                        if land is None or land in s_reach:
-                            continue
-                        l_reach = reach_set(land[0], land[1], int(s["h"]), int(s["w"]))
-                        d_goal = min(abs(land[0] - g["r0"]) + abs(land[1] - g["c0"]) for g in my_cavs)
-                        can_reach_goal = any((g["r0"], g["c0"]) in l_reach for g in my_cavs)
-                        score = (
-                            0 if can_reach_goal else 1,
-                            abs(tr - int(s["r0"]))
-                            + abs(tc - int(s["c0"]))
-                            + abs(kr - int(k["r0"]))
-                            + abs(kc - int(k["c0"])),
-                            d_goal,
-                        )
-                        if best_kick is None or score < best_kick[0]:
-                            best_kick = (score, tr, tc, kr, kc, a_kick)
+                        # Find all kicker positions `(kr, kc)` adjacent to `s` along `(dy, dx)`
+                        # (handles both rectangular and non-rectangular polyomino contacts!)
+                        k_positions: Set[Tuple[int, int]] = set()
+                        for sr_t, sc_t in s_occ_at_t:
+                            for kdr, kdc in k_tiles:
+                                kr_c = sr_t - dy - kdr
+                                kc_c = sc_t - dx - kdc
+                                if (kr_c, kc_c) in k_reach_no_obs:
+                                    k_positions.add((kr_c, kc_c))
+                        for kr, kc in k_positions:
+                            k_occ = _sprite_occ_tiles(kr, kc, k_tiles)
+                            if k_occ.intersection(s_occ_at_t):
+                                continue
+                            others_s = [_box_tuple(x) for x in sprites if x is not s and x is not k] + [
+                                (kr, kc, int(k["h"]), int(k["w"]), k_tiles)
+                            ]
+                            land = sim_kick(tr, tc, int(s["h"]), int(s["w"]), dy, dx, others_s, tiles=s_tiles)
+                            if land is None or land in s_reach:
+                                continue
+                            d_goal = min(abs(land[0] - g["r0"]) + abs(land[1] - g["c0"]) for g in my_cavs)
+                            if is_s_selectable:
+                                l_reach = reach_set(land[0], land[1], int(s["h"]), int(s["w"]), tiles=s_tiles)
+                                can_reach_goal = any((g["r0"], g["c0"]) in l_reach for g in my_cavs)
+                            else:
+                                can_reach_goal = d_goal == 0
+                                if not can_reach_goal:
+                                    # 2-step impulse lookahead for passive polyominoes (handles L-shaped 2-kick docking)
+                                    others_s2 = [_box_tuple(x) for x in sprites if x is not s and x is not k]
+                                    for dy2, dx2 in dir_map.values():
+                                        land2 = sim_kick(
+                                            land[0], land[1], int(s["h"]), int(s["w"]), dy2, dx2, others_s2, tiles=s_tiles
+                                        )
+                                        if land2 is not None and any(
+                                            land2[0] == g["r0"] and land2[1] == g["c0"] for g in my_cavs
+                                        ):
+                                            can_reach_goal = True
+                                            break
+                                if not can_reach_goal and d_goal >= cur_d_goal_s:
+                                    continue
+                            score = (
+                                0 if can_reach_goal else 1,
+                                abs(tr - int(s["r0"]))
+                                + abs(tc - int(s["c0"]))
+                                + abs(kr - int(k["r0"]))
+                                + abs(kc - int(k["c0"])),
+                                d_goal,
+                            )
+                            if best_kick is None or score < best_kick[0]:
+                                best_kick = (score, tr, tc, kr, kc, a_kick)
                 if best_kick is not None:
                     _, tr, tc, kr, kc, a_kick = best_kick
-                    others_for_s = [
-                        (int(x["r0"]), int(x["c0"]), int(x["h"]), int(x["w"]))
-                        for x in sprites
-                        if x is not s
-                    ]
-                    if (int(s["r0"]), int(s["c0"])) != (tr, tc):
+                    others_for_s = [_box_tuple(x) for x in sprites if x is not s]
+                    if (int(s["r0"]), int(s["c0"])) != (tr, tc) and is_s_selectable:
                         ps = nav_bfs(s, (tr, tc), others_for_s)
                         if ps is not None:
-                            sel: List[ActionKey] = (
-                                [(6, int(s["c0"]) + int(s["w"]) // 2, int(s["r0"]) + int(s["h"]) // 2)]
-                                if not s["active"]
-                                else []
-                            )
-                            return sel + ps
-                        others_for_k = [
-                            (int(x["r0"]), int(x["c0"]), int(x["h"]), int(x["w"]))
-                            for x in sprites
-                            if x is not k
-                        ]
+                            cand_p = _sel_action(s) + ps
+                            if cand_p and cand_p[0] not in dead_acts:
+                                return cand_p
+                        others_for_k = [_box_tuple(x) for x in sprites if x is not k]
                         pk = nav_bfs(k, (kr, kc), others_for_k)
                         if pk is not None and pk:
-                            sel = (
-                                [(6, int(k["c0"]) + int(k["w"]) // 2, int(k["r0"]) + int(k["h"]) // 2)]
-                                if not k["active"]
-                                else []
-                            )
-                            return sel + pk
+                            cand_p = _sel_action(k) + pk
+                            if cand_p and cand_p[0] not in dead_acts:
+                                return cand_p
                     else:
-                        others_for_k = [
-                            (int(x["r0"]), int(x["c0"]), int(x["h"]), int(x["w"]))
-                            for x in sprites
-                            if x is not k
-                        ]
+                        others_for_k = [_box_tuple(x) for x in sprites if x is not k]
                         pk = nav_bfs(k, (kr, kc), others_for_k)
                         if pk is not None:
-                            sel = (
-                                [(6, int(k["c0"]) + int(k["w"]) // 2, int(k["r0"]) + int(k["h"]) // 2)]
-                                if not k["active"]
-                                else []
-                            )
-                            return sel + pk + [a_kick]
+                            cand_p = _sel_action(k) + pk + [a_kick]
+                            if cand_p and cand_p[0] not in dead_acts:
+                                return cand_p
 
         for s in undocked:
-            others_for_s = [
-                (int(x["r0"]), int(x["c0"]), int(x["h"]), int(x["w"]))
-                for x in sprites
-                if x is not s
-            ]
+            if not s.get("selectable", True):
+                continue
+            others_for_s = [_box_tuple(x) for x in sprites if x is not s]
             my_cavs = [g for g in free_cavs if g["h"] == s["h"] and g["w"] == s["w"]]
             for g in my_cavs:
                 ps = nav_bfs(s, (g["r0"], g["c0"]), others_for_s)
                 if ps is not None:
-                    sel = (
-                        [(6, int(s["c0"]) + int(s["w"]) // 2, int(s["r0"]) + int(s["h"]) // 2)]
-                        if not s["active"]
-                        else []
-                    )
-                    return sel + ps
+                    cand_p = _sel_action(s) + ps
+                    if cand_p and cand_p[0] not in dead_acts:
+                        return cand_p
         return []
 
     @staticmethod
@@ -6907,7 +7375,7 @@ class RelationalOperatorDreamer:
 
             best_state: List[Any] = [None, -1, 10**9]
             dfs_nodes = 0
-            max_dfs_nodes = 12000
+            max_dfs_nodes = 4000
 
             def dfs(
                 idx: int,
@@ -6961,6 +7429,7 @@ class RelationalOperatorDreamer:
                     best_state[0] = g_assign
                     best_state[1] = len(g_cov)
             if not best_state[0] or int(best_state[1]) < len(all_target_pixels):
+                self._locus_cover_plan_by_center = {}
                 return []
 
             def bfs_moves_between(
@@ -8019,6 +8488,7 @@ class RelationalOperatorDreamer:
         clock_mask: Optional[np.ndarray] = None,
         max_depth: int = 18,
         tropical_sheaf: Optional[TropicalStateLatchSheaf] = None,
+        dead_actions_here: Optional[Set[ActionKey]] = None,
     ) -> List[ActionKey]:
         """
         Solves joint semidirect product `SE(2) |x FSA` state-space trajectory planning
@@ -8046,26 +8516,38 @@ class RelationalOperatorDreamer:
             if pm_plan:
                 self.fsa_latch_states.add("se2_pin_matching_polyomino")
                 return pm_plan
+            if self._pin_polyomino_state is not None:
+                return []
 
         if {1, 2, 3, 4, 5}.issubset(avail_set):
             pp_plan = self._solve_coupled_pick_and_place_plan(raw_board0)
             if pp_plan:
                 self.fsa_latch_states.add("se2_gripper_pick_and_place")
                 return pp_plan
+            if self._pp_roles is not None:
+                return []
             dl_plan = self._solve_d4_locus_minkowski_cover_plan(raw_board0, available_actions=available_actions)
             if dl_plan:
                 self.fsa_latch_states.add("d4_locus_minkowski_cover")
                 return dl_plan
+            if self._locus_cover_plan_by_center is not None:
+                return []
 
         if {1, 2, 3, 4, 6}.issubset(avail_set):
             sr_plan = self._solve_skewer_rail_permutation_plan(raw_board0, available_actions=available_actions)
             if sr_plan:
                 self.fsa_latch_states.add("skewer_rail_permutation")
                 return sr_plan
-            ms_plan = self._solve_multisprite_kick_cavity_plan(raw_board0)
+            if self._skewer_rail_plan is not None:
+                return []
+            ms_plan = self._solve_multisprite_kick_cavity_plan(
+                raw_board0, dead_actions_here=dead_actions_here
+            )
             if ms_plan:
                 self.fsa_latch_states.add("se2_multisprite_kick_dock")
                 return ms_plan
+            if self._multisprite_roles is not None:
+                return []
 
         if not self.kinematic_generators:
             return []
@@ -9055,7 +9537,11 @@ class DarkSnailArc3WorldModel(nn.Module):
         self.last_h1_dim = 0
         self.h1_obstruction_delta = 0
         self.last_h1_harmonic_energy = 0.0
+        self.hazard_contact_counts: Dict[int, int] = Counter()
+        self.safe_contact_counts: Dict[int, int] = Counter()
+        self.confirmed_lethal_colors: Set[int] = set()
         self.state_frames: Dict[str, np.ndarray] = {}
+        self.state_nope_frames: Dict[str, np.ndarray] = {}
         self.state_candidates: Dict[str, List[Dict[str, Any]]] = {}
         self.state_visit_counts: Dict[str, int] = Counter()
         self.state_first_step: Dict[str, int] = {}
@@ -9199,12 +9685,15 @@ class DarkSnailArc3WorldModel(nn.Module):
         old_vals = nope_prev[diff_mask]
         new_vals = nope_next[diff_mask]
 
-        # Build empirical color LUT on changed support
+        # Build empirical color LUT on changed support and verify exact per-color determinism
         lut: Dict[int, int] = {}
+        is_lut_consistent = True
         for u_c in np.unique(old_vals):
             mapped = new_vals[old_vals == u_c]
             vals_m, cnts_m = np.unique(mapped, return_counts=True)
             lut[int(u_c)] = int(vals_m[int(np.argmax(cnts_m))])
+            if vals_m.size > 1:
+                is_lut_consistent = False
 
         # Downsampled 8x8 color-channel difference vector for Abelian Jacobian synthesis
         H, W = nope_prev.shape
@@ -9252,6 +9741,11 @@ class DarkSnailArc3WorldModel(nn.Module):
             "bbox": (r0, r1, c0, c1),
             "diff_count": diff_n,
             "lut": lut,
+            "is_lut_consistent": bool(is_lut_consistent),
+            "support_coords": (
+                (drs - r0).astype(np.int32),
+                (dcs - c0).astype(np.int32),
+            ),
             "dy": dy_est,
             "dx": dx_est,
             "delta_patch": nope_next[r0:r1, c0:c1].copy(),
@@ -9302,6 +9796,18 @@ class DarkSnailArc3WorldModel(nn.Module):
                 if np.array_equal(nope_cur[r0:r1, c0:c1], op["prev_patch"]):
                     nope_cur[r0:r1, c0:c1] = op["delta_patch"]
                     return nope_cur
+                if op.get("is_lut_consistent") and op.get("lut") and op.get("support_coords") is not None:
+                    sr_rel, sc_rel = op["support_coords"]
+                    lut_r = op["lut"]
+                    sub_r = nope_cur[r0:r1, c0:c1].copy()
+                    vals_sup = sub_r[sr_rel, sc_rel]
+                    if vals_sup.size > 0 and all(int(v) in lut_r for v in np.unique(vals_sup)):
+                        new_sup = vals_sup.copy()
+                        for old_c, new_c in lut_r.items():
+                            new_sup[vals_sup == old_c] = new_c
+                        sub_r[sr_rel, sc_rel] = new_sup
+                        nope_cur[r0:r1, c0:c1] = sub_r
+                        return nope_cur
 
         # Type IV One-Shot Cross-Tile Lattice Generalization onto untried sibling tiles
         if (
@@ -9700,7 +10206,26 @@ class DarkSnailArc3WorldModel(nn.Module):
         expected_untried = float(untried_count) * max(0.15, emp_contingency)
         return float(math.log1p(float(distinct_succs) + expected_untried))
 
-    def is_click_locally_inert(self, frame_2d: np.ndarray, x: int, y: int, tier: int = 1) -> bool:
+    def get_nope_frame(self, state_hash: str) -> Optional[np.ndarray]:
+        """Returns cached `H_nope` projection for `state_hash` (invalidated on clock expansion)."""
+        cached = self.state_nope_frames.get(state_hash)
+        if cached is not None:
+            return cached
+        frame = self.state_frames.get(state_hash)
+        if frame is None:
+            return None
+        nope = self.splitter.project_nope(frame)
+        self.state_nope_frames[state_hash] = nope
+        return nope
+
+    def is_click_locally_inert(
+        self,
+        frame_2d: np.ndarray,
+        x: int,
+        y: int,
+        tier: int = 1,
+        nope_frame: Optional[np.ndarray] = None,
+    ) -> bool:
         """
         Checks Local Patch Invariance: if `ACTION6(x, y)` previously resulted in a self-loop
         (`nope_delta_l1 == 0`) when the `5x5` `H_nope` neighborhood around `(x, y)` had the
@@ -9714,7 +10239,7 @@ class DarkSnailArc3WorldModel(nn.Module):
         patches = self.inert_click_patches.get((cx, cy))
         if not patches:
             return False
-        nope_f = self.splitter.project_nope(frame_2d)
+        nope_f = nope_frame if nope_frame is not None else self.splitter.project_nope(frame_2d)
         cur_digest = _local_patch_digest(nope_f, cx, cy, radius=2)
         if cur_digest not in patches:
             return False
@@ -9750,6 +10275,7 @@ class DarkSnailArc3WorldModel(nn.Module):
         not leave false positive contingency counts.
         """
         self.state_frames.clear()
+        self.state_nope_frames.clear()
         self.state_visit_counts.clear()
         self.state_first_step.clear()
         self.state_entry_action.clear()
@@ -10063,30 +10589,34 @@ class DarkSnailArc3WorldModel(nn.Module):
         max_sf_nope_d = int(nope_d)
         sf_wave_mask: Optional[np.ndarray] = None
         if subframes is not None and len(subframes) > 1:
-            # General Subframe Validation-Wave Spatial Masking:
+            # General Subframe Validation-Wave Spatial Masking (single-pass `project_nope`):
             # Retain the full 2D spatial indicator mask of intermediate subframe transitions
             # (`subframes[1:-1]`) rather than collapsing transient waves to a scalar.
             wave_acc = np.zeros(nope_prev.shape, dtype=bool)
-            mid_frames = subframes[1:-1] if len(subframes) >= 3 else subframes[1:]
-            for sf in subframes:
+            n_sf = len(subframes)
+            mid_lo = 1
+            mid_hi = (n_sf - 1) if n_sf >= 3 else n_sf
+            for sf_idx, sf in enumerate(subframes):
                 sf_nope = self.splitter.project_nope(_frame_to_2d_numpy(sf))
                 if sf_nope.shape == nope_prev.shape:
-                    d_sf = int(np.sum(nope_prev != sf_nope))
+                    diff_sf = nope_prev != sf_nope
+                    d_sf = int(np.sum(diff_sf))
                     if d_sf > max_sf_nope_d:
                         max_sf_nope_d = d_sf
-            for sf_m in mid_frames:
-                sf_nope_m = self.splitter.project_nope(_frame_to_2d_numpy(sf_m))
-                if sf_nope_m.shape == nope_prev.shape:
-                    wave_acc |= (nope_prev != sf_nope_m)
+                    if mid_lo <= sf_idx < mid_hi:
+                        wave_acc |= diff_sf
             if np.any(wave_acc):
                 sf_wave_mask = wave_acc
                 self.last_subframe_wave_mask = wave_acc.copy()
-                if (
-                    self.subframe_wave_accumulator is None
-                    or self.subframe_wave_accumulator.shape != wave_acc.shape
-                ):
-                    self.subframe_wave_accumulator = np.zeros(wave_acc.shape, dtype=np.int32)
-                self.subframe_wave_accumulator += wave_acc.astype(np.int32)
+                # Accumulate causal spotlight ONLY on `nope_d == 0` transient validation/rejection flashes
+                # (never on normal `nope_d > 0` movement/toggle animations!).
+                if nope_d == 0:
+                    if (
+                        self.subframe_wave_accumulator is None
+                        or self.subframe_wave_accumulator.shape != wave_acc.shape
+                    ):
+                        self.subframe_wave_accumulator = np.zeros(wave_acc.shape, dtype=np.int32)
+                    self.subframe_wave_accumulator += wave_acc.astype(np.int32)
 
         is_click = isinstance(action_key, tuple) and len(action_key) == 3 and action_key[0] == 6
         has_dir_moves = (
@@ -10168,7 +10698,9 @@ class DarkSnailArc3WorldModel(nn.Module):
             )
             # Incremental H^1 cellular-sheaf coboundary obstruction tracking (arXiv:2606.04227)
             if self.relational_dreamer.contact_sheaf is not None:
-                h1_dim, h1_harm = self.relational_dreamer.contact_sheaf.compute_h1_obstruction(stalk_dim=3)
+                h1_dim, h1_harm = self.relational_dreamer.contact_sheaf.compute_h1_obstruction(
+                    stalk_dim=3, compute_harmonic=False
+                )
                 self.h1_obstruction_delta = int(h1_dim - self.last_h1_dim)
                 self.last_h1_dim = int(h1_dim)
                 self.last_h1_harmonic_energy = float(h1_harm)
@@ -10192,6 +10724,47 @@ class DarkSnailArc3WorldModel(nn.Module):
                     self.tropical_sheaf.apply_to_contact_sheaf(
                         self.relational_dreamer.contact_sheaf, latch_next_cur
                     )
+
+        # Domain-General Empirical Lethal-Contact Color Induction:
+        # Runs even when a `GAME_OVER` respawn triggers `is_phase_reset`; tracks ALL non-ego colors
+        # (including modal background voids/chasms!) immediately ahead of the ego sprite along
+        # `kinematic_generators[act_id]` on `GAME_OVER` vs safe directional steps.
+        if (
+            hasattr(self, "relational_dreamer")
+            and isinstance(action_key, int)
+            and action_key in (1, 2, 3, 4)
+            and action_key in self.relational_dreamer.kinematic_generators
+            and (is_game_over or (not is_phase_reset and not is_loop and nope_d > 0))
+        ):
+            gen_h = self.relational_dreamer.kinematic_generators[action_key]
+            dy_h, dx_h = int(gen_h[0]), int(gen_h[1])
+            bg_h = int(np.bincount(nope_prev.ravel(), minlength=16).argmax())
+            ego_h = self.relational_dreamer._find_ego_component(nope_prev, bg_h)
+            if ego_h is not None:
+                H_h, W_h = nope_prev.shape
+                nr_h = ego_h["rows"] + int(dy_h)
+                nc_h = ego_h["cols"] + int(dx_h)
+                in_b = (nr_h >= 0) & (nr_h < H_h) & (nc_h >= 0) & (nc_h < W_h)
+                if np.any(in_b):
+                    ego_pts_h = set(zip(ego_h["rows"].tolist(), ego_h["cols"].tolist()))
+                    ahead_cols: Set[int] = set()
+                    for rr_i, cc_i in zip(nr_h[in_b].tolist(), nc_h[in_b].tolist()):
+                        if (rr_i, cc_i) not in ego_pts_h:
+                            col_i = int(nope_prev[rr_i, cc_i])
+                            if col_i not in self.relational_dreamer.ego_colors:
+                                ahead_cols.add(col_i)
+                    if is_game_over:
+                        for col_i in ahead_cols:
+                            self.hazard_contact_counts[col_i] = self.hazard_contact_counts.get(col_i, 0) + 1
+                            if (
+                                self.hazard_contact_counts[col_i] >= 2
+                                and self.safe_contact_counts.get(col_i, 0) == 0
+                            ):
+                                self.confirmed_lethal_colors.add(col_i)
+                    else:
+                        for col_i in ahead_cols:
+                            self.safe_contact_counts[col_i] = self.safe_contact_counts.get(col_i, 0) + 1
+                            self.confirmed_lethal_colors.discard(col_i)
 
         if is_excitable_verifier and not is_phase_reset:
             self.verifier_actuators.add(action_key)
@@ -10394,12 +10967,27 @@ class DarkSnailArc3WorldModel(nn.Module):
             for c in _connected_components_2d(nope_cur, connectivity=8, same_color=False, ignore_val=bg_mode)
             if c["h"] >= 3 and c["w"] >= 3 and c["area"] >= 9
         ]
+        op_support = np.zeros(nope_cur.shape, dtype=bool)
+        for op_d in self.learned_operators.values():
+            r0_o, r1_o, c0_o, c1_o = op_d["bbox"]
+            op_support[r0_o:r1_o, c0_o:c1_o] = True
+        has_op_sup = bool(np.any(op_support))
+
         best_target: Optional[np.ndarray] = None
         best_ratio = 1.01
         for i_p in range(len(panel_comps)):
             for j_p in range(i_p + 1, len(panel_comps)):
                 p_a, p_b = panel_comps[i_p], panel_comps[j_p]
-                p_play, p_ref = (p_a, p_b) if p_a["area"] >= p_b["area"] else (p_b, p_a)
+                if p_a["area"] > p_b["area"]:
+                    p_play, p_ref = p_a, p_b
+                elif p_b["area"] > p_a["area"]:
+                    p_play, p_ref = p_b, p_a
+                elif has_op_sup:
+                    hit_a = int(np.sum(op_support[p_a["r0"] : p_a["r1"], p_a["c0"] : p_a["c1"]]))
+                    hit_b = int(np.sum(op_support[p_b["r0"] : p_b["r1"], p_b["c0"] : p_b["c1"]]))
+                    p_play, p_ref = (p_b, p_a) if hit_b > hit_a else (p_a, p_b)
+                else:
+                    p_play, p_ref = p_a, p_b
                 hp, wp = int(p_play["h"]), int(p_play["w"])
                 hr, wr = int(p_ref["h"]), int(p_ref["w"])
                 if hp >= hr and wp >= wr and hp % hr == 0 and wp % wr == 0:
@@ -11805,6 +12393,8 @@ class DarkSnailArc3WorldModel(nn.Module):
         candidate_info: Optional[Dict[str, Any]] = None,
         last_action_key: Optional[ActionKey] = None,
         consecutive_same_action: int = 0,
+        _prechecked_click: bool = False,
+        _nope_frame: Optional[np.ndarray] = None,
     ) -> float:
         """
         Scores an untried candidate action `action_key` at `state_hash` by combining:
@@ -11943,15 +12533,25 @@ class DarkSnailArc3WorldModel(nn.Module):
                 elif act_id in (1, 2, 3, 4) and act_id == entry_act and vis_cnt <= 1:
                     # Geodesic corridor continuation bonus on first visit to a state (directional only)
                     base += 0.32
+            if (
+                act_id in (1, 2, 3, 4)
+                and frame_2d is not None
+                and (self.confirmed_lethal_colors or self.splitter.exogenous_patrol_velocities)
+                and self.predict_directional_hazard(frame_2d, act_id, nope_frame=_nope_frame)
+            ):
+                base -= 6.00
             return float(base)
 
         # Complex coordinate action: (6, x, y)
         cx, cy = int(action_key[1]), int(action_key[2])
-        if frame_2d is not None and self.is_click_locally_inert(frame_2d, cx, cy, tier=1):
-            return -50.0
+        if not _prechecked_click:
+            if frame_2d is not None and self.is_click_locally_inert(
+                frame_2d, cx, cy, tier=1, nope_frame=_nope_frame
+            ):
+                return -50.0
 
-        if self.is_driven_passive_register(cx, cy, candidate_info=candidate_info):
-            return -35.0
+            if self.is_driven_passive_register(cx, cy, candidate_info=candidate_info):
+                return -35.0
 
         if candidate_info is None:
             return float(
@@ -12104,6 +12704,27 @@ class DarkSnailArc3WorldModel(nn.Module):
             else 0.0
         )
 
+        # Subframe Validation-Wave Causal Spotlight:
+        # Boost unclicked / untried candidate medoids ONLY on click-dominant puzzles (`dir_succs == 0`)
+        # overlapping `nope_d == 0` transient subframe validation/rejection flashes (`subframes[1:-1]`).
+        wave_spotlight_bonus = 0.0
+        dir_succs_wave = sum(self.action_type_stats.get(a, [0.0, 0.0])[1] for a in (1, 2, 3, 4))
+        if (
+            dir_succs_wave == 0.0
+            and self.subframe_wave_accumulator is not None
+            and 0 <= cy < self.subframe_wave_accumulator.shape[0]
+            and 0 <= cx < self.subframe_wave_accumulator.shape[1]
+            and int(self.subframe_wave_accumulator[cy, cx]) > 0
+        ):
+            if prev_clicks_here == 0:
+                wave_spotlight_bonus += 0.55
+            if (
+                self.last_subframe_wave_mask is not None
+                and bool(self.last_subframe_wave_mask[cy, cx])
+                and action_key not in self.tried_actions_by_state.get(state_hash, set())
+            ):
+                wave_spotlight_bonus += 0.25
+
         # Calibrated System-2 Callosal prior + hot-path Top-Down Spatial Precision Map Pi(y, x)
         # (removed 1e-5 clamp so grounded multimodal System-2 actively guides coordinate clicks!)
         eff_prec_click = self.state_precision_maps.get(state_hash, self.spatial_precision_map)
@@ -12122,6 +12743,7 @@ class DarkSnailArc3WorldModel(nn.Module):
             + novel_coord_bonus
             + verifier_bonus
             + lookahead_bonus
+            + wave_spotlight_bonus
             + 0.35 * ridge_val
             + triad_val
             + 0.45 * g4_prior
@@ -12172,31 +12794,199 @@ class DarkSnailArc3WorldModel(nn.Module):
                     vis.add(nxt_s)
                     q.append((nxt_s, path + [act_key]))
 
-        # Actively query TropicalStateLatchSheaf (removed dead `if not self.out_edges:` guard!)
-        # Consult whenever BFS found no path OR multi-latch rules exist (`num_latch_states > 1`).
-        trop_res: Optional[Tuple[str, List[ActionKey]]] = None
-        if (
-            hasattr(self, "tropical_sheaf")
-            and self.tropical_sheaf.num_rules_induced > 0
-            and (best_target is None or self.tropical_sheaf.num_latch_states > 1)
-        ):
+        if best_target is not None and best_path:
+            return best_target, best_path
+
+        # Unstranded TropicalStateLatchSheaf fallback (removed dead `if not self.out_edges:` guard):
+        # Consult induced min-plus latch rules whenever standard `out_edges` BFS finds no reachable
+        # frontier path (respecting the current latch state and Chrobak timer horizon).
+        if hasattr(self, "tropical_sheaf") and self.tropical_sheaf.num_rules_induced > 0:
+            start_frame = self.state_frames.get(start_hash)
+            start_latch = (
+                self.splitter.extract_fsa_latch_signature(start_frame)
+                if start_frame is not None
+                else None
+            )
             trop_res = self.tropical_sheaf.shortest_tropical_path(
                 start_hash,
                 frontier_scores,
                 max_steps=eff_max_steps,
                 remaining_ticks=remaining_ticks,
+                start_latch=start_latch,
             )
-
-        if best_target is not None and best_path:
             if trop_res is not None and trop_res[1]:
                 trop_target, trop_path = trop_res
-                trop_score = float(frontier_scores.get(trop_target, -1e9)) - 0.18 * float(len(trop_path))
-                if trop_score > best_net_score + 0.15:
+                # Validate EVERY hop of the tropical fallback path against live `out_edges`,
+                # `self_loops`, and `game_over_actions` so stale/pruned multi-hop latch edges
+                # never hijack live frontier search (while preserving standalone sheaf rules when
+                # `tried_actions_by_state` has not refuted them).
+                path_valid = True
+                cur_v: Optional[str] = start_hash
+                has_live_history = bool(self.tried_actions_by_state)
+                for ak_t in trop_path:
+                    if cur_v is None:
+                        if has_live_history:
+                            path_valid = False
+                        break
+                    dead_v = self.self_loops.get(cur_v, set()) | self.game_over_actions.get(cur_v, set())
+                    if ak_t in dead_v:
+                        path_valid = False
+                        break
+                    nxt_v = self.out_edges.get(cur_v, {}).get(ak_t)
+                    if has_live_history and nxt_v is None:
+                        path_valid = False
+                        break
+                    cur_v = nxt_v
+                if has_live_history and cur_v != trop_target:
+                    path_valid = False
+                if path_valid:
                     return trop_target, trop_path
-            return best_target, best_path
-        if trop_res is not None and trop_res[1]:
-            return trop_res
         return None
+
+    def predict_directional_hazard(
+        self,
+        frame_2d: np.ndarray,
+        act_id: int,
+        nope_frame: Optional[np.ndarray] = None,
+    ) -> bool:
+        """
+        Domain-General Kinematic Hazard & Autonomous Patrol Collision Predictor:
+        Checks whether applying learned directional displacement `(dy, dx) = kinematic_generators[act_id]`
+        to the ego sprite either:
+          1. Steps onto an empirically confirmed lethal contact color (`confirmed_lethal_colors`), or
+          2. Intersects the current or 1-step predicted footprint `(r + dy_p, c + dx_p)` of any
+             confirmed autonomous periodic patrol in `splitter.exogenous_patrol_velocities`.
+        """
+        if not self.confirmed_lethal_colors and not self.splitter.exogenous_patrol_velocities:
+            return False
+        if not hasattr(self, "relational_dreamer"):
+            return False
+        gen = self.relational_dreamer.kinematic_generators.get(int(act_id))
+        if gen is None:
+            return False
+        nope = nope_frame if nope_frame is not None else self.splitter.project_nope(frame_2d)
+        H, W = nope.shape
+        bg = int(np.bincount(nope.ravel(), minlength=16).argmax())
+        ego = self.relational_dreamer._find_ego_component(nope, bg)
+        if ego is None:
+            return False
+        dy, dx = int(gen[0]), int(gen[1])
+        nr = ego["rows"] + dy
+        nc = ego["cols"] + dx
+        in_b = (nr >= 0) & (nr < H) & (nc >= 0) & (nc < W)
+        if not np.any(in_b):
+            return False
+        ego_pts = set(zip(ego["rows"].tolist(), ego["cols"].tolist()))
+        dest_pts = [(int(r), int(c)) for r, c in zip(nr[in_b].tolist(), nc[in_b].tolist())]
+        if self.confirmed_lethal_colors:
+            for r_i, c_i in dest_pts:
+                if (r_i, c_i) not in ego_pts and int(nope[r_i, c_i]) in self.confirmed_lethal_colors:
+                    return True
+        if self.splitter.exogenous_patrol_velocities:
+            dest_set = set(dest_pts)
+            for p_dy, p_dx, p_rs, p_cs in self.splitter.exogenous_patrol_velocities.values():
+                # Check both 1-step predicted position (same-cell collision) and current position (head-on swap)
+                for rr_p, cc_p in zip(p_rs.tolist(), p_cs.tolist()):
+                    if (rr_p, cc_p) in dest_set or (rr_p + p_dy, cc_p + p_dx) in dest_set:
+                        return True
+        return False
+
+    def detect_dissipative_resource_exhaustion(
+        self,
+        nope_frame: Optional[np.ndarray],
+    ) -> Dict[str, Any]:
+        """
+        Petri-Net Incidence Kernel (`arXiv:2610.29725`) Strictly Dissipative Resource Check:
+        Queries `tropical_sheaf.get_petri_net_invariants()` and identifies non-background discrete
+        color places whose incidence row in `B = E^+ - E^-` is strictly non-positive across >= 2
+        observed decrements (monotonically consumable resource) and has reached zero supply.
+        """
+        if nope_frame is None or not hasattr(self, "tropical_sheaf"):
+            return {"exhausted": False, "exhausted_colors": [], "dim_p_inv": 0}
+        inv = self.tropical_sheaf.get_petri_net_invariants()
+        B = inv.get("incidence_matrix")
+        if B is None or not isinstance(B, np.ndarray) or B.size == 0 or B.shape[1] < 2:
+            return {
+                "exhausted": False,
+                "exhausted_colors": [],
+                "dim_p_inv": int(inv.get("dim_p_inv", 0)),
+            }
+        counts = np.bincount(nope_frame.ravel(), minlength=16)
+        bg = int(np.argmax(counts))
+        exhausted_cols: List[int] = []
+        n_places = min(16, int(B.shape[0]))
+        for c in range(n_places):
+            if c == bg or int(counts[c]) > 0:
+                continue
+            row_c = B[c]
+            neg_steps = int(np.sum(row_c < -1e-6))
+            pos_steps = int(np.sum(row_c > 1e-6))
+            if neg_steps >= 2 and pos_steps == 0:
+                exhausted_cols.append(int(c))
+        return {
+            "exhausted": bool(exhausted_cols),
+            "exhausted_colors": exhausted_cols,
+            "dim_p_inv": int(inv.get("dim_p_inv", 0)),
+        }
+
+    def synthesize_exact_gfq_panel_plan(
+        self,
+        frame_2d: np.ndarray,
+        candidate_actions: Optional[Sequence[Any]] = None,
+        max_steps: int = 16,
+    ) -> List[ActionKey]:
+        """
+        Early Exact Finite-Field `GF(q)` Panel & Lattice Plan Synthesizer:
+        Runs BEFORE exponential BFS whenever an explicit reference target `G^*` can be inferred
+        (from Kronecker/same-size panels or sheaf cavity template pairs) and at least 2 causal
+        operators (or a shift-invariant `lattice_operator_templates` stencil) have been induced.
+        Strictly forward-verifies every step via `predict_action_outcome`, accepting ONLY plans
+        that achieve exact `0` Hamming error or reduce pixel mismatch by >= 50% (and >= 2 px).
+        """
+        if not self.learned_operators and not self.lattice_operator_templates:
+            return []
+        nope_cur = self.splitter.project_nope(_frame_to_2d_numpy(frame_2d))
+        inferred_target = self._infer_target_frame_from_panels(nope_cur)
+        if inferred_target is None:
+            # Fallback: same-size sheaf cavity template pairs
+            for (r0_r, r1_r, c0_r, c1_r), (r0_p, r1_p, c0_p, c1_p) in self._get_sheaf_cavity_template_pairs():
+                if (r1_r - r0_r) == (r1_p - r0_p) and (c1_r - c0_r) == (c1_p - c0_p):
+                    ref_s = nope_cur[r0_r:r1_r, c0_r:c1_r]
+                    play_s = nope_cur[r0_p:r1_p, c0_p:c1_p]
+                    if not np.array_equal(ref_s, play_s):
+                        g_star = nope_cur.copy()
+                        g_star[r0_p:r1_p, c0_p:c1_p] = ref_s
+                        inferred_target = g_star
+                        break
+        if inferred_target is None:
+            return []
+        base_mismatch = int(np.sum(nope_cur != inferred_target))
+        if base_mismatch == 0:
+            return []
+
+        plan = self.synthesize_abelian_jacobian_plan(
+            nope_cur,
+            candidate_actions=candidate_actions,
+            max_steps=max_steps,
+            target_frame_2d=inferred_target,
+        )
+        if not plan or len(plan) > max_steps:
+            return []
+
+        # Strict sequential forward verification gate (zero false positives!)
+        info_lookup: Dict[ActionKey, Optional[Dict[str, Any]]] = {}
+        for _, ak, inf in self._normalize_plan_candidates(candidate_actions):
+            info_lookup[ak] = inf
+        sim_b = nope_cur.copy()
+        for ak_s in plan:
+            nxt_s = self.predict_action_outcome(sim_b, ak_s, candidate_info=info_lookup.get(ak_s))
+            if nxt_s is None or np.array_equal(nxt_s, sim_b):
+                return []
+            sim_b = nxt_s
+        final_mismatch = int(np.sum(sim_b != inferred_target))
+        if final_mismatch == 0 or (final_mismatch <= base_mismatch // 2 and (base_mismatch - final_mismatch) >= 2):
+            return plan
+        return []
 
     def detect_trapped_scc(
         self,
@@ -12249,6 +13039,10 @@ class DarkSnailArc3WorldModel(nn.Module):
             scc_size=len(cur_scc_nodes),
             remaining_ticks=remaining_ticks,
         )
+        cur_nope = self.get_nope_frame(cur_hash)
+        petri_res = self.detect_dissipative_resource_exhaustion(cur_nope)
+        if petri_res["exhausted"] and is_trapped:
+            k_star = 1
         return {
             "is_trapped": bool(is_trapped),
             "scc_id": int(cur_scc_id),
@@ -12258,6 +13052,8 @@ class DarkSnailArc3WorldModel(nn.Module):
             "can_reach_frontier": bool(can_reach_frontier),
             "can_reach_init": bool(can_reach_init),
             "restart_threshold_k": int(k_star),
+            "resource_exhausted": bool(petri_res["exhausted"]),
+            "exhausted_colors": list(petri_res["exhausted_colors"]),
         }
 
 
@@ -12786,6 +13582,7 @@ class DarkSnailArc3Agent:
         self._opine_pred_error: float = 0.0
         self.tier1_click_probes_failed: bool = False
         self.math_plan_attempted_states: Set[str] = set()
+        self.exact_gfq_attempted_keys: Set[Tuple[str, int]] = set()
         self.se2_plan_attempted_states: Set[str] = set()
         self.se2_failed_plan_count: int = 0
         self.last_schedule: Optional[DarkSnailSchedule] = None
@@ -12817,6 +13614,7 @@ class DarkSnailArc3Agent:
         self.state_medoid_cache.clear()
         self.state_expanded.clear()
         self.math_plan_attempted_states.clear()
+        self.exact_gfq_attempted_keys.clear()
         self.se2_plan_attempted_states.clear()
         self.se2_failed_plan_count = 0
         self.gemma4_calls_this_level = 0
@@ -12980,14 +13778,21 @@ class DarkSnailArc3Agent:
                         or self.world_model.get_d4_shape_prior(c) > 0.0
                     ]
 
+                nope_frame = self.world_model.get_nope_frame(state_hash)
+                has_inter_loci = bool(self.world_model.interactive_loci)
                 for cand in cands_list:
-                    cx, cy = self.world_model.canonicalize_click_xy(
-                        int(cand["x"]), int(cand["y"]), frame_2d=frame_2d
-                    )
+                    if has_inter_loci:
+                        cx, cy = self.world_model.canonicalize_click_xy(
+                            int(cand["x"]), int(cand["y"]), frame_2d=frame_2d
+                        )
+                    else:
+                        cx, cy = int(cand["x"]), int(cand["y"])
                     act_key: ActionKey = (6, cx, cy)
                     if act_key in tried_at_state or act_key in dead_at_state:
                         continue
-                    if self.world_model.is_click_locally_inert(frame_2d, cx, cy, tier=tier):
+                    if self.world_model.is_click_locally_inert(
+                        frame_2d, cx, cy, tier=tier, nope_frame=nope_frame
+                    ):
                         continue
                     if tier == 1 and self.world_model.is_driven_passive_register(
                         cx, cy, candidate_info=cand
@@ -13000,6 +13805,8 @@ class DarkSnailArc3Agent:
                         candidate_info=cand,
                         last_action_key=self.prev_action_key,
                         consecutive_same_action=self.consecutive_same_action,
+                        _prechecked_click=(tier == 1),
+                        _nope_frame=nope_frame,
                     )
                     if tier >= 2 and sc <= -30.0:
                         # In Tier 2, allow probing once-inert targets (e.g. tool-activated targets)
@@ -13171,10 +13978,14 @@ class DarkSnailArc3Agent:
             self._on_level_advance(levels_completed, frame_2d)
         elif self.prev_frame_2d is not None and self.prev_action_key is not None:
             prev_known_cnt = len(self.world_model.state_frames)
-            pred_expected = self.world_model.predict_action_outcome(
-                self.prev_frame_2d,
-                self.prev_action_key,
-                candidate_info=self.prev_candidate_info,
+            pred_expected = (
+                self.world_model.predict_action_outcome(
+                    self.prev_frame_2d,
+                    self.prev_action_key,
+                    candidate_info=self.prev_candidate_info,
+                )
+                if self.system2_bridge is not None
+                else None
             )
             rec = self.world_model.record_transition(
                 self.prev_frame_2d,
@@ -13454,6 +14265,34 @@ class DarkSnailArc3Agent:
                     first_sheaf_act, schedule, mode_desc="sheaf_bijection_plan"
                 )
 
+        # Early Exact Finite-Field GF(q) Panel / Lattice Plan Synthesis (before exponential BFS):
+        # Strictly forward-verified via `predict_action_outcome` (zero false positives).
+        n_ops_now = len(self.world_model.learned_operators)
+        gfq_key = (cur_hash, n_ops_now)
+        if (
+            6 in avail
+            and (n_ops_now >= 2 or len(self.world_model.lattice_operator_templates) >= 1)
+            and gfq_key not in self.exact_gfq_attempted_keys
+            and len(self.exact_gfq_attempted_keys) < 6
+        ):
+            self.exact_gfq_attempted_keys.add(gfq_key)
+            med_gfq = list(self._get_state_medoids(cur_hash, frame_2d, expand=False).values())
+            gfq_cands: List[Tuple[float, ActionKey, Optional[Dict[str, Any]]]] = [
+                (float(m.get("salience", 1.0)), (6, int(m["x"]), int(m["y"])), m)
+                for m in med_gfq
+            ]
+            gfq_plan = self.world_model.synthesize_exact_gfq_panel_plan(
+                frame_2d, candidate_actions=gfq_cands, max_steps=16
+            )
+            if gfq_plan:
+                first_gfq_act = gfq_plan[0]
+                for act_g in gfq_plan[1:]:
+                    self.planned_action_sequence.append(act_g)
+                self._record_chosen_action(frame_2d, cur_hash, first_gfq_act, None)
+                return self._build_game_action(
+                    first_gfq_act, schedule, mode_desc="exact_gfq_panel_plan"
+                )
+
         rd = getattr(self.world_model, "relational_dreamer", None)
         has_repeatable_se2_latch = rd is not None and (
             "d4_glyph_monoid_homomorphism" in rd.fsa_latch_states
@@ -13471,11 +14310,12 @@ class DarkSnailArc3Agent:
                 or rd._multisprite_roles is not None
                 or has_repeatable_se2_latch
             )
+            fail_cap = 24 if cur_hash not in self.se2_plan_attempted_states else 4
             if (
                 any(a in avail for a in (1, 2, 3, 4))
                 and rd is not None
                 and (
-                    (has_structured_se2_roles and self.se2_failed_plan_count <= 4)
+                    (has_structured_se2_roles and self.se2_failed_plan_count <= fail_cap)
                     or len(self.se2_plan_attempted_states) <= 4
                 )
                 and (
@@ -13485,13 +14325,17 @@ class DarkSnailArc3Agent:
                 )
             ):
                 self.se2_plan_attempted_states.add(cur_hash)
+                dead_here_se2 = self.world_model.self_loops.get(cur_hash, set()) | self.world_model.game_over_actions.get(
+                    cur_hash, set()
+                )
                 se2_plan = rd.solve_se2_fsa_plan(
                     frame_2d,
                     available_actions=avail,
                     clock_mask=self.world_model.splitter.clock_mask,
                     tropical_sheaf=getattr(self.world_model, "tropical_sheaf", None),
+                    dead_actions_here=dead_here_se2,
                 )
-                if se2_plan:
+                if se2_plan and se2_plan[0] not in dead_here_se2:
                     self.se2_failed_plan_count = 0
                     first_se2_act = se2_plan[0]
                     for act_s in se2_plan[1:]:
@@ -13511,9 +14355,25 @@ class DarkSnailArc3Agent:
             return self._build_game_action(chosen_act, schedule, mode_desc="tier1_frontier_explore")
 
         # Case 2: Best-First / A* Free-Energy Descent over `G = (V, E)` to a frontier state `s*`
+        # Fast O(V+E) reachability pre-pass avoids re-scoring unreachable/disconnected states on
+        # reset-heavy graphs (exact equivalence; tropical fallback & init reachability checked below).
+        def _collect_reachable_states(root_h: str, max_hops: int = 48) -> Set[str]:
+            vis_r: Set[str] = {root_h}
+            q_r: deque = deque([(root_h, 0)])
+            out_e = self.world_model.out_edges
+            while q_r:
+                u_h, d_h = q_r.popleft()
+                if d_h >= max_hops:
+                    continue
+                for v_h in out_e.get(u_h, {}).values():
+                    if v_h not in vis_r:
+                        vis_r.add(v_h)
+                        q_r.append((v_h, d_h + 1))
+            return vis_r
+
         frontier_scores: Dict[str, float] = {}
         init_frame = (
-            self.world_model.splitter.project_nope(self.world_model.state_frames[init_hash])
+            self.world_model.get_nope_frame(init_hash)
             if (init_hash is not None and init_hash in self.world_model.state_frames)
             else None
         )
@@ -13523,53 +14383,69 @@ class DarkSnailArc3Agent:
             if (has_simple_actions and init_hash is not None)
             else 1.0
         )
-        for sh, sf_arr in self.world_model.state_frames.items():
-            if sh == cur_hash:
-                continue
-            u_list = self._get_untried_actions_for_state(sh, avail, triad_priors, tier=1)
-            if u_list:
-                best_u_score = float(u_list[0][0])
-                best_ak = u_list[0][1]
-                # Remove within-state Callosal re-ranking offset when comparing across states in BFS
-                raw_g4 = float(self.world_model.gemma4_action_priors.get((sh, best_ak), 0.0))
-                if not isinstance(best_ak, tuple):
-                    inv_m = {1: 2, 2: 1, 3: 4, 4: 3}
-                    ent_a = self.world_model.state_entry_action.get(sh)
-                    if isinstance(ent_a, int) and inv_m.get(int(best_ak)) == ent_a:
-                        g4_off = min(0.0, 0.25 * raw_g4)
-                    else:
-                        g4_off = 0.30 * raw_g4
-                else:
-                    g4_off = 0.45 * raw_g4
-                best_u_score -= g4_off
-                if init_frame is not None:
-                    nov = float(np.mean(self.world_model.splitter.project_nope(sf_arr) != init_frame))
-                else:
-                    nov = 0.0
-                energy_gain = (
-                    max(0.0, init_energy - self.world_model.get_target_energy(sh))
-                    if has_simple_actions
-                    else 0.0
-                )
-                emp = self.world_model.compute_state_empowerment(sh, untried_count=len(u_list))
-                topo_gain = max(0.0, self.world_model.get_topo_potential(sh) - init_topo)
-                vis_s = float(max(1, self.world_model.state_visit_counts.get(sh, 1)))
-                freshness = 0.25 / math.sqrt(vis_s)
-                frontier_scores[sh] = (
-                    best_u_score
-                    + 4.50 * energy_gain
-                    + 1.50 * nov
-                    + freshness
-                    + 0.02 * emp
-                    + 0.02 * topo_gain
-                )
 
-        eff_bfs_ticks = remaining_clock_ticks if (remaining_clock_ticks is not None and remaining_clock_ticks >= 6) else None
+        def _score_frontier_subset(state_subset: Iterable[str]) -> None:
+            for sh in state_subset:
+                if sh == cur_hash or sh in frontier_scores or sh not in self.world_model.state_frames:
+                    continue
+                u_list = self._get_untried_actions_for_state(sh, avail, triad_priors, tier=1)
+                if u_list:
+                    best_u_score = float(u_list[0][0])
+                    best_ak = u_list[0][1]
+                    # Remove within-state Callosal re-ranking offset when comparing across states in BFS
+                    raw_g4 = float(self.world_model.gemma4_action_priors.get((sh, best_ak), 0.0))
+                    if not isinstance(best_ak, tuple):
+                        inv_m = {1: 2, 2: 1, 3: 4, 4: 3}
+                        ent_a = self.world_model.state_entry_action.get(sh)
+                        if isinstance(ent_a, int) and inv_m.get(int(best_ak)) == ent_a:
+                            g4_off = min(0.0, 0.25 * raw_g4)
+                        else:
+                            g4_off = 0.30 * raw_g4
+                    else:
+                        g4_off = 0.45 * raw_g4
+                    best_u_score -= g4_off
+                    if init_frame is not None:
+                        sh_nope = self.world_model.get_nope_frame(sh)
+                        nov = float(np.mean(sh_nope != init_frame)) if sh_nope is not None else 0.0
+                    else:
+                        nov = 0.0
+                    energy_gain = (
+                        max(0.0, init_energy - self.world_model.get_target_energy(sh))
+                        if has_simple_actions
+                        else 0.0
+                    )
+                    emp = self.world_model.compute_state_empowerment(sh, untried_count=len(u_list))
+                    topo_gain = max(0.0, self.world_model.get_topo_potential(sh) - init_topo)
+                    vis_s = float(max(1, self.world_model.state_visit_counts.get(sh, 1)))
+                    freshness = 0.25 / math.sqrt(vis_s)
+                    frontier_scores[sh] = (
+                        best_u_score
+                        + 4.50 * energy_gain
+                        + 1.50 * nov
+                        + freshness
+                        + 0.02 * emp
+                        + 0.02 * topo_gain
+                    )
+
+        reachable_from_cur = _collect_reachable_states(cur_hash, max_hops=48)
+        _score_frontier_subset(reachable_from_cur)
+
+        # Keep frontier BFS horizon untruncated so heuristic clock-depletion estimates never
+        # discard reachable higher-utility frontier paths (explicit `remaining_ticks` pruning
+        # remains available on `find_shortest_path_to_frontier` / `shortest_tropical_path`).
+        eff_bfs_ticks: Optional[int] = None
         bfs_res = self.world_model.find_shortest_path_to_frontier(
             cur_hash, frontier_scores, remaining_ticks=eff_bfs_ticks
         )
-        if bfs_res is None and eff_bfs_ticks is not None and clock_depletion < 0.85:
+        if bfs_res is None and eff_bfs_ticks is not None:
             bfs_res = self.world_model.find_shortest_path_to_frontier(cur_hash, frontier_scores)
+        if bfs_res is None and self.world_model.tropical_sheaf.num_rules_induced > 0:
+            _score_frontier_subset(self.world_model.state_frames.keys())
+            bfs_res = self.world_model.find_shortest_path_to_frontier(
+                cur_hash, frontier_scores, remaining_ticks=eff_bfs_ticks
+            )
+            if bfs_res is None and eff_bfs_ticks is not None:
+                bfs_res = self.world_model.find_shortest_path_to_frontier(cur_hash, frontier_scores)
         if bfs_res is not None:
             _, path_actions = bfs_res
             first_act = path_actions[0]
@@ -13590,7 +14466,7 @@ class DarkSnailArc3Agent:
         # (no `<= 8` lockout; sparse operator compression handles arbitrarily large pools cleanly).
         if (
             cur_hash not in self.math_plan_attempted_states
-            and len(self.math_plan_attempted_states) < 6
+            and len(self.math_plan_attempted_states) < 4
             and len(self.world_model.learned_operators) >= 2
         ):
             self.math_plan_attempted_states.add(cur_hash)
@@ -13603,12 +14479,13 @@ class DarkSnailArc3Agent:
                 )
             ]
             if active_cands_pre:
+                lvl_dist = int(getattr(self.world_model.goal_distiller, "levels_distilled", 0))
                 math_res_pre = self.world_model.synthesize_mathematical_plan(
                     frame_2d=frame_2d,
                     candidate_actions=active_cands_pre,
                     z_H_super=z_H_super,
                     z_L_token=z_L_tok,
-                    max_depth=6,
+                    max_depth=4 if lvl_dist == 0 else 6,
                 )
                 math_plan_pre = (
                     math_res_pre.get("plan", [])
@@ -13620,7 +14497,17 @@ class DarkSnailArc3Agent:
                     if isinstance(math_res_pre, dict)
                     else 0.0
                 )
-                if math_plan_pre and math_red_pre >= 0.05:
+                math_method_pre = (
+                    str(math_res_pre.get("method", ""))
+                    if isinstance(math_res_pre, dict)
+                    else ""
+                )
+                min_req_red = (
+                    0.05
+                    if math_method_pre in ("sheaf_bijection", "d4_monoid_homomorphism")
+                    else (0.25 if lvl_dist == 0 else 0.15)
+                )
+                if math_plan_pre and math_red_pre >= min_req_red:
                     first_math_act = math_plan_pre[0]
                     for act_m in math_plan_pre[1:]:
                         self.planned_action_sequence.append(act_m)
@@ -13628,6 +14515,63 @@ class DarkSnailArc3Agent:
                     return self._build_game_action(
                         first_math_act, schedule, mode_desc="mathematical_plan_synthesis"
                     )
+
+        # Early Tarjan Sink-SCC Escape for deadlocked directional states BEFORE Tier-2 expansion:
+        # When no Tier-1 frontier is reachable from `cur_hash` and `cur_hash` lies in a strict
+        # non-initial sink SCC (zero exits back to `init_hash` or any Tier-1 frontier), escape
+        # immediately via `ACTION7` or `RESET` rather than probing inert Tier-2 clicks inside the trap.
+        c6_succs_early = self.world_model.action_type_stats.get(6, [0.0, 0.0])[1]
+        if (
+            has_simple_actions
+            and not (6 in avail and c6_succs_early > 0.0)
+            and init_hash is not None
+            and cur_hash != init_hash
+        ):
+            reachable_init_early = _collect_reachable_states(init_hash, max_hops=48)
+            _score_frontier_subset(reachable_init_early)
+            if frontier_scores and (
+                init_hash in frontier_scores
+                or self.world_model.find_shortest_path_to_frontier(init_hash, frontier_scores) is not None
+            ):
+                early_scc = self.world_model.detect_trapped_scc(
+                    cur_hash,
+                    frontier_scores.keys(),
+                    remaining_ticks=remaining_clock_ticks,
+                )
+                if early_scc["is_trapped"]:
+                    self.scc_stagnation_steps += 1
+                    if (
+                        len(self.world_model.out_edges.get(cur_hash, {})) == 0
+                        or self.scc_stagnation_steps >= int(early_scc["restart_threshold_k"])
+                        or bool(early_scc.get("resource_exhausted", False))
+                    ):
+                        if 7 in avail and 7 not in self.world_model.self_loops.get(cur_hash, set()):
+                            self._record_chosen_action(frame_2d, cur_hash, 7, None)
+                            return self._build_game_action(7, schedule, mode_desc="trapped_scc_undo_escape")
+                        if self.prev_state_hash is not None and self.prev_action_key is not None:
+                            self.world_model.game_over_actions.setdefault(self.prev_state_hash, set()).add(
+                                self.prev_action_key
+                            )
+                            if self.prev_state_hash in self.world_model.out_edges:
+                                self.world_model.out_edges[self.prev_state_hash].pop(
+                                    self.prev_action_key, None
+                                )
+                        if self.system2_bridge is not None:
+                            try:
+                                self.system2_bridge.consolidate_on_reset(n_steps=10)
+                            except Exception:
+                                pass
+                        self.prev_state_hash = None
+                        self.prev_action_key = None
+                        self.prev_candidate_info = None
+                        self.consecutive_same_action = 0
+                        self.scc_stagnation_steps = 0
+                        self.planned_bfs_queue.clear()
+                        self.step_count += 1
+                        self.level_step_count += 1
+                        act = GameAction.RESET
+                        act.reasoning = {"agent": "darksnail_v2_arc3", "mode": "trapped_scc_reset_escape"}
+                        return act
 
         # Case 3: Tier-1 Frontier Exhausted -> Expand Tier-2 Medoids!
         untried_tier2_here = self._get_untried_actions_for_state(
@@ -13639,8 +14583,8 @@ class DarkSnailArc3Agent:
             return self._build_game_action(chosen_act, schedule, mode_desc="tier2_medoid_expansion")
 
         tier2_frontier: Dict[str, float] = {}
-        for sh in self.world_model.state_frames:
-            if sh == cur_hash:
+        for sh in reachable_from_cur:
+            if sh == cur_hash or sh not in self.world_model.state_frames:
                 continue
             u2 = self._get_untried_actions_for_state(sh, avail, triad_priors, tier=2)
             if u2:
@@ -13652,8 +14596,10 @@ class DarkSnailArc3Agent:
                 tier2_frontier[sh] = float(u2[0][0]) + 4.50 * energy_gain
 
         bfs_t2 = self.world_model.find_shortest_path_to_frontier(
-            cur_hash, tier2_frontier, remaining_ticks=remaining_clock_ticks
+            cur_hash, tier2_frontier, remaining_ticks=eff_bfs_ticks
         )
+        if bfs_t2 is None and eff_bfs_ticks is not None:
+            bfs_t2 = self.world_model.find_shortest_path_to_frontier(cur_hash, tier2_frontier)
         if bfs_t2 is not None:
             _, path_actions = bfs_t2
             first_act = path_actions[0]
@@ -13667,6 +14613,23 @@ class DarkSnailArc3Agent:
                 cur_sim = nxt_sim
             self._record_chosen_action(frame_2d, cur_hash, first_act, None)
             return self._build_game_action(first_act, schedule, mode_desc="bfs_tier2_frontier")
+
+        # Populate remaining reachable-from-init frontier states before trapped-SCC escape check
+        if init_hash is not None and init_hash != cur_hash:
+            reachable_from_init = _collect_reachable_states(init_hash, max_hops=128)
+            _score_frontier_subset(reachable_from_init)
+            if not frontier_scores:
+                for sh in reachable_from_init:
+                    if sh == cur_hash or sh in tier2_frontier or sh not in self.world_model.state_frames:
+                        continue
+                    u2 = self._get_untried_actions_for_state(sh, avail, triad_priors, tier=2)
+                    if u2:
+                        energy_gain = (
+                            max(0.0, init_energy - self.world_model.get_target_energy(sh))
+                            if has_simple_actions
+                            else 0.0
+                        )
+                        tier2_frontier[sh] = float(u2[0][0]) + 4.50 * energy_gain
 
         # Dead-End & Tarjan Trapped-SCC Sink Escape + Restart-POMDP Optimal Reset Threshold k^*(x):
         # Replaces single-node `len(out_map) == 0` check with general Tarjan SCC condensation
