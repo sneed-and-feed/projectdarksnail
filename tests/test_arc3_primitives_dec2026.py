@@ -592,3 +592,145 @@ def test_stage2_hazard_induction_overlapping_gfq_wave_spotlight_and_petri_exhaus
     exh = wm_p.detect_dissipative_resource_exhaustion(gp2)
     assert exh["exhausted"] is True
     assert 7 in exh["exhausted_colors"]
+
+
+def test_phase3_elastic_anvil_locus_deformation_and_minkowski_recolor() -> None:
+    """
+    Purely synthetic verification of Phase-3 Elastic Anvil Locus Deformation & Config-Space BFS:
+      1. Synthetic hollow square (`13x13`, semi-perimeter 26) + `5x5` anvil pad (`fill=0.80`) +
+         `5x5` recolor palette box + `19x7` target receptors -> elastic config-space BFS produces
+         a non-empty multi-step deformation + recolor trajectory.
+      2. Synthetic symmetric `+` cross (`25x25`) + `8x8` hollow anvil pad + asymmetric `+` cross
+         receptors -> broadside elastic bar-pinning law synthesizes a non-empty push sequence.
+    """
+    from darksnail.arc3 import RelationalOperatorDreamer
+
+    def _draw_target_3x3(grid: np.ndarray, tr: int, tc: int, frame_col: int, inner_col: int) -> None:
+        grid[tr - 1 : tr + 2, tc - 1 : tc + 2] = frame_col
+        grid[tr, tc] = inner_col
+
+    # 1. Synthetic hollow square (13x13) -> deformed hollow rect (19x7) + palette recolor
+    g1 = np.zeros((64, 64), dtype=np.int32)
+    # 5x5 recolor palette box (border=2, inner=11) at r=5..9, c=5..9
+    g1[5:10, 5:10] = 2
+    g1[6:9, 6:9] = 11
+    # 5x5 diamond-cutout anvil pad (col=1, area=20, fill=0.80) at r=55..59, c=34..38
+    g1[55:60, 34:39] = 1
+    g1[57, 36] = 0
+    g1[56, 36] = 0
+    g1[58, 36] = 0
+    g1[57, 35] = 0
+    g1[57, 37] = 0
+    # 4 corner 3x3 target receptors for 19x7 (col=11) at (39,9),(39,15),(57,9),(57,15)
+    for tr, tc in ((39, 9), (39, 15), (57, 9), (57, 15)):
+        _draw_target_3x3(g1, tr, tc, frame_col=3, inner_col=11)
+    # 13x13 hollow square (col=10) at r=39..51, c=48..60 with 1-px active marker at (45, 54)
+    g1[39:52, 48] = 10
+    g1[39:52, 60] = 10
+    g1[39, 48:61] = 10
+    g1[51, 48:61] = 10
+    g1[45, 54] = 15
+
+    dreamer1 = RelationalOperatorDreamer()
+    plan1 = dreamer1._solve_d4_locus_minkowski_cover_plan(g1, available_actions=[1, 2, 3, 4, 5])
+    assert len(plan1) >= 2
+    assert all(a in (1, 2, 3, 4, 5) for a in plan1)
+
+    # 2. Synthetic symmetric `+` cross (25x25) -> asymmetric `+` targets via broadside anvil pinning
+    g2 = np.zeros((64, 64), dtype=np.int32)
+    # 8x8 hollow anvil pad (col=1) at r=28..35, c=28..35
+    g2[28:36, 28:36] = 1
+    g2[30:34, 30:34] = 0
+    # Asymmetric `+` targets (col=9): hub (9, 12), need_up=3, need_dn=18, need_lt=3, need_rt=18
+    for tr, tc in ((6, 12), (9, 9), (9, 30), (27, 12)):
+        _draw_target_3x3(g2, tr, tc, frame_col=3, inner_col=9)
+    # 25x25 symmetric `+` cross (col=9) centered at (15, 45)
+    g2[3:28, 45] = 9
+    g2[15, 33:58] = 9
+    g2[15, 45] = 15
+
+    dreamer2 = RelationalOperatorDreamer()
+    plan2 = dreamer2._solve_d4_locus_minkowski_cover_plan(g2, available_actions=[1, 2, 3, 4, 5])
+    assert len(plan2) >= 2
+    assert all(a in (1, 2, 3, 4, 5) for a in plan2)
+
+
+def test_phase3_d4_click_orbit_phase_safe_patrol_and_pure_cpu_opine_tcirl() -> None:
+    """
+    Purely synthetic verification of Phase-3 Batch-2 domain-general primitives:
+      1. Local Neighborhood Groupoid `D_4` 5x5 click-orbit quotient (`compute_d4_local_patch_orbit`)
+         is strictly invariant across all 8 dihedral symmetries and separates non-isomorphic patches.
+      2. Time-Expanded `(H_nope, t mod P)` `predict_stay_hazard` detects imminent patrol impact at
+         ego's current cell and clears when patrol moves away.
+      3. Pure-CPU `OPINE` (`opine_mixed_pairs`) + `TCIRL` (`tcirl_latch_register`, `tcirl_splits`)
+         detect mixed local-patch outcomes and exact non-Markovian state aliasing.
+    """
+    # 1. D_4 5x5 local-patch click-orbit invariance
+    base_patch = np.array(
+        [
+            [0, 0, 4, 0, 0],
+            [0, 4, 7, 0, 0],
+            [0, 0, 9, 4, 0],
+            [0, 0, 0, 0, 0],
+            [0, 0, 0, 0, 0],
+        ],
+        dtype=np.int32,
+    )
+    orbits = set()
+    cur_p = base_patch.copy()
+    for _ in range(4):
+        for variant in (cur_p, np.fliplr(cur_p)):
+            board = np.zeros((20, 20), dtype=np.int32)
+            board[5:10, 5:10] = variant
+            orbits.add(DarkSnailArc3WorldModel.compute_d4_local_patch_orbit(board, 7, 7, radius=2))
+        cur_p = np.rot90(cur_p)
+    assert len(orbits) == 1
+
+    diff_board = np.zeros((20, 20), dtype=np.int32)
+    diff_board[5:10, 5:10] = base_patch
+    diff_board[7, 7] = 12  # Non-isomorphic center color
+    orb_diff = DarkSnailArc3WorldModel.compute_d4_local_patch_orbit(diff_board, 7, 7, radius=2)
+    assert orb_diff not in orbits
+
+    # 2. Time-expanded exogenous-phase patrol `predict_stay_hazard`
+    wm = DarkSnailArc3WorldModel()
+    gp = np.zeros((20, 20), dtype=np.int32)
+    gp[8:10, 8:10] = 14  # Ego sprite
+    wm.splitter.initialize_level(gp)
+    wm.relational_dreamer.ego_colors.add(14)
+    # Patrol moving right (+2 cols) from cols 6..7 -> hits ego at cols 8..9 on t+1!
+    wm.splitter.exogenous_patrol_velocities[9] = (
+        0,
+        2,
+        np.array([8, 8, 9, 9], dtype=np.int32),
+        np.array([6, 7, 6, 7], dtype=np.int32),
+    )
+    assert wm.predict_stay_hazard(gp) is True
+    # Reverse velocity (-2 cols, moving away) -> staying put is safe!
+    wm.splitter.exogenous_patrol_velocities[9] = (
+        0,
+        -2,
+        np.array([8, 8, 9, 9], dtype=np.int32),
+        np.array([6, 7, 6, 7], dtype=np.int32),
+    )
+    assert wm.predict_stay_hazard(gp) is False
+
+    # 3. Pure-CPU OPINE local-patch outcome variance & TCIRL non-Markovian hidden-latch splitting
+    wm_ot = DarkSnailArc3WorldModel()
+    s_base = np.zeros((16, 16), dtype=np.int32)
+    s_base[6:9, 6:9] = 5  # Identical 5x5 local patch around (7, 7)
+    s_out1 = s_base.copy()
+    s_out1[6:9, 6:9] = 9  # Outcome 1
+    s_out2 = s_base.copy()
+    s_out2[6:9, 6:9] = 12  # Outcome 2 (different next state from identical (s_base, click)!)
+    wm_ot.splitter.initialize_level(s_base)
+    wm_ot.record_transition(s_base, s_out1, action_key=(6, 7, 7))
+    diag1 = wm_ot.get_opine_tcirl_diagnostics()
+    assert diag1["opine_mixed_pairs"] == 0
+    assert diag1["tcirl_splits"] == 0
+
+    wm_ot.record_transition(s_base, s_out2, action_key=(6, 7, 7))
+    diag2 = wm_ot.get_opine_tcirl_diagnostics()
+    assert diag2["opine_mixed_pairs"] >= 1
+    assert diag2["tcirl_splits"] >= 1
+    assert diag2["tcirl_latch_register"] == 1
