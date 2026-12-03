@@ -68,6 +68,19 @@ QASPER_PROMPT = (
     '"unanswerable". Do not provide any explanation.\n\nQuestion: {input}\n\nAnswer:'
 )
 
+# Concise deduplicated LongBench extractive prompt ("legacy_clean"):
+# Preserves the exact concise extractive phrasing of legacy QASPER_PROMPT while removing ONLY
+# the duplicate pre-article "unanswerable" instruction block before `Article: {context}`.
+QASPER_PROMPT_LEGACY_CLEAN = (
+    "You are given a scientific article and a question. Answer the question as concisely "
+    "as you can, using a single phrase or sentence if possible. Do not provide any "
+    "explanation.\n\nArticle: {context}\n\n Answer the question based on the above article "
+    "as concisely as you can, using a single phrase or sentence if possible. If the "
+    "question cannot be answered based on the information in the article, write "
+    '"unanswerable". If the question is a yes/no question, answer "yes", "no", or '
+    '"unanswerable". Do not provide any explanation.\n\nQuestion: {input}\n\nAnswer:'
+)
+
 # AbstentionOPSD-style deduplicated symmetric prompt (arXiv:2611.36016):
 # Eliminates the double-warned "unanswerable" over-abstention bias in legacy QASPER_PROMPT
 # while preserving exact technical terms and AllenAI markup (BIBREF/TABREF) in concise answers.
@@ -250,23 +263,96 @@ def compute_binary_auroc(scores: Sequence[float] | torch.Tensor, labels: Sequenc
     return float(wins / float(len(pos) * len(neg)))
 
 
+class _DualFromStateDict:
+    """Descriptor allowing `.from_state_dict(sd)` on both the class and an existing instance."""
+
+    def __get__(self, instance: Optional["WagnerAnswerabilityProbe"], owner: type) -> Any:
+        if instance is None:
+            def _cls_load(state_dict: Dict[str, Any]) -> "WagnerAnswerabilityProbe":
+                obj = owner()
+                obj.load_state_dict(state_dict)
+                return obj
+
+            return _cls_load
+
+        def _inst_load(state_dict: Dict[str, Any]) -> "WagnerAnswerabilityProbe":
+            instance.load_state_dict(state_dict)
+            return instance
+
+        return _inst_load
+
+
 class WagnerAnswerabilityProbe:
     """
     Lightweight Two-Axis Layer-29 Linear Answerability Probe (Wagner, arXiv:2607.08456).
 
-    Predicts context answerability `p(answerable | h_{-1}^{(29)})` directly from the last
-    prompt token's mid-layer hidden state (already cached on `model._darksnail_last_prompt_hidden`
-    by `attach_gemma4_beltrami_hook`), decoupling context-answerability abstention from output
-    token entropy. 100% self-contained PyTorch implementation (no sklearn dependency).
+    Axis 1 (`Context Answerability`): Predicts `p(answerable | h_{-1}^{(29)})` directly from
+    the last prompt token's mid-layer hidden state (cached on `model._darksnail_last_prompt_hidden`
+    by `attach_gemma4_beltrami_hook`), with automatic false-abstention-constrained threshold
+    calibration (`max_false_abstention_rate = 0.03`) under class imbalance.
+
+    Axis 2 (`Generation Epistemic Uncertainty`): Combines Axis-1 context answerability with
+    span confidence (`answer_confidence`) and lexical hedging markers (`generated_text`) so
+    high-confidence concrete extractive spans are never clobbered in the borderline zone
+    `[0.5 * active_threshold, active_threshold)`.
     """
 
-    def __init__(self, hidden_dim: Optional[int] = None, l2_reg: float = 1.0):
+    _HEDGING_MARKERS: Tuple[str, ...] = (
+        "unanswerable",
+        "cannot be answered",
+        "can't be answered",
+        "cannot answer",
+        "unable to answer",
+        "cannot determine",
+        "cannot be determined",
+        "not mentioned",
+        "not provided",
+        "not specified",
+        "not stated",
+        "not given",
+        "not clear",
+        "unclear",
+        "no information",
+        "insufficient information",
+        "not enough information",
+        "does not mention",
+        "does not state",
+        "does not specify",
+        "does not provide",
+        "doesn't mention",
+        "the article does not",
+        "the paper does not",
+        "i am not sure",
+        "i'm not sure",
+        "not sure",
+        "possibly",
+        "perhaps",
+        "maybe",
+        "might be",
+        "could be",
+        "it seems",
+        "appears to be",
+        "probably",
+        "uncertain whether",
+        "hard to say",
+        "no direct evidence",
+    )
+
+    def __init__(
+        self,
+        hidden_dim: Optional[int] = None,
+        l2_reg: float = 1.0,
+        max_false_abstention_rate: float = 0.03,
+    ):
         self.hidden_dim: Optional[int] = int(hidden_dim) if hidden_dim is not None else None
         self.l2_reg: float = float(l2_reg)
+        self.max_false_abstention_rate: float = float(max_false_abstention_rate)
         self.mean: Optional[torch.Tensor] = None
         self.std: Optional[torch.Tensor] = None
         self.weight: Optional[torch.Tensor] = None
         self.bias: float = 0.0
+        self.calibrated_threshold: float = 0.5
+        self.train_false_abstention_rate: Optional[float] = None
         self.is_fitted: bool = False
 
     @staticmethod
@@ -277,6 +363,135 @@ class WagnerAnswerabilityProbe:
             t = t.unsqueeze(0)
         return t
 
+    @staticmethod
+    def _fit_linear_params(
+        X: torch.Tensor,
+        y: torch.Tensor,
+        *,
+        reg: float,
+        lr: float,
+        steps: int,
+        balance_classes: bool = True,
+        norm_denom: Optional[float] = None,
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, float, float]:
+        N, D = X.shape
+        mean = X.mean(dim=0, keepdim=True)
+        std = X.std(dim=0, keepdim=True, correction=0).clamp(min=1e-6)
+        Xn = (X - mean) / std
+
+        n_pos = float((y >= 0.5).sum().item())
+        n_neg = float((y < 0.5).sum().item())
+        if balance_classes and n_pos > 0.0 and n_neg > 0.0:
+            w_pos = float(N) / (2.0 * n_pos)
+            w_neg = float(N) / (2.0 * n_neg)
+            sample_w = torch.where(y >= 0.5, w_pos, w_neg)
+        else:
+            sample_w = torch.ones_like(y)
+
+        eff_denom = float(N if norm_denom is None else norm_denom)
+        lr_w = float(lr) / math.sqrt(max(1.0, float(D) / 64.0))
+        with torch.enable_grad():
+            w = torch.zeros(D, dtype=torch.float32, requires_grad=True)
+            b = torch.zeros(1, dtype=torch.float32, requires_grad=True)
+            opt = torch.optim.Adam(
+                [{"params": [w], "lr": lr_w}, {"params": [b], "lr": float(lr)}]
+            )
+
+            final_loss = 0.0
+            for _ in range(max(1, int(steps))):
+                opt.zero_grad()
+                logits = torch.matmul(Xn, w) + b
+                bce_vec = torch.nn.functional.binary_cross_entropy_with_logits(
+                    logits, y, reduction="none"
+                )
+                bce = (bce_vec * sample_w).mean()
+                loss = bce + (0.5 * float(reg) / max(1.0, eff_denom)) * (w * w).sum()
+                loss.backward()
+                opt.step()
+                final_loss = float(loss.detach().item())
+
+        return mean.detach(), std.detach(), w.detach().clone(), float(b.detach().item()), final_loss
+
+    @staticmethod
+    def _calibrate_abstention_threshold(
+        probs_cal: torch.Tensor,
+        probs_in: torch.Tensor,
+        y: torch.Tensor,
+        max_false_abstention_rate: float = 0.03,
+    ) -> float:
+        """Sweeps candidate thresholds maximizing `0.5 * F1_abstain + 0.5 * Youden_J` subject to `FA_rate <= max_false_abstention_rate`."""
+        alpha = max(0.0, min(1.0, float(max_false_abstention_rate)))
+        pos_mask = y >= 0.5
+        neg_mask = y < 0.5
+        n_pos = int(pos_mask.sum().item())
+        n_neg = int(neg_mask.sum().item())
+        if n_pos == 0:
+            return min(0.999, float(probs_in.max().item()) + 0.01)
+        if n_neg == 0:
+            return 0.0
+
+        vals = sorted(
+            {float(v) for v in probs_cal.tolist()} | {float(v) for v in probs_in.tolist()}
+        )
+        cands: List[float] = [0.5 * vals[0]]
+        for i in range(len(vals) - 1):
+            cands.append(0.55 * vals[i] + 0.45 * vals[i + 1])
+        cands.append(min(0.9999, 0.5 * (vals[-1] + 1.0)))
+
+        def _sweep(use_conformal_margin: bool) -> Tuple[float, float, float]:
+            best_t = cands[0]
+            best_score = -1e9
+            best_rec = 0.0
+            for t in cands:
+                fp_in = int(((probs_in < t) & pos_mask).sum().item())
+                fa_in = fp_in / float(n_pos)
+                if fa_in > alpha + 1e-12:
+                    continue
+
+                fp_cal = int(((probs_cal < t) & pos_mask).sum().item())
+                fa_cal_emp = fp_cal / float(n_pos)
+                if use_conformal_margin and n_pos >= 20 and alpha > 0.0:
+                    fa_cal_check = (fp_cal + 0.5) / (float(n_pos) + 1.0)
+                else:
+                    fa_cal_check = fa_cal_emp
+                if fa_cal_check > alpha + 1e-12:
+                    continue
+
+                tp_cal = int(((probs_cal < t) & neg_mask).sum().item())
+                fn_cal = n_neg - tp_cal
+                rec_cal = tp_cal / float(n_neg)
+                denom_f1 = 2 * tp_cal + fp_cal + fn_cal
+                f1_cal = (2.0 * tp_cal / float(denom_f1)) if denom_f1 > 0 else 0.0
+                youden_j = rec_cal - fa_cal_emp
+                score = 0.5 * f1_cal + 0.5 * youden_j
+                if score > best_score + 1e-12:
+                    best_score = score
+                    best_t = t
+                    best_rec = rec_cal
+            return best_t, best_score, best_rec
+
+        t_conf, _, rec_conf = _sweep(use_conformal_margin=True)
+        t_emp, _, rec_emp = _sweep(use_conformal_margin=False)
+        chosen_t = t_emp if (rec_conf < 0.50 and (rec_emp - rec_conf) >= 0.25) else t_conf
+
+        # Center inside the maximal class-separating margin `(u_max, a_min)` preserving `(TP, FP)`
+        cap_neg = [
+            float(v)
+            for v in (probs_cal[neg_mask].tolist() + probs_in[neg_mask].tolist())
+            if float(v) < chosen_t
+        ]
+        kept_pos = [
+            float(v)
+            for v in (probs_cal[pos_mask].tolist() + probs_in[pos_mask].tolist())
+            if float(v) >= chosen_t
+        ]
+        if cap_neg and kept_pos:
+            u_max = max(cap_neg)
+            a_min = min(kept_pos)
+            if u_max < a_min:
+                chosen_t = 0.55 * u_max + 0.45 * a_min
+        return float(max(1e-6, min(1.0 - 1e-6, chosen_t)))
+
     def fit(
         self,
         hidden_states: Any,
@@ -285,8 +500,11 @@ class WagnerAnswerabilityProbe:
         l2_reg: Optional[float] = None,
         lr: float = 0.25,
         steps: int = 250,
+        max_false_abstention_rate: Optional[float] = None,
+        balance_classes: bool = True,
+        calibration_cv_folds: int = 5,
     ) -> Dict[str, float]:
-        """Fits ridge-regularized logistic linear probe on `(N, D)` hidden states and binary labels (`1=answerable, 0=unanswerable`)."""
+        """Fits ridge-regularized logistic linear probe and auto-calibrates `self.calibrated_threshold`."""
         X = self._to_2d_float(hidden_states)
         y = (
             labels.detach().cpu().float().reshape(-1)
@@ -299,34 +517,86 @@ class WagnerAnswerabilityProbe:
 
         self.hidden_dim = D
         reg = float(self.l2_reg if l2_reg is None else l2_reg)
-        self.mean = X.mean(dim=0, keepdim=True)
-        self.std = X.std(dim=0, keepdim=True, correction=0).clamp(min=1e-6)
-        Xn = (X - self.mean) / self.std
+        alpha = float(
+            self.max_false_abstention_rate
+            if max_false_abstention_rate is None
+            else max_false_abstention_rate
+        )
+        self.max_false_abstention_rate = alpha
 
-        w = torch.zeros(D, dtype=torch.float32, requires_grad=True)
-        b = torch.zeros(1, dtype=torch.float32, requires_grad=True)
-        opt = torch.optim.Adam([w, b], lr=float(lr))
-
-        final_loss = 0.0
-        for _ in range(max(1, int(steps))):
-            opt.zero_grad()
-            logits = torch.matmul(Xn, w) + b
-            bce = torch.nn.functional.binary_cross_entropy_with_logits(logits, y)
-            loss = bce + (0.5 * reg / float(N)) * (w * w).sum()
-            loss.backward()
-            opt.step()
-            final_loss = float(loss.detach().item())
-
-        self.weight = w.detach().clone()
-        self.bias = float(b.detach().item())
+        mean, std, weight, bias, final_loss = self._fit_linear_params(
+            X,
+            y,
+            reg=reg,
+            lr=float(lr),
+            steps=int(steps),
+            balance_classes=bool(balance_classes),
+            norm_denom=float(N),
+        )
+        self.mean = mean
+        self.std = std
+        self.weight = weight
+        self.bias = bias
         self.is_fitted = True
 
         with torch.no_grad():
-            probs = self.predict_proba(X)
-            preds = (probs >= 0.5).float()
+            probs_in = self.predict_proba(X)
+            pos_idx = torch.where(y >= 0.5)[0]
+            neg_idx = torch.where(y < 0.5)[0]
+            k_folds = min(int(calibration_cv_folds), int(pos_idx.numel()), int(neg_idx.numel()))
+            if k_folds >= 3:
+                probs_oof = torch.empty_like(probs_in)
+                oof_steps = min(max(60, int(steps)), 150)
+                for k in range(k_folds):
+                    val_mask = torch.zeros(N, dtype=torch.bool)
+                    val_mask[pos_idx[k::k_folds]] = True
+                    val_mask[neg_idx[k::k_folds]] = True
+                    tr_mask = ~val_mask
+                    mk, sk, wk, bk, _ = self._fit_linear_params(
+                        X[tr_mask],
+                        y[tr_mask],
+                        reg=reg,
+                        lr=float(lr),
+                        steps=oof_steps,
+                        balance_classes=bool(balance_classes),
+                        norm_denom=float(N),
+                    )
+                    logits_val = torch.matmul((X[val_mask] - mk) / sk, wk) + bk
+                    probs_oof[val_mask] = torch.sigmoid(logits_val)
+            else:
+                probs_oof = probs_in
+
+            self.calibrated_threshold = self._calibrate_abstention_threshold(
+                probs_oof, probs_in, y, max_false_abstention_rate=alpha
+            )
+
+            pos_mask = y >= 0.5
+            neg_mask = y < 0.5
+            n_pos = max(1, int(pos_mask.sum().item()))
+            n_neg = max(1, int(neg_mask.sum().item()))
+            abstain_in = probs_in < self.calibrated_threshold
+            fp_in = int((abstain_in & pos_mask).sum().item())
+            tp_in = int((abstain_in & neg_mask).sum().item())
+            fn_in = int(neg_mask.sum().item()) - tp_in
+            train_fa_rate = float(fp_in / float(n_pos)) if int(pos_mask.sum().item()) > 0 else 0.0
+            train_abs_rec = float(tp_in / float(n_neg)) if int(neg_mask.sum().item()) > 0 else 0.0
+            denom_f1 = 2 * tp_in + fp_in + fn_in
+            train_abs_f1 = float(2.0 * tp_in / float(denom_f1)) if denom_f1 > 0 else 0.0
+            self.train_false_abstention_rate = train_fa_rate
+
+            preds = (probs_in >= self.calibrated_threshold).float()
             acc = float((preds == y).float().mean().item())
-            auroc = compute_binary_auroc(probs, y)
-        return {"train_loss": final_loss, "train_accuracy": acc, "train_auroc": auroc}
+            auroc = compute_binary_auroc(probs_in, y)
+
+        return {
+            "train_loss": final_loss,
+            "train_accuracy": acc,
+            "train_auroc": auroc,
+            "calibrated_threshold": float(self.calibrated_threshold),
+            "train_false_abstention_rate": train_fa_rate,
+            "train_abstention_recall": train_abs_rec,
+            "train_abstention_f1": train_abs_f1,
+        }
 
     def predict_logits(self, hidden_states: Any) -> torch.Tensor:
         if not self.is_fitted or self.weight is None or self.mean is None or self.std is None:
@@ -336,12 +606,154 @@ class WagnerAnswerabilityProbe:
         return torch.matmul(Xn, self.weight) + self.bias
 
     def predict_proba(self, hidden_states: Any) -> torch.Tensor:
-        """Returns calibrated `p(answerable | h_{-1}^{(29)})` in `(0, 1)`."""
+        """Returns `p(answerable | h_{-1}^{(29)})` in `(0, 1)`."""
         return torch.sigmoid(self.predict_logits(hidden_states))
 
-    def should_abstain(self, hidden_states: Any, threshold: float = 0.5) -> torch.Tensor:
-        """Returns boolean tensor: `True` when `p(answerable) < threshold`."""
-        return self.predict_proba(hidden_states) < float(threshold)
+    @classmethod
+    def is_hedged_generation(cls, text: str) -> bool:
+        """Returns `True` when `text` is empty, already abstaining, or contains epistemic hedging markers."""
+        cleaned = strip_thinking_trace(str(text)).strip()
+        if not cleaned:
+            return True
+        first_line = cleaned.lstrip("\n").split("\n")[0].strip()
+        norm = normalize_answer(first_line)
+        if norm in {"", "unanswerable", "none", "unknown", "n a", "na"}:
+            return True
+        low = first_line.lower()
+        return any(marker in low for marker in cls._HEDGING_MARKERS)
+
+    def should_abstain(
+        self,
+        hidden_states: Any,
+        threshold: Optional[float] = None,
+        generated_text: Optional[str | Sequence[str]] = None,
+        answer_confidence: Optional[float | Sequence[float] | torch.Tensor] = None,
+        two_axis_gate: bool = True,
+        *,
+        high_confidence_floor: float = 0.75,
+        strong_override_factor: float = 0.5,
+    ) -> torch.Tensor:
+        """
+        Two-Axis abstention gate (`arXiv:2607.08456`).
+
+        - When `threshold is None`, uses `self.calibrated_threshold`.
+        - When `two_axis_gate=True` and `generated_text` or `answer_confidence` is supplied,
+          preserves concrete, high-confidence extractive spans (`answer_confidence >= 0.75`
+          and non-hedging `generated_text`) unless `p_answerable < 0.5 * active_threshold`,
+          while abstaining whenever `p_answerable < active_threshold` and Axis 2 shows low
+          confidence or hedging markers.
+        """
+        probs = self.predict_proba(hidden_states)
+        active_threshold = (
+            float(self.calibrated_threshold) if threshold is None else float(threshold)
+        )
+        axis1_abstain = probs < active_threshold
+        if not two_axis_gate or (generated_text is None and answer_confidence is None):
+            return axis1_abstain
+
+        batch_n = int(probs.numel())
+        strong_abstain = probs < (float(strong_override_factor) * active_threshold)
+
+        # Resolve per-item hedging indicator (`False` when generated_text is omitted)
+        if generated_text is None:
+            hedged_mask = torch.zeros(batch_n, dtype=torch.bool)
+        elif isinstance(generated_text, str):
+            hedged_mask = torch.full(
+                (batch_n,), self.is_hedged_generation(generated_text), dtype=torch.bool
+            )
+        else:
+            texts = list(generated_text)
+            if len(texts) != batch_n:
+                raise ValueError(
+                    f"generated_text length {len(texts)} does not match batch size {batch_n}"
+                )
+            hedged_mask = torch.tensor(
+                [self.is_hedged_generation(t) for t in texts], dtype=torch.bool
+            )
+
+        # Resolve per-item high-confidence indicator (`True` when omitted and span is concrete)
+        if answer_confidence is None:
+            high_conf_mask = torch.ones(batch_n, dtype=torch.bool)
+        elif isinstance(answer_confidence, (int, float)):
+            high_conf_mask = torch.full(
+                (batch_n,), float(answer_confidence) >= float(high_confidence_floor), dtype=torch.bool
+            )
+        else:
+            conf_t = (
+                answer_confidence.detach().cpu().float().reshape(-1)
+                if isinstance(answer_confidence, torch.Tensor)
+                else torch.as_tensor(answer_confidence, dtype=torch.float32).reshape(-1)
+            )
+            if int(conf_t.numel()) == 1 and batch_n > 1:
+                conf_t = conf_t.expand(batch_n)
+            if int(conf_t.numel()) != batch_n:
+                raise ValueError(
+                    f"answer_confidence length {int(conf_t.numel())} does not match batch size {batch_n}"
+                )
+            high_conf_mask = conf_t >= float(high_confidence_floor)
+
+        confident_concrete_span = high_conf_mask & (~hedged_mask)
+        axis2_uncertain = ~confident_concrete_span
+        return strong_abstain | (axis1_abstain & axis2_uncertain)
+
+    def to_state_dict(self) -> Dict[str, Any]:
+        """Serializes fitted probe parameters and calibrated threshold into a `torch.save(..., weights_only=True)`-safe dict."""
+        return {
+            "hidden_dim": self.hidden_dim,
+            "l2_reg": float(self.l2_reg),
+            "max_false_abstention_rate": float(self.max_false_abstention_rate),
+            "mean": self.mean.detach().cpu().clone() if isinstance(self.mean, torch.Tensor) else None,
+            "std": self.std.detach().cpu().clone() if isinstance(self.std, torch.Tensor) else None,
+            "weight": self.weight.detach().cpu().clone() if isinstance(self.weight, torch.Tensor) else None,
+            "bias": float(self.bias),
+            "calibrated_threshold": float(self.calibrated_threshold),
+            "train_false_abstention_rate": (
+                float(self.train_false_abstention_rate)
+                if self.train_false_abstention_rate is not None
+                else None
+            ),
+            "is_fitted": bool(self.is_fitted),
+        }
+
+    def state_dict(self) -> Dict[str, Any]:
+        return self.to_state_dict()
+
+    def load_state_dict(self, state_dict: Dict[str, Any]) -> "WagnerAnswerabilityProbe":
+        hd = state_dict.get("hidden_dim")
+        self.hidden_dim = int(hd) if hd is not None else None
+        self.l2_reg = float(state_dict.get("l2_reg", 1.0))
+        self.max_false_abstention_rate = float(state_dict.get("max_false_abstention_rate", 0.03))
+        mean_raw = state_dict.get("mean")
+        std_raw = state_dict.get("std")
+        weight_raw = state_dict.get("weight")
+        self.mean = (
+            torch.as_tensor(mean_raw, dtype=torch.float32).detach().cpu().clone()
+            if mean_raw is not None
+            else None
+        )
+        self.std = (
+            torch.as_tensor(std_raw, dtype=torch.float32).detach().cpu().clone()
+            if std_raw is not None
+            else None
+        )
+        self.weight = (
+            torch.as_tensor(weight_raw, dtype=torch.float32).detach().cpu().clone()
+            if weight_raw is not None
+            else None
+        )
+        self.bias = float(state_dict.get("bias", 0.0))
+        self.calibrated_threshold = float(state_dict.get("calibrated_threshold", 0.5))
+        tfa = state_dict.get("train_false_abstention_rate")
+        self.train_false_abstention_rate = float(tfa) if tfa is not None else None
+        self.is_fitted = bool(
+            state_dict.get(
+                "is_fitted",
+                self.weight is not None and self.mean is not None and self.std is not None,
+            )
+        )
+        return self
+
+    from_state_dict = _DualFromStateDict()
 
     @staticmethod
     def extract_model_hidden(model: nn.Module) -> Optional[torch.Tensor]:
@@ -393,14 +805,21 @@ def build_qasper_prompt_ids(
         tokenizer: HuggingFace-compatible tokenizer.
         sample: QASPER dict with `"context"` and `"input"`.
         max_ctx: Maximum total prompt tokens (default `16384` full-context; pass `6000` for legacy ablation).
-        prompt_style: `"symmetric"` (`QASPER_PROMPT_V2`, AbstentionOPSD deduplicated) or `"legacy"` (`QASPER_PROMPT`).
+        prompt_style: `"symmetric"` (`QASPER_PROMPT_V2`), `"legacy"` (`QASPER_PROMPT`), or `"legacy_clean"` (`QASPER_PROMPT_LEGACY_CLEAN`).
         enable_thinking: Whether to pass `enable_thinking=True` to `tokenizer.apply_chat_template`.
     Returns:
         `(input_ids, truncated)` where `input_ids` has shape `(1, S)` with `S <= max_ctx`.
     """
-    if prompt_style not in ("symmetric", "legacy"):
-        raise ValueError(f"Unknown prompt_style={prompt_style!r}; expected 'symmetric' or 'legacy'.")
-    template = QASPER_PROMPT_V2 if prompt_style == "symmetric" else QASPER_PROMPT
+    prompt_templates = {
+        "symmetric": QASPER_PROMPT_V2,
+        "legacy": QASPER_PROMPT,
+        "legacy_clean": QASPER_PROMPT_LEGACY_CLEAN,
+    }
+    if prompt_style not in prompt_templates:
+        raise ValueError(
+            f"Unknown prompt_style={prompt_style!r}; expected 'symmetric', 'legacy', or 'legacy_clean'."
+        )
+    template = prompt_templates[prompt_style]
 
     context_raw = str(sample.get("context", ""))
     question_raw = str(sample.get("input", ""))
@@ -862,6 +1281,71 @@ def evaluate_banal_niah_comparison(
     return summary
 
 
+def _extract_answer_span_confidence(
+    tokenizer: Any,
+    gen_ids: torch.Tensor,
+    step_scores: Any,
+) -> Optional[float]:
+    """Computes geometric-mean token probability `exp(mean_logprob)` over generated answer tokens."""
+    if not step_scores or gen_ids.numel() == 0:
+        return None
+    n_steps = min(int(gen_ids.numel()), len(step_scores))
+    if n_steps <= 0:
+        return None
+
+    ans_start = 0
+    had_channel_close = False
+    had_think_close = False
+    try:
+        prefix_txt = ""
+        for idx_t in range(n_steps):
+            tok_txt = tokenizer.decode(gen_ids[idx_t : idx_t + 1], skip_special_tokens=False)
+            prefix_txt += tok_txt
+            now_channel = "<channel|>" in prefix_txt
+            now_think = "</think>" in prefix_txt
+            if (now_channel and not had_channel_close) or (now_think and not had_think_close):
+                ans_start = idx_t + 1
+            had_channel_close = now_channel
+            had_think_close = now_think
+    except Exception:
+        ans_start = 0
+
+    eos_raw = getattr(tokenizer, "eos_token_id", None)
+    eos_set = (
+        {int(x) for x in eos_raw}
+        if isinstance(eos_raw, (list, tuple, set))
+        else ({int(eos_raw)} if isinstance(eos_raw, int) else set())
+    )
+    pad_raw = getattr(tokenizer, "pad_token_id", None)
+    if isinstance(pad_raw, int):
+        eos_set.add(int(pad_raw))
+
+    log_probs: List[float] = []
+    seen_non_ws = False
+    for idx_t in range(ans_start, n_steps):
+        tok_id = int(gen_ids[idx_t].item())
+        if tok_id in eos_set:
+            break
+        try:
+            piece = tokenizer.decode(gen_ids[idx_t : idx_t + 1], skip_special_tokens=False)
+        except Exception:
+            piece = ""
+        if piece in ("<turn|>", "<|turn>", "<eos>", "<|eot_id|>"):
+            break
+        if "\n" in piece and seen_non_ws:
+            break
+        if piece.strip():
+            seen_non_ws = True
+        sc = step_scores[idx_t]
+        if isinstance(sc, torch.Tensor) and sc.numel() > tok_id:
+            lp = float(torch.log_softmax(sc.reshape(-1, sc.shape[-1])[0].float(), dim=-1)[tok_id].item())
+            log_probs.append(lp)
+
+    if not log_probs:
+        return None
+    return float(math.exp(max(-20.0, sum(log_probs) / float(len(log_probs)))))
+
+
 @torch.no_grad()
 def evaluate_qasper_comparison(
     model: nn.Module,
@@ -882,16 +1366,29 @@ def evaluate_qasper_comparison(
     enable_thinking: bool = False,
     thinking_max_new_tokens: int = 320,
     answerability_probe: Optional[WagnerAnswerabilityProbe] = None,
-    abstention_threshold: float = 0.5,
+    abstention_threshold: Optional[float] = None,
+    two_axis_abstention: bool = True,
 ) -> Dict[str, Any]:
     """Compare `dense`, `window@r`, `v4_triad@r` (`routed@r`), and `darksnail@r` on LongBench QASPER.
 
     Supports full-context `max_ctx=16384` (with `max_ctx=6000` explicit legacy ablation mode),
-    `prompt_style="symmetric"` (`QASPER_PROMPT_V2`) vs `"legacy"` (`QASPER_PROMPT`),
+    `prompt_style` in `("symmetric", "legacy", "legacy_clean")`,
     `enable_thinking=True` (auto-raising `max_new_tokens` to `>= thinking_max_new_tokens`, default `320`),
-    and optional `WagnerAnswerabilityProbe` Layer-29 linear abstention gating.
+    and optional auto-calibrated Two-Axis `WagnerAnswerabilityProbe` Layer-29 abstention gating
+    (`abstention_threshold=None` uses `answerability_probe.calibrated_threshold`).
     """
-    from tqdm import tqdm
+    try:
+        from tqdm import tqdm
+    except ImportError:
+        class _FallbackTqdm:
+            def __call__(self, iterable, **kwargs):
+                return iterable
+
+            @staticmethod
+            def write(msg: str) -> None:
+                print(msg)
+
+        tqdm = _FallbackTqdm()
 
     if torch.cuda.is_available():
         torch.backends.cuda.matmul.allow_tf32 = True
@@ -1038,13 +1535,39 @@ def evaluate_qasper_comparison(
                 if stop_criteria_cls is not None:
                     cls_stop, cls_list = stop_criteria_cls
                     gen_kwargs["stopping_criteria"] = cls_list([cls_stop(tokenizer, prompt_len)])
-                out = model.generate(**gen_kwargs)
-                decoded = tokenizer.decode(out[0, prompt_len:], skip_special_tokens=True).strip()
-                del out
+                use_probe_scores = bool(
+                    answerability_probe is not None and answerability_probe.is_fitted and two_axis_abstention
+                )
+                if use_probe_scores:
+                    try:
+                        out = model.generate(
+                            **gen_kwargs, return_dict_in_generate=True, output_scores=True
+                        )
+                    except TypeError:
+                        out = model.generate(**gen_kwargs)
+                else:
+                    out = model.generate(**gen_kwargs)
+
+                seq_out = out.sequences if hasattr(out, "sequences") else out
+                gen_slice = seq_out[0, prompt_len:]
+                decoded = tokenizer.decode(gen_slice, skip_special_tokens=True).strip()
+                ans_conf: Optional[float] = None
+                if use_probe_scores and hasattr(out, "scores") and out.scores is not None:
+                    ans_conf = _extract_answer_span_confidence(tokenizer, gen_slice, out.scores)
+                del out, seq_out
+
                 # Optional Wagner Two-Axis Layer-29 linear answerability probe override
                 if answerability_probe is not None and answerability_probe.is_fitted:
                     h_last = WagnerAnswerabilityProbe.extract_model_hidden(model)
-                    if h_last is not None and bool(answerability_probe.should_abstain(h_last, threshold=abstention_threshold).item()):
+                    if h_last is not None and bool(
+                        answerability_probe.should_abstain(
+                            h_last,
+                            threshold=abstention_threshold,
+                            generated_text=decoded,
+                            answer_confidence=ans_conf,
+                            two_axis_gate=two_axis_abstention,
+                        ).item()
+                    ):
                         decoded = "unanswerable"
                 if hasattr(model, "_surgical_route_cache") and isinstance(model._surgical_route_cache, dict):
                     model._surgical_route_cache.clear()

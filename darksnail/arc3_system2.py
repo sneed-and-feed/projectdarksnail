@@ -82,6 +82,11 @@ SUBGOAL_ARCHETYPE_LABELS: Tuple[str, ...] = (
     "[G4] latch_dock",
 )
 
+VALID_SYSTEM2_POLICIES: Tuple[str, str] = (
+    "retrodiction_compiler",
+    "prior_injection",
+)
+
 ActionKey = Union[int, Tuple[int, int, int]]
 
 
@@ -174,16 +179,26 @@ class System2DeliberationResult:
     z_H_modulated: Optional[torch.Tensor] = None
     stiefel_orthogonality_error: float = 0.0
     diagnostics: Dict[str, Any] = field(default_factory=dict)
+    system2_policy: str = "prior_injection"
+    verified_action_vetoes: Dict[Any, str] = field(default_factory=dict)
+    verified_action_bonuses: Dict[Any, float] = field(default_factory=dict)
+    subgoal_weights_verified: bool = False
+    spatial_map_verified: bool = False
 
     def to_legacy_dict(self) -> Dict[str, Any]:
         """Compatibility adapter for telemetry loggers expecting legacy dict fields."""
         return {
             "called": bool(self.called),
             "wake_reason": str(self.wake_reason),
+            "system2_policy": str(self.system2_policy),
             "pathway_a_injected": bool(self.pathway_a_injected),
             "gram_resonance_computed": bool(self.gram_resonance_computed),
             "pathway_b_priors": len(self.action_priors),
+            "verified_action_vetoes": dict(self.verified_action_vetoes),
+            "verified_action_bonuses": dict(self.verified_action_bonuses),
             "subgoal_weights": self.subgoal_weights.astype(np.float32).tolist(),
+            "subgoal_weights_verified": bool(self.subgoal_weights_verified),
+            "spatial_map_verified": bool(self.spatial_map_verified),
             "vision_margin": float(self.vision_margin),
             "verified_rules_count": len(self.verified_rules),
             "rejected_rules_count": len(self.rejected_rules),
@@ -474,6 +489,7 @@ def build_measured_guessed_briefing(
     invariants: Mapping[str, Any] | Sequence[Any],
     candidate_actions: Sequence[Any],
     max_tokens: int = 380,
+    extended_dsl: bool = False,
 ) -> str:
     """
     Constructs a compact (< 400-token) SARBLOH Measured-Guessed Relational Briefing
@@ -570,11 +586,19 @@ def build_measured_guessed_briefing(
             cand_lines.append(f"[{idx_k}] {_format_action_key(cand)}")
 
     subgoal_block = " ".join(SUBGOAL_ARCHETYPE_LABELS)
-    dsl_cue = (
-        "DSL: @fluent(color=c,op=conserved|delta_pos|delta_neg) "
-        "@latch_guard(action=a,require_color=c,op=gt,value=0,effect=change|noop) "
-        "@subgoal(x,y,c,w) @spatial_focus(y0,x0,y1,x1,w)"
-    )
+    if extended_dsl:
+        dsl_cue = (
+            "DSL: @fluent(color=c,op=conserved|delta_pos|delta_neg) "
+            "@latch_guard(action=a,require_color=c,op=gt,value=0,effect=change|noop|reset) "
+            "@hazard_zone(y0,x0,y1,x1,action=a) @operator_delta(action=a,dy=0,dx=1,color=c) "
+            "@subgoal_match(x=x,y=y,color=c,w=1)"
+        )
+    else:
+        dsl_cue = (
+            "DSL: @fluent(color=c,op=conserved|delta_pos|delta_neg) "
+            "@latch_guard(action=a,require_color=c,op=gt,value=0,effect=change|noop) "
+            "@subgoal(x,y,c,w) @spatial_focus(y0,x0,y1,x1,w)"
+        )
 
     sections: List[str] = [header]
     if obj_strs:
@@ -766,8 +790,15 @@ def should_wake_system2(
 # ---------------------------------------------------------------------------
 
 _DSL_PATTERN = re.compile(
-    r"@(fluent|latch_guard|subgoal|spatial_focus)\s*\(([^()\n]{1,240})\)",
+    r"@(fluent|latch_guard|hazard_zone|operator_delta|subgoal_match|subgoal|spatial_focus)\s*\(((?:\([^()\n]*\)|[^()\n]){1,280})\)",
     flags=re.IGNORECASE,
+)
+
+_ACTION6_CALL_RE = re.compile(
+    r"^[Aa]?6\s*\(\s*(-?\d+)\s*,\s*(-?\d+)\s*\)$"
+)
+_ACTION_TUPLE_RE = re.compile(
+    r"^\(\s*6\s*,\s*(-?\d+)\s*,\s*(-?\d+)\s*\)$"
 )
 
 
@@ -780,6 +811,9 @@ def _parse_scalar_token(raw: str) -> Any:
         return True
     if low == "false":
         return False
+    m6 = _ACTION6_CALL_RE.match(s) or _ACTION_TUPLE_RE.match(s)
+    if m6 is not None:
+        return (6, int(m6.group(1)), int(m6.group(2)))
     try:
         if "." not in s and "e" not in low:
             return int(s)
@@ -788,10 +822,31 @@ def _parse_scalar_token(raw: str) -> Any:
         return s
 
 
+def _split_top_level_commas(arg_str: str) -> List[str]:
+    parts: List[str] = []
+    cur: List[str] = []
+    depth = 0
+    for ch in arg_str:
+        if ch == "(":
+            depth += 1
+            cur.append(ch)
+        elif ch == ")":
+            depth = max(0, depth - 1)
+            cur.append(ch)
+        elif ch == "," and depth == 0:
+            parts.append("".join(cur))
+            cur = []
+        else:
+            cur.append(ch)
+    if cur:
+        parts.append("".join(cur))
+    return parts
+
+
 def _parse_arg_list(arg_str: str) -> Tuple[List[Any], Dict[str, Any]]:
     pos: List[Any] = []
     kw: Dict[str, Any] = {}
-    for part in arg_str.split(","):
+    for part in _split_top_level_commas(arg_str):
         piece = part.strip()
         if not piece:
             continue
@@ -808,6 +863,9 @@ def parse_dsl_hypotheses(text: str) -> List[DSLRule]:
     Parses domain-general System-2 fixed-DSL statements from generated text:
       - `@fluent(name=..., color=<int>, op=<conserved|delta_pos|delta_neg|nonzero|eq|gt|ge|lt|le>, value=<num>)`
       - `@latch_guard(action=<int|str>, require_color=<int>, op=<gt|ge|lt|le|eq|nonzero>, value=<num>, effect=<change|noop|advance|reset|delta_pos|delta_neg>)`
+      - `@hazard_zone(y0, x0, y1, x1, action=..., color=...)` or `@hazard_zone(x=..., y=..., radius=..., action=..., color=...)`
+      - `@operator_delta(action=..., dy=..., dx=..., color=..., from_color=..., to_color=..., delta=..., op=..., delta_pixels=...)`
+      - `@subgoal_match(x=..., y=..., color=..., op=..., archetype=..., action=..., weight=...)`
       - `@subgoal(x, y, color, weight)` or keyword form
       - `@spatial_focus(y0, x0, y1, x1, weight)` or keyword form
     """
@@ -881,6 +939,193 @@ def parse_dsl_hypotheses(text: str) -> List[DSLRule]:
                 except (TypeError, ValueError):
                     pass
 
+        elif kind == "hazard_zone":
+            action = kw.get("action", kw.get("act", None))
+            col_raw = kw.get("color", kw.get("c", None))
+            y0 = kw.get("y0", pos[0] if len(pos) >= 4 else None)
+            x0 = kw.get("x0", pos[1] if len(pos) >= 4 else None)
+            y1 = kw.get("y1", pos[2] if len(pos) >= 4 else None)
+            x1 = kw.get("x1", pos[3] if len(pos) >= 4 else None)
+            if None in (y0, x0, y1, x1):
+                hx = kw.get("x", pos[0] if len(pos) in (2, 3) else None)
+                hy = kw.get("y", pos[1] if len(pos) in (2, 3) else None)
+                rad = kw.get("radius", kw.get("r", pos[2] if len(pos) == 3 else 0))
+                if hx is not None and hy is not None:
+                    try:
+                        hxi, hyi = int(round(float(hx))), int(round(float(hy)))
+                        ri = max(0, int(round(float(rad))))
+                    except (TypeError, ValueError):
+                        continue
+                    if not (0 <= hxi < 64 and 0 <= hyi < 64):
+                        continue
+                    y0, x0 = max(0, hyi - ri), max(0, hxi - ri)
+                    y1, x1 = min(63, hyi + ri), min(63, hxi + ri)
+            if None not in (y0, x0, y1, x1):
+                try:
+                    y0i, x0i, y1i, x1i = (
+                        int(round(float(y0))),
+                        int(round(float(x0))),
+                        int(round(float(y1))),
+                        int(round(float(x1))),
+                    )
+                except (TypeError, ValueError):
+                    continue
+                if not (0 <= min(y0i, y1i) and max(y0i, y1i) < 64 and 0 <= min(x0i, x1i) and max(x0i, x1i) < 64):
+                    continue
+                params["y0"] = min(y0i, y1i)
+                params["x0"] = min(x0i, x1i)
+                params["y1"] = max(y0i, y1i)
+                params["x1"] = max(x0i, x1i)
+            if action is not None and action not in ("", "*", "any"):
+                params["action"] = action
+            if col_raw is not None:
+                try:
+                    ci = int(col_raw)
+                except (TypeError, ValueError):
+                    continue
+                if not (0 <= ci <= 15):
+                    continue
+                params["color"] = ci
+            if not params:
+                continue
+
+        elif kind == "operator_delta":
+            action = kw.get("action", kw.get("act", pos[0] if len(pos) >= 1 else None))
+            if action in (None, "", "*", "any"):
+                continue
+            if action in (6, "6", "A6", "a6") and "x" in kw and "y" in kw:
+                try:
+                    action = (6, int(round(float(kw["x"]))), int(round(float(kw["y"]))))
+                except (TypeError, ValueError):
+                    continue
+            params["action"] = action
+            has_post = False
+            for k_disp in ("dy", "dx"):
+                if k_disp in kw:
+                    try:
+                        params[k_disp] = float(kw[k_disp])
+                        has_post = True
+                    except (TypeError, ValueError):
+                        pass
+            col_raw = kw.get("color", kw.get("c", None))
+            if col_raw is not None:
+                try:
+                    ci = int(col_raw)
+                except (TypeError, ValueError):
+                    continue
+                if not (0 <= ci <= 15):
+                    continue
+                params["color"] = ci
+            fc_raw = kw.get("from_color", kw.get("src_color", None))
+            tc_raw = kw.get("to_color", kw.get("dst_color", None))
+            if fc_raw is not None and tc_raw is not None:
+                try:
+                    fci, tci = int(fc_raw), int(tc_raw)
+                except (TypeError, ValueError):
+                    continue
+                if not (0 <= fci <= 15 and 0 <= tci <= 15 and fci != tci):
+                    continue
+                params["from_color"] = fci
+                params["to_color"] = tci
+                has_post = True
+            delta_raw = kw.get("delta", kw.get("color_delta", kw.get("dc", None)))
+            if delta_raw is not None:
+                try:
+                    params["delta"] = float(delta_raw)
+                    has_post = True
+                except (TypeError, ValueError):
+                    pass
+            if "op" in kw:
+                params["op"] = str(kw["op"]).lower()
+                if "color" in params or "delta_pixels" in kw or "dpx" in kw:
+                    has_post = True
+            dpx_raw = kw.get("delta_pixels", kw.get("dpx", None))
+            if dpx_raw is not None:
+                try:
+                    params["delta_pixels"] = float(dpx_raw)
+                    has_post = True
+                except (TypeError, ValueError):
+                    pass
+            for k_b in ("min_delta_pixels", "max_delta_pixels"):
+                if k_b in kw:
+                    try:
+                        params[k_b] = int(round(float(kw[k_b])))
+                        has_post = True
+                    except (TypeError, ValueError):
+                        pass
+            if not has_post:
+                continue
+
+        elif kind == "subgoal_match":
+            wf_raw = kw.get("weight", kw.get("w", 1.0))
+            try:
+                wf = float(wf_raw)
+            except (TypeError, ValueError):
+                continue
+            if wf <= 0.0:
+                continue
+            params["weight"] = float(min(5.0, max(0.05, wf)))
+            arch_raw = kw.get("archetype", kw.get("goal", kw.get("g", None)))
+            if arch_raw is not None:
+                s_arch = str(arch_raw).strip().lstrip("[Gg").rstrip("]")
+                try:
+                    ai = int(s_arch)
+                    if 0 <= ai < 5:
+                        params["archetype"] = ai
+                except (TypeError, ValueError):
+                    pass
+            if "action" in kw or "act" in kw:
+                act_v = kw.get("action", kw.get("act"))
+                if act_v not in (None, "", "*", "any"):
+                    params["action"] = act_v
+            col_raw = kw.get("color", kw.get("target_color", kw.get("c", pos[2] if len(pos) >= 3 else None)))
+            if col_raw is not None:
+                try:
+                    ci = int(col_raw)
+                except (TypeError, ValueError):
+                    continue
+                if not (0 <= ci <= 15):
+                    continue
+                params["color"] = ci
+            if "op" in kw:
+                params["op"] = str(kw["op"]).lower()
+            if "value" in kw or "val" in kw:
+                v_raw = kw.get("value", kw.get("val", 0.0))
+                if isinstance(v_raw, (int, float)):
+                    params["value"] = float(v_raw)
+            sx = kw.get("x", pos[0] if len(pos) in (2, 3, 4) and "y0" not in kw else None)
+            sy = kw.get("y", pos[1] if len(pos) in (2, 3, 4) and "y0" not in kw else None)
+            if sx is not None and sy is not None:
+                try:
+                    sxi, syi = int(round(float(sx))), int(round(float(sy)))
+                except (TypeError, ValueError):
+                    continue
+                if not (0 <= sxi < 64 and 0 <= syi < 64):
+                    continue
+                params["x"] = sxi
+                params["y"] = syi
+            elif all(k in kw for k in ("y0", "x0", "y1", "x1")):
+                try:
+                    y0i, x0i, y1i, x1i = (
+                        int(round(float(kw["y0"]))),
+                        int(round(float(kw["x0"]))),
+                        int(round(float(kw["y1"]))),
+                        int(round(float(kw["x1"]))),
+                    )
+                except (TypeError, ValueError):
+                    continue
+                if not (0 <= min(y0i, y1i) and max(y0i, y1i) < 64 and 0 <= min(x0i, x1i) and max(x0i, x1i) < 64):
+                    continue
+                params["y0"] = min(y0i, y1i)
+                params["x0"] = min(x0i, x1i)
+                params["y1"] = max(y0i, y1i)
+                params["x1"] = max(x0i, x1i)
+            has_spec = any(
+                k in params for k in ("action", "x", "y0", "color")
+            )
+            if not has_spec:
+                continue
+
         elif kind == "subgoal":
             x = kw.get("x", pos[0] if len(pos) >= 1 else None)
             y = kw.get("y", pos[1] if len(pos) >= 2 else None)
@@ -946,6 +1191,8 @@ def parse_dsl_hypotheses(text: str) -> List[DSLRule]:
 def _extract_transition_fields(tr: Any) -> Dict[str, Any]:
     """Duck-typed extractor supporting `ObservedTransition`, dicts, and `TransitionRecord`."""
     if isinstance(tr, Mapping):
+        prev_h = str(tr.get("prev_hash", tr.get("state_hash", "")) or "")
+        next_h = str(tr.get("next_hash", "") or "")
         prev_f = tr.get("prev_frame", tr.get("frame_before"))
         next_f = tr.get("next_frame", tr.get("frame_after"))
         act = tr.get("action_key", tr.get("action", tr.get("action_id", 0)))
@@ -953,9 +1200,15 @@ def _extract_transition_fields(tr: Any) -> Dict[str, Any]:
         cd = tr.get("color_deltas", None)
         prev_counts = tr.get("prev_color_counts", None)
         next_counts = tr.get("next_color_counts", None)
-        rst = bool(tr.get("reset_occurred", tr.get("is_reset", False)))
+        out_tag = str(tr.get("outcome_tag", "") or "")
+        rst = bool(
+            tr.get("reset_occurred", tr.get("is_reset", tr.get("is_game_over", False)))
+            or out_tag.lower() in ("game_over", "reset", "hazard", "trap")
+        )
         adv = bool(tr.get("level_advanced", tr.get("won_level", False)))
     else:
+        prev_h = str(getattr(tr, "prev_hash", getattr(tr, "state_hash", "")) or "")
+        next_h = str(getattr(tr, "next_hash", "") or "")
         prev_f = getattr(tr, "prev_frame", getattr(tr, "frame_before", None))
         next_f = getattr(tr, "next_frame", getattr(tr, "frame_after", None))
         act = getattr(tr, "action_key", getattr(tr, "action", getattr(tr, "action_id", 0)))
@@ -963,7 +1216,11 @@ def _extract_transition_fields(tr: Any) -> Dict[str, Any]:
         cd = getattr(tr, "color_deltas", None)
         prev_counts = getattr(tr, "prev_color_counts", None)
         next_counts = getattr(tr, "next_color_counts", None)
-        rst = bool(getattr(tr, "reset_occurred", getattr(tr, "is_reset", False)))
+        out_tag = str(getattr(tr, "outcome_tag", "") or "")
+        rst = bool(
+            getattr(tr, "reset_occurred", getattr(tr, "is_reset", getattr(tr, "is_game_over", False)))
+            or out_tag.lower() in ("game_over", "reset", "hazard", "trap")
+        )
         adv = bool(getattr(tr, "level_advanced", getattr(tr, "won_level", False)))
 
     if prev_f is not None:
@@ -991,6 +1248,8 @@ def _extract_transition_fields(tr: Any) -> Dict[str, Any]:
         cd = {c: int(next_counts.get(c, 0)) - int(prev_counts.get(c, 0)) for c in range(16)}
 
     return {
+        "prev_hash": prev_h,
+        "next_hash": next_h,
         "action_key": act,
         "prev_frame": prev_f,
         "next_frame": next_f,
@@ -998,6 +1257,7 @@ def _extract_transition_fields(tr: Any) -> Dict[str, Any]:
         "color_deltas": dict(cd) if cd is not None else {},
         "prev_color_counts": dict(prev_counts) if prev_counts is not None else {},
         "next_color_counts": dict(next_counts) if next_counts is not None else {},
+        "outcome_tag": out_tag,
         "reset_occurred": rst,
         "level_advanced": adv,
     }
@@ -1025,16 +1285,44 @@ def _eval_numeric_op(lhs: float, op: str, rhs: float) -> bool:
     return False
 
 
+def _is_vacuous_count_predicate(op: str, rhs: float, max_grid_cells: float = 4096.0) -> bool:
+    """Rejects tautological pixel-count inequalities (e.g. `count >= 0` or `count <= 4096`)."""
+    if op == "ge" and rhs <= 0.0:
+        return True
+    if op == "gt" and rhs < 0.0:
+        return True
+    if op == "le" and rhs >= max_grid_cells:
+        return True
+    if op == "lt" and rhs > max_grid_cells:
+        return True
+    return False
+
+
+def _normalize_action_spec(act: Any) -> Any:
+    if isinstance(act, str):
+        s = act.strip()
+        m6 = _ACTION6_CALL_RE.match(s) or _ACTION_TUPLE_RE.match(s)
+        if m6 is not None:
+            return (6, int(m6.group(1)), int(m6.group(2)))
+    if isinstance(act, list) and len(act) == 3:
+        return (int(act[0]), int(act[1]), int(act[2]))
+    return act
+
+
 def _action_matches(rule_action: Any, observed_action: Any) -> bool:
     if rule_action in ("*", "any", None, ""):
         return True
-    if rule_action == observed_action:
+    r_act = _normalize_action_spec(rule_action)
+    o_act = _normalize_action_spec(observed_action)
+    if r_act == o_act:
         return True
+    if isinstance(r_act, tuple) and len(r_act) == 3:
+        return isinstance(o_act, tuple) and len(o_act) == 3 and tuple(int(v) for v in r_act) == tuple(int(v) for v in o_act)
     # Match integer action family (e.g. `6` matches `(6, x, y)`, `"A1"` matches `1`)
-    if isinstance(observed_action, tuple) and len(observed_action) >= 1:
-        if str(rule_action).lstrip("Aa") == str(observed_action[0]):
+    if isinstance(o_act, tuple) and len(o_act) >= 1:
+        if str(r_act).lstrip("Aa") == str(o_act[0]):
             return True
-    if str(rule_action).lstrip("Aa") == str(observed_action).lstrip("Aa"):
+    if str(r_act).lstrip("Aa") == str(o_act).lstrip("Aa"):
         return True
     return False
 
@@ -1042,37 +1330,89 @@ def _action_matches(rule_action: Any, observed_action: Any) -> bool:
 def verify_hypothesis_retrodiction(
     rule: DSLRule,
     transition_buffer: Sequence[Any],
+    *,
+    strict_retrodiction: bool = False,
 ) -> Tuple[bool, float, int]:
     """
     Deterministic 100% Retrodiction Verifier (Kepler, arXiv:2610.00834).
 
-    Checks any proposed `@fluent` or `@latch_guard` hypothesis against EVERY applicable
-    observed transition in `transition_buffer`. A rule is accepted ONLY IF:
-      - `support_count >= 1` (at least one applicable empirical observation), AND
+    Checks any proposed `@fluent`, `@latch_guard`, `@hazard_zone`, `@operator_delta`, or
+    `@subgoal_match` hypothesis against EVERY applicable observed transition in
+    `transition_buffer`. A rule is accepted ONLY IF:
+      - `support_count >= 1` (at least one non-vacuous applicable empirical observation), AND
       - `matched_count == support_count` (strict 100.0% retrodiction accuracy, zero counterexamples).
 
-    Geometric `@subgoal` and `@spatial_focus` hints are validated for valid grid bounds
-    and positive weights.
+    When `strict_retrodiction=True` (`system2_policy="retrodiction_compiler"`), geometric
+    `@subgoal` and `@spatial_focus` rules ALSO require non-trivial empirical transition support
+    (`support_count >= 1`) and 100.0% non-reset consistency across `transition_buffer`.
     """
     if rule.kind in ("subgoal", "spatial_focus"):
         p = rule.params
         if rule.kind == "subgoal":
-            ok = (
+            ok_bounds = (
                 0 <= int(p.get("x", -1)) < 64
                 and 0 <= int(p.get("y", -1)) < 64
                 and 0 <= int(p.get("color", -1)) <= 15
                 and float(p.get("weight", 0.0)) > 0.0
             )
         else:
-            ok = (
+            ok_bounds = (
                 0 <= int(p.get("y0", -1)) <= int(p.get("y1", -1)) < 64
                 and 0 <= int(p.get("x0", -1)) <= int(p.get("x1", -1)) < 64
                 and float(p.get("weight", 0.0)) > 0.0
             )
-        rule.verified = bool(ok)
-        rule.retrodiction_accuracy = 1.0 if ok else 0.0
-        rule.support_count = len(transition_buffer)
-        return rule.verified, rule.retrodiction_accuracy, rule.support_count
+        if not ok_bounds:
+            rule.verified = False
+            rule.retrodiction_accuracy = 0.0
+            rule.support_count = 0
+            return False, 0.0, 0
+        if not strict_retrodiction:
+            rule.verified = True
+            rule.retrodiction_accuracy = 1.0
+            rule.support_count = len(transition_buffer)
+            return True, 1.0, rule.support_count
+        if not transition_buffer:
+            rule.verified = False
+            rule.retrodiction_accuracy = 0.0
+            rule.support_count = 0
+            return False, 0.0, 0
+
+        applicable_sg = 0
+        matched_sg = 0
+        for tr in transition_buffer:
+            tf = _extract_transition_fields(tr)
+            pf, nf = tf["prev_frame"], tf["next_frame"]
+            if pf is None or nf is None or pf.shape != nf.shape:
+                continue
+            h_f, w_f = pf.shape
+            if rule.kind == "subgoal":
+                sx, sy, scol = int(p["x"]), int(p["y"]), int(p["color"])
+                if not (0 <= sy < h_f and 0 <= sx < w_f):
+                    continue
+                ry0, ry1 = max(0, sy - 1), min(h_f, sy + 2)
+                rx0, rx1 = max(0, sx - 1), min(w_f, sx + 2)
+                if not np.any(pf[ry0:ry1, rx0:rx1] != nf[ry0:ry1, rx0:rx1]):
+                    continue
+                applicable_sg += 1
+                if (not tf["reset_occurred"]) and (tf["level_advanced"] or int(nf[sy, sx]) == scol):
+                    matched_sg += 1
+            else:
+                ry0 = max(0, min(h_f - 1, int(p["y0"])))
+                ry1 = max(ry0 + 1, min(h_f, int(p["y1"]) + 1))
+                rx0 = max(0, min(w_f - 1, int(p["x0"])))
+                rx1 = max(rx0 + 1, min(w_f, int(p["x1"]) + 1))
+                if not np.any(pf[ry0:ry1, rx0:rx1] != nf[ry0:ry1, rx0:rx1]):
+                    continue
+                applicable_sg += 1
+                if (not tf["reset_occurred"]) and tf["delta_pixels"] > 0:
+                    matched_sg += 1
+
+        acc_sg = float(matched_sg) / float(applicable_sg) if applicable_sg > 0 else 0.0
+        ver_sg = (applicable_sg >= 1) and (matched_sg == applicable_sg)
+        rule.verified = ver_sg
+        rule.retrodiction_accuracy = acc_sg
+        rule.support_count = applicable_sg
+        return ver_sg, acc_sg, applicable_sg
 
     if not transition_buffer:
         rule.verified = False
@@ -1089,6 +1429,11 @@ def verify_hypothesis_retrodiction(
         op = str(p["op"]).lower()
         val = float(p.get("value", 0.0))
         act_filter = p.get("action", "*")
+        if op in ("ge", "gt", "le", "lt") and _is_vacuous_count_predicate(op, val):
+            rule.verified = False
+            rule.retrodiction_accuracy = 0.0
+            rule.support_count = 0
+            return False, 0.0, 0
 
         for tr in transition_buffer:
             tf = _extract_transition_fields(tr)
@@ -1096,7 +1441,15 @@ def verify_hypothesis_retrodiction(
                 continue
             if not _action_matches(act_filter, tf["action_key"]):
                 continue
+            has_counts = bool(tf["prev_color_counts"] or tf["next_color_counts"])
+            col_present = (
+                (int(tf["prev_color_counts"].get(col, 0)) > 0 or int(tf["next_color_counts"].get(col, 0)) > 0)
+                if has_counts
+                else (col in tf["color_deltas"])
+            )
             if op in ("conserved", "delta_pos", "delta_neg", "nonzero"):
+                if not col_present:
+                    continue
                 if col not in tf["color_deltas"] and not tf["color_deltas"]:
                     continue
                 dc = float(tf["color_deltas"].get(col, 0))
@@ -1104,9 +1457,8 @@ def verify_hypothesis_retrodiction(
                 if _eval_numeric_op(dc, op, val):
                     matched += 1
             else:
-                # State-level count invariant evaluated on next_color_counts (or prev)
                 counts_map = tf["next_color_counts"] or tf["prev_color_counts"]
-                if not counts_map:
+                if not counts_map or (strict_retrodiction and not col_present):
                     continue
                 cnt_val = float(counts_map.get(col, 0))
                 applicable += 1
@@ -1120,6 +1472,11 @@ def verify_hypothesis_retrodiction(
         val = float(p.get("value", 0.0))
         effect = str(p.get("effect", "change")).lower()
         targ_col = int(p.get("target_color", req_col))
+        if _is_vacuous_count_predicate(op, val):
+            rule.verified = False
+            rule.retrodiction_accuracy = 0.0
+            rule.support_count = 0
+            return False, 0.0, 0
 
         for tr in transition_buffer:
             tf = _extract_transition_fields(tr)
@@ -1134,23 +1491,261 @@ def verify_hypothesis_retrodiction(
 
             applicable += 1
             if effect == "change":
-                ok = tf["delta_pixels"] > 0
+                ok = tf["delta_pixels"] > 0 and not tf["reset_occurred"]
             elif effect == "noop":
-                ok = tf["delta_pixels"] == 0
+                ok = tf["delta_pixels"] == 0 and not tf["reset_occurred"]
             elif effect == "advance":
                 ok = tf["level_advanced"]
             elif effect == "reset":
                 ok = tf["reset_occurred"]
             elif effect == "delta_pos":
-                ok = float(tf["color_deltas"].get(targ_col, 0)) > 0.0
+                ok = float(tf["color_deltas"].get(targ_col, 0)) > 0.0 and not tf["reset_occurred"]
             elif effect == "delta_neg":
-                ok = float(tf["color_deltas"].get(targ_col, 0)) < 0.0
+                ok = float(tf["color_deltas"].get(targ_col, 0)) < 0.0 and not tf["reset_occurred"]
             elif effect == "conserved":
-                ok = float(tf["color_deltas"].get(targ_col, 0)) == 0.0
+                ok = float(tf["color_deltas"].get(targ_col, 0)) == 0.0 and not tf["reset_occurred"]
             else:
                 ok = False
             if ok:
                 matched += 1
+
+    elif rule.kind == "hazard_zone":
+        act_filter = p.get("action", None)
+        has_bbox = all(k in p for k in ("y0", "x0", "y1", "x1"))
+        col_req = p.get("color", None)
+
+        for tr in transition_buffer:
+            tf = _extract_transition_fields(tr)
+            ak_obs = _normalize_action_spec(tf["action_key"])
+            if act_filter is not None and not _action_matches(act_filter, ak_obs):
+                continue
+            pf, nf = tf["prev_frame"], tf["next_frame"]
+            if has_bbox:
+                y0, x0, y1, x1 = int(p["y0"]), int(p["x0"]), int(p["y1"]), int(p["x1"])
+                entered_bbox = False
+                if isinstance(ak_obs, tuple) and len(ak_obs) == 3 and int(ak_obs[0]) == 6:
+                    cx, cy = int(ak_obs[1]), int(ak_obs[2])
+                    entered_bbox = (x0 <= cx <= x1) and (y0 <= cy <= y1)
+                elif pf is not None and nf is not None and pf.shape == nf.shape:
+                    h_f, w_f = pf.shape
+                    ry0, ry1 = max(0, min(h_f, y0)), max(0, min(h_f, y1 + 1))
+                    rx0, rx1 = max(0, min(w_f, x0)), max(0, min(w_f, x1 + 1))
+                    if ry1 > ry0 and rx1 > rx0:
+                        entered_bbox = bool(np.any(pf[ry0:ry1, rx0:rx1] != nf[ry0:ry1, rx0:rx1]))
+                if not entered_bbox:
+                    continue
+            if col_req is not None:
+                ci = int(col_req)
+                if pf is not None:
+                    if has_bbox:
+                        y0, x0, y1, x1 = int(p["y0"]), int(p["x0"]), int(p["y1"]), int(p["x1"])
+                        h_f, w_f = pf.shape
+                        sub_p = pf[max(0, y0) : min(h_f, y1 + 1), max(0, x0) : min(w_f, x1 + 1)]
+                        if not np.any(sub_p == ci):
+                            continue
+                    elif isinstance(ak_obs, tuple) and len(ak_obs) == 3 and int(ak_obs[0]) == 6:
+                        cx, cy = int(ak_obs[1]), int(ak_obs[2])
+                        if not (0 <= cy < pf.shape[0] and 0 <= cx < pf.shape[1] and int(pf[cy, cx]) == ci):
+                            continue
+                    elif int(tf["prev_color_counts"].get(ci, 0)) <= 0:
+                        continue
+                elif tf["prev_color_counts"] and int(tf["prev_color_counts"].get(ci, 0)) <= 0:
+                    continue
+
+            applicable += 1
+            if tf["reset_occurred"] and not tf["level_advanced"]:
+                matched += 1
+
+    elif rule.kind == "operator_delta":
+        act_filter = p.get("action")
+        has_disp = ("dy" in p) or ("dx" in p)
+        has_swap = ("from_color" in p) and ("to_color" in p)
+        has_col_delta = ("color" in p) and (("delta" in p) or ("op" in p and "delta_pixels" not in p))
+        has_dpx = ("delta_pixels" in p) or ("min_delta_pixels" in p) or ("max_delta_pixels" in p)
+
+        # Reject vacuous `min_delta_pixels <= 0` or `delta_pixels >= 0` tautologies
+        if not (has_disp or has_swap or has_col_delta):
+            if (
+                ("min_delta_pixels" in p and int(p["min_delta_pixels"]) <= 0 and "max_delta_pixels" not in p and "delta_pixels" not in p)
+                or ("delta_pixels" in p and _is_vacuous_count_predicate(str(p.get("op", "eq")).lower(), float(p["delta_pixels"])))
+            ):
+                rule.verified = False
+                rule.retrodiction_accuracy = 0.0
+                rule.support_count = 0
+                return False, 0.0, 0
+
+        for tr in transition_buffer:
+            tf = _extract_transition_fields(tr)
+            if not _action_matches(act_filter, tf["action_key"]):
+                continue
+            if tf["reset_occurred"]:
+                applicable += 1
+                continue
+            pf, nf = tf["prev_frame"], tf["next_frame"]
+            if has_disp and "color" in p:
+                ci = int(p["color"])
+                if tf["prev_color_counts"] and int(tf["prev_color_counts"].get(ci, 0)) <= 0:
+                    continue
+            if has_swap:
+                fci = int(p["from_color"])
+                if tf["prev_color_counts"] and int(tf["prev_color_counts"].get(fci, 0)) <= 0:
+                    continue
+
+            applicable += 1
+            ok_op = True
+
+            if has_disp:
+                if pf is None or nf is None or pf.shape != nf.shape:
+                    ok_op = False
+                elif "color" in p:
+                    ci = int(p["color"])
+                    r0s, c0s = np.nonzero(pf == ci)
+                    r1s, c1s = np.nonzero(nf == ci)
+                    if r0s.size == 0 or r1s.size == 0:
+                        ok_op = False
+                    else:
+                        obs_dy = float(r1s.mean()) - float(r0s.mean())
+                        obs_dx = float(c1s.mean()) - float(c0s.mean())
+                        if "dy" in p and abs(obs_dy - float(p["dy"])) > 0.51:
+                            ok_op = False
+                        if "dx" in p and abs(obs_dx - float(p["dx"])) > 0.51:
+                            ok_op = False
+                else:
+                    dy_req = float(p.get("dy", 0.0))
+                    dx_req = float(p.get("dx", 0.0))
+                    if abs(dy_req) < 1e-6 and abs(dx_req) < 1e-6:
+                        ok_op = ok_op and (tf["delta_pixels"] == 0)
+                    else:
+                        bg_c = int(np.argmax(np.bincount(pf.ravel(), minlength=16)))
+                        r0s, c0s = np.nonzero(pf != bg_c)
+                        r1s, c1s = np.nonzero(nf != bg_c)
+                        if r0s.size == 0 or r1s.size == 0:
+                            ok_op = False
+                        else:
+                            obs_dy = float(r1s.mean()) - float(r0s.mean())
+                            obs_dx = float(c1s.mean()) - float(c0s.mean())
+                            if "dy" in p and abs(obs_dy - dy_req) > 0.51:
+                                ok_op = False
+                            if "dx" in p and abs(obs_dx - dx_req) > 0.51:
+                                ok_op = False
+
+            if ok_op and has_swap:
+                fci, tci = int(p["from_color"]), int(p["to_color"])
+                dc_from = int(tf["color_deltas"].get(fci, 0))
+                dc_to = int(tf["color_deltas"].get(tci, 0))
+                if pf is not None and nf is not None and pf.shape == nf.shape:
+                    ok_op = bool(np.any((pf == fci) & (nf == tci))) and dc_from < 0 and dc_to > 0
+                else:
+                    ok_op = dc_from < 0 and dc_to > 0
+
+            if ok_op and has_col_delta:
+                ci = int(p["color"])
+                dc = float(tf["color_deltas"].get(ci, 0))
+                op_c = str(p.get("op", "eq")).lower()
+                rhs_c = float(p.get("delta", 0.0))
+                ok_op = _eval_numeric_op(dc, op_c, rhs_c)
+
+            if ok_op and has_dpx:
+                dpx_f = float(tf["delta_pixels"])
+                if "delta_pixels" in p:
+                    op_d = str(p.get("op", "eq")).lower()
+                    ok_op = ok_op and _eval_numeric_op(dpx_f, op_d, float(p["delta_pixels"]))
+                if "min_delta_pixels" in p:
+                    ok_op = ok_op and (tf["delta_pixels"] >= int(p["min_delta_pixels"]))
+                if "max_delta_pixels" in p:
+                    ok_op = ok_op and (tf["delta_pixels"] <= int(p["max_delta_pixels"]))
+
+            if ok_op:
+                matched += 1
+
+    elif rule.kind == "subgoal_match":
+        act_filter = p.get("action", None)
+        col_req = p.get("color", None)
+        op_s = str(p.get("op", "")).lower()
+        val_s = float(p.get("value", 0.0))
+        has_xy = ("x" in p) and ("y" in p)
+        has_bbox = all(k in p for k in ("y0", "x0", "y1", "x1"))
+
+        if op_s and _is_vacuous_count_predicate(op_s, val_s):
+            rule.verified = False
+            rule.retrodiction_accuracy = 0.0
+            rule.support_count = 0
+            return False, 0.0, 0
+
+        for tr in transition_buffer:
+            tf = _extract_transition_fields(tr)
+            pf, nf = tf["prev_frame"], tf["next_frame"]
+            if act_filter is not None:
+                if not _action_matches(act_filter, tf["action_key"]):
+                    continue
+                applicable += 1
+                if tf["reset_occurred"]:
+                    continue
+                ok_sm = tf["delta_pixels"] > 0 or tf["level_advanced"]
+                if col_req is not None and op_s:
+                    dc = float(tf["color_deltas"].get(int(col_req), 0))
+                    ok_sm = ok_sm and _eval_numeric_op(dc, op_s, val_s)
+                if has_xy and col_req is not None and nf is not None:
+                    sx, sy = int(p["x"]), int(p["y"])
+                    if 0 <= sy < nf.shape[0] and 0 <= sx < nf.shape[1]:
+                        ok_sm = ok_sm and (int(nf[sy, sx]) == int(col_req) or tf["level_advanced"])
+                if ok_sm:
+                    matched += 1
+            elif col_req is not None and op_s:
+                if tf["reset_occurred"]:
+                    continue
+                ci = int(col_req)
+                if op_s in ("delta_neg", "delta_pos", "nonzero"):
+                    dc = float(tf["color_deltas"].get(ci, 0))
+                    if abs(dc) < 1e-6:
+                        continue
+                    applicable += 1
+                    if _eval_numeric_op(dc, op_s, val_s):
+                        matched += 1
+                elif op_s == "conserved":
+                    has_c = int(tf["prev_color_counts"].get(ci, 0)) > 0 or int(tf["next_color_counts"].get(ci, 0)) > 0
+                    if not has_c:
+                        continue
+                    applicable += 1
+                    if abs(float(tf["color_deltas"].get(ci, 0))) < 1e-6:
+                        matched += 1
+                else:
+                    counts_map = tf["next_color_counts"] or tf["prev_color_counts"]
+                    has_c = int(tf["prev_color_counts"].get(ci, 0)) > 0 or int(tf["next_color_counts"].get(ci, 0)) > 0
+                    if not counts_map or not has_c:
+                        continue
+                    applicable += 1
+                    if _eval_numeric_op(float(counts_map.get(ci, 0)), op_s, val_s):
+                        matched += 1
+            elif has_xy or has_bbox:
+                if pf is None or nf is None or pf.shape != nf.shape:
+                    continue
+                h_f, w_f = pf.shape
+                if has_xy:
+                    sx, sy = int(p["x"]), int(p["y"])
+                    if not (0 <= sy < h_f and 0 <= sx < w_f):
+                        continue
+                    ry0, ry1 = max(0, sy - 1), min(h_f, sy + 2)
+                    rx0, rx1 = max(0, sx - 1), min(w_f, sx + 2)
+                else:
+                    ry0 = max(0, min(h_f - 1, int(p["y0"])))
+                    ry1 = max(ry0 + 1, min(h_f, int(p["y1"]) + 1))
+                    rx0 = max(0, min(w_f - 1, int(p["x0"])))
+                    rx1 = max(rx0 + 1, min(w_f, int(p["x1"]) + 1))
+                if not np.any(pf[ry0:ry1, rx0:rx1] != nf[ry0:ry1, rx0:rx1]):
+                    continue
+                applicable += 1
+                if tf["reset_occurred"]:
+                    continue
+                ok_sp = tf["delta_pixels"] > 0 or tf["level_advanced"]
+                if col_req is not None:
+                    ci = int(col_req)
+                    if has_xy:
+                        ok_sp = ok_sp and (int(nf[int(p["y"]), int(p["x"])]) == ci or tf["level_advanced"])
+                    else:
+                        ok_sp = ok_sp and (bool(np.any(nf[ry0:ry1, rx0:rx1] == ci)) or tf["level_advanced"])
+                if ok_sp:
+                    matched += 1
 
     acc = float(matched) / float(applicable) if applicable > 0 else 0.0
     verified = (applicable >= 1) and (matched == applicable)
@@ -1163,12 +1758,16 @@ def verify_hypothesis_retrodiction(
 def verify_rules_batch(
     rules: Sequence[DSLRule],
     transition_buffer: Sequence[Any],
+    *,
+    strict_retrodiction: bool = False,
 ) -> Tuple[List[DSLRule], List[DSLRule]]:
     """Partitions parsed DSL rules into `(verified_rules, rejected_rules)`."""
     verified: List[DSLRule] = []
     rejected: List[DSLRule] = []
     for r in rules:
-        ok, _, _ = verify_hypothesis_retrodiction(r, transition_buffer)
+        ok, _, _ = verify_hypothesis_retrodiction(
+            r, transition_buffer, strict_retrodiction=strict_retrodiction
+        )
         if ok:
             verified.append(r)
         else:
@@ -1628,6 +2227,392 @@ class StiefelCallosalAligner:
 
 
 # ---------------------------------------------------------------------------
+# Zero-Regression Retrodiction Guidance Compiler & Early-Stop DSL Helper
+# ---------------------------------------------------------------------------
+
+
+def _extract_candidate_action_key(cand: Any, fallback_idx: int) -> Any:
+    if isinstance(cand, tuple) and len(cand) >= 2:
+        return cand[1]
+    if isinstance(cand, Mapping):
+        return cand.get("action_key", cand.get("action", fallback_idx))
+    return cand
+
+
+def _has_closed_dsl_block_for_early_stop(decoded_suffix: str, max_rules: int = 4) -> bool:
+    """
+    Returns True once generated text has emitted at least one complete `@rule(...)` block
+    followed by a blank line, a non-DSL trailing line after newline, or `max_rules` closed rules.
+    """
+    if not decoded_suffix or "@" not in decoded_suffix or ")" not in decoded_suffix:
+        return False
+    matches = list(_DSL_PATTERN.finditer(decoded_suffix))
+    if not matches:
+        return False
+    if len(matches) >= max_rules:
+        return True
+    last_end = matches[-1].end()
+    tail = decoded_suffix[last_end:]
+    if not tail:
+        return False
+    if "\n\n" in tail or "\r\n\r\n" in tail:
+        return True
+    if "\n" in tail:
+        after_nl = tail.split("\n", 1)[1].lstrip(" \t\r")
+        # If a new line started with non-`@` prose (or explicit END/EOS marker), halt immediately
+        if after_nl and not after_nl.startswith("@"):
+            return True
+    return False
+
+
+def _truncate_after_dsl_block(raw_text: str) -> str:
+    """Trims trailing non-DSL prose emitted after closed `@rule(...)` lines."""
+    if not raw_text:
+        return ""
+    lines = raw_text.splitlines()
+    kept: List[str] = []
+    saw_dsl = False
+    for ln in lines:
+        stripped = ln.strip()
+        has_rule = bool(_DSL_PATTERN.search(stripped))
+        if has_rule:
+            saw_dsl = True
+            kept.append(ln)
+        elif saw_dsl:
+            if not stripped or not stripped.startswith("@"):
+                break
+            kept.append(ln)
+        else:
+            kept.append(ln)
+    return "\n".join(kept)
+
+
+def _build_dsl_stopping_criteria(tokenizer: Any, prompt_len: int) -> Optional[Any]:
+    """Builds a HuggingFace-compatible `StoppingCriteriaList` for early post-DSL halting."""
+    if tokenizer is None or not hasattr(tokenizer, "decode"):
+        return None
+    try:
+        from transformers import StoppingCriteria, StoppingCriteriaList  # type: ignore
+
+        class _HFDSLBlockStopper(StoppingCriteria):
+            def __init__(self, tok: Any, p_len: int):
+                super().__init__()
+                self.tok = tok
+                self.p_len = max(0, int(p_len))
+                self.triggered = False
+
+            def __call__(self, input_ids: torch.LongTensor, scores: torch.FloatTensor, **kwargs: Any) -> bool:
+                seq = input_ids[0] if input_ids.ndim >= 2 else input_ids
+                if len(seq) <= self.p_len:
+                    return False
+                try:
+                    txt = str(self.tok.decode(seq[self.p_len :], skip_special_tokens=True))
+                except Exception:
+                    return False
+                if _has_closed_dsl_block_for_early_stop(txt):
+                    self.triggered = True
+                    return True
+                return False
+
+        return StoppingCriteriaList([_HFDSLBlockStopper(tokenizer, prompt_len)])
+    except Exception:
+        return None
+
+
+def compile_retrodiction_guidance(
+    grid_64x64: np.ndarray,
+    candidate_actions: Sequence[Any],
+    verified_rules: Sequence[DSLRule],
+    recent_transitions: Sequence[Any],
+    *,
+    cur_hash: str = "",
+    wake_reason: str = "",
+) -> Dict[str, Any]:
+    """
+    Zero-Regression Retrodiction Compiler (`system2_policy="retrodiction_compiler"`):
+      - Suppresses all unverified soft VLM digit-logit & Gram priors (`action_priors == {}`
+        whenever no 100%-retrodiction-verified rule or empirical hazard/loop applies).
+      - Compiles ONLY:
+        1. Empirical `game_over`/reset hazard transitions & active 2-cycle/self-loop traps
+           observed in `recent_transitions`, and
+        2. Non-vacuous `100.0%`-retrodiction-verified DSL rules (`support_count >= 1`,
+           `retrodiction_accuracy == 1.0`) whose preconditions hold on `grid_64x64`.
+    """
+    grid = _normalize_grid_2d(grid_64x64)
+    h_grid, w_grid = grid.shape
+    cands_list = list(candidate_actions)[:8]
+    cand_keys = [_extract_candidate_action_key(c, i) for i, c in enumerate(cands_list)]
+
+    verified_action_vetoes: Dict[Any, str] = {}
+    verified_action_bonuses: Dict[Any, float] = {}
+    action_priors: Dict[Any, float] = {}
+    subgoal_weights = np.full(5, 0.2, dtype=np.float32)
+    subgoal_weights_verified = False
+    pi_map = np.ones((h_grid, w_grid), dtype=np.float32)
+    spatial_map_verified = False
+
+    tfs = [_extract_transition_fields(tr) for tr in recent_transitions]
+    effective_cur_hash = str(cur_hash or "")
+    if not effective_cur_hash and tfs:
+        last_tf = tfs[-1]
+        if not last_tf["reset_occurred"] and last_tf["next_hash"]:
+            effective_cur_hash = last_tf["next_hash"]
+        elif (
+            last_tf["reset_occurred"]
+            and tfs[0]["prev_hash"]
+            and (
+                tfs[0]["prev_frame"] is None
+                or (tfs[0]["prev_frame"].shape == grid.shape and np.array_equal(tfs[0]["prev_frame"], grid))
+            )
+        ):
+            effective_cur_hash = tfs[0]["prev_hash"]
+
+    # 1. Empirical `game_over` / self-loop / 2-cycle trap vetoes from `recent_transitions`
+    for ak in cand_keys:
+        cur_matches: List[Dict[str, Any]] = []
+        for tf in tfs:
+            if not _action_matches(ak, tf["action_key"]):
+                continue
+            pf = tf["prev_frame"]
+            state_eq = False
+            if effective_cur_hash and tf["prev_hash"] == effective_cur_hash:
+                state_eq = True
+            elif pf is not None and pf.shape == grid.shape and np.array_equal(pf, grid):
+                state_eq = True
+            elif not effective_cur_hash and pf is None and not tf["prev_hash"]:
+                state_eq = True
+            if state_eq:
+                cur_matches.append(tf)
+
+        if cur_matches:
+            if all(tf["reset_occurred"] and not tf["level_advanced"] for tf in cur_matches):
+                verified_action_vetoes[ak] = "empirical_game_over"
+                action_priors[ak] = -3.0
+                continue
+            if all(
+                (not tf["reset_occurred"])
+                and (not tf["level_advanced"])
+                and tf["delta_pixels"] == 0
+                and (not tf["next_hash"] or tf["next_hash"] == tf["prev_hash"])
+                for tf in cur_matches
+            ):
+                verified_action_vetoes[ak] = "empirical_self_loop"
+                action_priors[ak] = -2.0
+                continue
+
+        # Local 5x5 patch transfer for lethal ACTION6(x, y) clicks
+        if isinstance(ak, tuple) and len(ak) == 3 and int(ak[0]) == 6:
+            cx, cy = int(ak[1]), int(ak[2])
+            if 0 <= cy < h_grid and 0 <= cx < w_grid:
+                r0, r1 = max(0, cy - 2), min(h_grid, cy + 3)
+                c0, c1 = max(0, cx - 2), min(w_grid, cx + 3)
+                cur_patch = grid[r0:r1, c0:c1]
+                patch_trials = [
+                    tf
+                    for tf in tfs
+                    if _action_matches(ak, tf["action_key"])
+                    and tf["prev_frame"] is not None
+                    and tf["prev_frame"].shape == grid.shape
+                    and np.array_equal(tf["prev_frame"][r0:r1, c0:c1], cur_patch)
+                ]
+                if patch_trials and all(
+                    tf["reset_occurred"] and not tf["level_advanced"] for tf in patch_trials
+                ):
+                    verified_action_vetoes[ak] = "empirical_patch_game_over"
+                    action_priors[ak] = -3.0
+
+    # Active 2-cycle oscillation trap veto (`A -a1-> B -a2-> A`) when >= 2 candidates exist
+    if len(cand_keys) >= 2 and len(tfs) >= 2:
+        tf_m1 = tfs[-1]
+        tf_m2 = tfs[-2]
+        if (
+            not tf_m1["reset_occurred"]
+            and not tf_m2["reset_occurred"]
+            and not tf_m1["level_advanced"]
+            and not tf_m2["level_advanced"]
+            and tf_m1["next_hash"]
+            and tf_m2["prev_hash"]
+            and tf_m1["next_hash"] == tf_m2["prev_hash"]
+            and tf_m1["prev_hash"] == tf_m2["next_hash"]
+            and tf_m1["next_hash"] != tf_m1["prev_hash"]
+            and (not effective_cur_hash or effective_cur_hash == tf_m1["next_hash"])
+        ):
+            confirmed_2cycle = "cycle_p2" in str(wake_reason) or (
+                len(tfs) >= 3
+                and tfs[-3]["next_hash"] == tf_m1["next_hash"]
+                and tfs[-3]["prev_hash"] == tf_m1["prev_hash"]
+            )
+            if confirmed_2cycle:
+                cyc_act = tf_m2["action_key"]
+                for ak in cand_keys:
+                    if ak not in verified_action_vetoes and _action_matches(cyc_act, ak):
+                        verified_action_vetoes[ak] = "empirical_2cycle_trap"
+                        action_priors[ak] = -1.5
+
+    # 2. Compile strictly verified (100% retrodiction, support >= 1) symbolic DSL rules
+    bc = np.bincount(grid.ravel(), minlength=16)
+    cur_counts = {c: int(bc[c]) for c in range(16)}
+    yy, xx = np.meshgrid(
+        np.arange(h_grid, dtype=np.float32),
+        np.arange(w_grid, dtype=np.float32),
+        indexing="ij",
+    )
+
+    strict_rules = [
+        vr
+        for vr in verified_rules
+        if vr.verified and vr.support_count >= 1 and vr.retrodiction_accuracy >= 1.0 - 1e-9
+    ]
+    verified_targets: List[Tuple[float, float, Optional[int]]] = []
+    for vr in strict_rules:
+        if vr.kind in ("subgoal", "subgoal_match") and "x" in vr.params and "y" in vr.params:
+            verified_targets.append(
+                (float(vr.params["x"]), float(vr.params["y"]), vr.params.get("color"))
+            )
+
+    arch_boost = np.zeros(5, dtype=np.float32)
+
+    for vr in strict_rules:
+        p = vr.params
+        if vr.kind == "latch_guard":
+            req_col = int(p["require_color"])
+            op = str(p["op"]).lower()
+            val = float(p.get("value", 0.0))
+            effect = str(p.get("effect", "change")).lower()
+            if not _eval_numeric_op(float(cur_counts.get(req_col, 0)), op, val):
+                continue
+            for ak in cand_keys:
+                if not _action_matches(p.get("action", "*"), ak):
+                    continue
+                if effect in ("noop", "reset"):
+                    verified_action_vetoes[ak] = f"verified_latch_{effect}"
+                    action_priors[ak] = -2.5 if effect == "reset" else -2.0
+                    verified_action_bonuses.pop(ak, None)
+                elif effect in ("advance", "change", "delta_pos", "delta_neg") and ak not in verified_action_vetoes:
+                    bonus = 1.25 if effect == "advance" else 0.75
+                    verified_action_bonuses[ak] = max(verified_action_bonuses.get(ak, 0.0), bonus)
+                    action_priors[ak] = verified_action_bonuses[ak]
+
+        elif vr.kind == "hazard_zone":
+            has_bbox = all(k in p for k in ("y0", "x0", "y1", "x1"))
+            col_req = p.get("color", None)
+            if has_bbox:
+                y0, x0, y1, x1 = int(p["y0"]), int(p["x0"]), int(p["y1"]), int(p["x1"])
+                ry0, ry1 = max(0, min(h_grid, y0)), max(0, min(h_grid, y1 + 1))
+                rx0, rx1 = max(0, min(w_grid, x0)), max(0, min(w_grid, x1 + 1))
+                if ry1 > ry0 and rx1 > rx0 and (col_req is None or np.any(grid[ry0:ry1, rx0:rx1] == int(col_req))):
+                    pi_map[ry0:ry1, rx0:rx1] *= 0.25
+                    spatial_map_verified = True
+            for ak in cand_keys:
+                act_spec = p.get("action", None)
+                is_hit = False
+                if act_spec is not None and _action_matches(act_spec, ak):
+                    if has_bbox and isinstance(ak, tuple) and len(ak) == 3 and int(ak[0]) == 6:
+                        cx, cy = int(ak[1]), int(ak[2])
+                        is_hit = (int(p["x0"]) <= cx <= int(p["x1"])) and (int(p["y0"]) <= cy <= int(p["y1"]))
+                    elif col_req is None or cur_counts.get(int(col_req), 0) > 0:
+                        is_hit = True
+                elif act_spec is None and has_bbox and isinstance(ak, tuple) and len(ak) == 3 and int(ak[0]) == 6:
+                    cx, cy = int(ak[1]), int(ak[2])
+                    if (int(p["x0"]) <= cx <= int(p["x1"])) and (int(p["y0"]) <= cy <= int(p["y1"])):
+                        if col_req is None or (0 <= cy < h_grid and 0 <= cx < w_grid and int(grid[cy, cx]) == int(col_req)):
+                            is_hit = True
+                if is_hit:
+                    verified_action_vetoes[ak] = "verified_hazard_zone"
+                    action_priors[ak] = -2.5
+                    verified_action_bonuses.pop(ak, None)
+
+        elif vr.kind == "operator_delta":
+            if "from_color" in p and cur_counts.get(int(p["from_color"]), 0) <= 0:
+                continue
+            if "color" in p and ("dy" in p or "dx" in p) and cur_counts.get(int(p["color"]), 0) <= 0:
+                continue
+            is_noop_op = (
+                ("delta_pixels" in p and float(p["delta_pixels"]) == 0.0 and str(p.get("op", "eq")).lower() in ("eq", "le"))
+                or ("max_delta_pixels" in p and int(p["max_delta_pixels"]) == 0)
+                or (
+                    "dy" in p
+                    and "dx" in p
+                    and abs(float(p["dy"])) < 1e-6
+                    and abs(float(p["dx"])) < 1e-6
+                    and "from_color" not in p
+                    and "delta" not in p
+                )
+            )
+            for ak in cand_keys:
+                if not _action_matches(p.get("action"), ak):
+                    continue
+                if is_noop_op:
+                    verified_action_vetoes[ak] = "verified_operator_noop"
+                    action_priors[ak] = -1.5
+                    verified_action_bonuses.pop(ak, None)
+                elif ak not in verified_action_vetoes:
+                    bonus = 0.65
+                    if ("dy" in p or "dx" in p) and "color" in p and verified_targets:
+                        rs_c, cs_c = np.nonzero(grid == int(p["color"]))
+                        if rs_c.size > 0:
+                            cy_c, cx_c = float(rs_c.mean()), float(cs_c.mean())
+                            dy_v, dx_v = float(p.get("dy", 0.0)), float(p.get("dx", 0.0))
+                            for tx, ty, _ in verified_targets:
+                                if math.hypot((cx_c + dx_v) - tx, (cy_c + dy_v) - ty) + 1e-6 < math.hypot(cx_c - tx, cy_c - ty):
+                                    bonus = 1.10
+                    verified_action_bonuses[ak] = max(verified_action_bonuses.get(ak, 0.0), bonus)
+                    action_priors[ak] = verified_action_bonuses[ak]
+
+        elif vr.kind in ("subgoal_match", "subgoal", "spatial_focus"):
+            wf = float(p.get("weight", 1.0))
+            if vr.kind == "subgoal_match" and "archetype" in p:
+                ai = int(p["archetype"])
+                if 0 <= ai < 5:
+                    arch_boost[ai] += wf
+                    subgoal_weights_verified = True
+            if "x" in p and "y" in p:
+                sx, sy = float(p["x"]), float(p["y"])
+                gauss = np.exp(-((yy - sy) ** 2 + (xx - sx) ** 2) / (2.0 * 3.5 ** 2))
+                pi_map += wf * gauss
+                spatial_map_verified = True
+            elif all(k in p for k in ("y0", "x0", "y1", "x1")):
+                y0, x0, y1, x1 = int(p["y0"]), int(p["x0"]), int(p["y1"]), int(p["x1"])
+                pi_map[max(0, y0) : min(h_grid, y1 + 1), max(0, x0) : min(w_grid, x1 + 1)] += wf
+                spatial_map_verified = True
+
+            for ak in cand_keys:
+                if ak in verified_action_vetoes:
+                    continue
+                matched_cand = False
+                if p.get("action") is not None and _action_matches(p["action"], ak):
+                    matched_cand = True
+                elif isinstance(ak, tuple) and len(ak) == 3 and int(ak[0]) == 6:
+                    cx, cy = int(ak[1]), int(ak[2])
+                    if "x" in p and "y" in p:
+                        if max(abs(cx - int(p["x"])), abs(cy - int(p["y"]))) <= 2:
+                            matched_cand = True
+                    elif all(k in p for k in ("y0", "x0", "y1", "x1")):
+                        if int(p["x0"]) <= cx <= int(p["x1"]) and int(p["y0"]) <= cy <= int(p["y1"]):
+                            matched_cand = True
+                if matched_cand:
+                    bonus = float(min(1.5, 0.80 * wf))
+                    verified_action_bonuses[ak] = max(verified_action_bonuses.get(ak, 0.0), bonus)
+                    action_priors[ak] = verified_action_bonuses[ak]
+
+    if subgoal_weights_verified:
+        logits_sg = torch.tensor(arch_boost, dtype=torch.float32)
+        subgoal_weights = F.softmax(logits_sg, dim=-1).cpu().numpy().astype(np.float32)
+    if spatial_map_verified:
+        pi_map = np.clip(pi_map, 0.2, 4.0).astype(np.float32)
+
+    return {
+        "verified_action_vetoes": verified_action_vetoes,
+        "verified_action_bonuses": verified_action_bonuses,
+        "action_priors": action_priors,
+        "subgoal_weights": subgoal_weights,
+        "subgoal_weights_verified": subgoal_weights_verified,
+        "spatial_precision_map": pi_map,
+        "spatial_map_verified": spatial_map_verified,
+    }
+
+
+# ---------------------------------------------------------------------------
 # Main System-2 Orchestrator: `Arc3System2Bridge`
 # ---------------------------------------------------------------------------
 
@@ -1636,15 +2621,15 @@ class Arc3System2Bridge:
     """
     Grounded Multimodal Neuro-Symbolic System-2 Bridge for `DarkSnailArc3Agent`.
 
-    Replaces blind text-only digit tie-breaking and overlapping token-fraction slicing with:
-      - SARBLOH 256x256 Annotated Blueprint + <400-token Measured-Guessed Briefing,
-      - OPINE ontology-error & controllable-cycle/SCC wake trigger,
-      - Exact `offset_mapping` token-span alignment for `[G0..G4]` and `[0..K-1]`,
-      - Blank-Image Vision-Ablation Contrastive Arbiter (`2606.31257`),
-      - Fixed-DSL `@fluent`/`@latch_guard`/`@subgoal`/`@spatial_focus` synthesis with
-        strict 100% retrodiction replay verification (`Kepler`),
-      - Self-contained `bfloat16`-safe Stiefel Procrustes Callosal alignment &
-        `TTT-Consolidate` episodic failure consolidation (`2607.25299`, `2611.02104`).
+    Supports two deliberation policies via `system2_policy`:
+      - `"retrodiction_compiler"` (Zero-Regression Iteration-4 Policy; Kepler arXiv:2610.00834):
+        Skips the redundant 2nd `out_blank` forward pass (`2x` faster latency), tightens
+        default `max_new_tokens=48` with early post-DSL stopping, enforces strict 100.0%
+        non-vacuous retrodiction (`support_count >= 1`), and suppresses all unverified soft
+        `action_priors` & `subgoal_weights` (`action_priors == {}` unless backed by a
+        100%-verified rule or empirical `game_over`/2-cycle hazard veto).
+      - `"prior_injection"` (Legacy Soft Callosal Prior Mode):
+        Runs 2-pass Blank-Image Vision-Ablation + Pathway A/B soft logit/Gram fusion.
     """
 
     def __init__(
@@ -1660,12 +2645,23 @@ class Arc3System2Bridge:
         vision_ablation_beta: float = 1.0,
         enable_vision_ablation: bool = True,
         enable_dsl_generation: bool = True,
-        max_new_tokens: int = 96,
+        max_new_tokens: Optional[int] = None,
         ontology_threshold: float = 0.25,
         stall_steps_threshold: int = 12,
         system2_mode: str = "multimodal",
+        system2_policy: str = "prior_injection",
+        enable_prior_injection: Optional[bool] = None,
         seed: int = 1729,
     ):
+        if enable_prior_injection is not None:
+            resolved_policy = "prior_injection" if bool(enable_prior_injection) else "retrodiction_compiler"
+        else:
+            resolved_policy = str(system2_policy).strip().lower()
+        if resolved_policy not in VALID_SYSTEM2_POLICIES:
+            raise ValueError(
+                f"Unsupported system2_policy={system2_policy!r}; expected one of {VALID_SYSTEM2_POLICIES}"
+            )
+
         self.lh_model = lh_model
         self.tokenizer = tokenizer
         self.processor = processor
@@ -1677,7 +2673,12 @@ class Arc3System2Bridge:
         self.vision_ablation_beta = float(vision_ablation_beta)
         self.enable_vision_ablation = bool(enable_vision_ablation)
         self.enable_dsl_generation = bool(enable_dsl_generation)
-        self.max_new_tokens = int(max_new_tokens)
+        self.system2_policy = resolved_policy
+        self._explicit_max_new_tokens = max_new_tokens is not None
+        if max_new_tokens is None:
+            self.max_new_tokens = 48 if self.system2_policy == "retrodiction_compiler" else 96
+        else:
+            self.max_new_tokens = int(max_new_tokens)
         self.ontology_threshold = float(ontology_threshold)
         self.stall_steps_threshold = int(stall_steps_threshold)
         self.system2_mode = str(system2_mode)
@@ -1753,13 +2754,20 @@ class Arc3System2Bridge:
         recent_transitions: Sequence[Any],
         invariants: Mapping[str, Any] | Sequence[Any],
         candidate_actions: Sequence[Any],
+        extended_dsl: Optional[bool] = None,
     ) -> str:
+        use_ext = (
+            (self.system2_policy == "retrodiction_compiler")
+            if extended_dsl is None
+            else bool(extended_dsl)
+        )
         return build_measured_guessed_briefing(
             state_summary=state_summary,
             recent_transitions=recent_transitions,
             invariants=invariants,
             candidate_actions=candidate_actions,
             max_tokens=self.briefing_max_tokens,
+            extended_dsl=use_ext,
         )
 
     def record_failure_episode(
@@ -1923,11 +2931,23 @@ class Arc3System2Bridge:
         z_H_super: Optional[torch.Tensor] = None,
         amygdala_state: Optional[Mapping[str, Any]] = None,
         wake_reason: str = "explicit",
+        system2_policy: Optional[str] = None,
     ) -> System2DeliberationResult:
         """
         Executes a full grounded multimodal System-2 deliberation pass and returns a calibrated
         `System2DeliberationResult` consumable directly by `DarkSnailArc3Agent` from Level 1 onward.
         """
+        active_policy = (
+            str(system2_policy).strip().lower()
+            if system2_policy is not None
+            else self.system2_policy
+        )
+        if active_policy not in VALID_SYSTEM2_POLICIES:
+            raise ValueError(
+                f"Unsupported system2_policy={active_policy!r}; expected one of {VALID_SYSTEM2_POLICIES}"
+            )
+        is_retro_compiler = active_policy == "retrodiction_compiler"
+
         grid = _normalize_grid_2d(grid_64x64)
         h_grid, w_grid = grid.shape
         comp_list = _coerce_component_list(grid, components)
@@ -1945,6 +2965,7 @@ class Arc3System2Bridge:
             recent_transitions=trans_list,
             invariants=inv_payload,
             candidate_actions=cands_list,
+            extended_dsl=is_retro_compiler,
         )
         approx_tokens = estimate_token_count(briefing)
 
@@ -1955,11 +2976,42 @@ class Arc3System2Bridge:
         action_priors: Dict[Any, float] = {}
 
         if self.lh_model is None or self.system2_mode == "symbolic_offline":
-            # Pure offline calibrated fallback: still returns clean non-empty subgoal_weights & precision map
-            for idx_k, cand in enumerate(cands_list):
-                ak = cand[1] if (isinstance(cand, tuple) and len(cand) >= 2) else (
-                    cand.get("action_key", idx_k) if isinstance(cand, Mapping) else cand
+            if is_retro_compiler:
+                compiled_off = compile_retrodiction_guidance(
+                    grid,
+                    cands_list,
+                    self.verified_rules,
+                    trans_list,
+                    cur_hash=str(state_info.get("state_hash", state_info.get("cur_hash", "")) or ""),
+                    wake_reason=str(wake_reason),
                 )
+                res = System2DeliberationResult(
+                    called=False,
+                    wake_reason=wake_reason,
+                    action_priors=compiled_off["action_priors"],
+                    subgoal_weights=compiled_off["subgoal_weights"],
+                    spatial_precision_map=compiled_off["spatial_precision_map"],
+                    verified_rules=list(self.verified_rules),
+                    rejected_rules=[],
+                    vision_margin=0.0,
+                    briefing_text=briefing,
+                    briefing_approx_tokens=approx_tokens,
+                    blueprint_image=blueprint_img,
+                    z_H_modulated=z_H_super,
+                    stiefel_orthogonality_error=self.stiefel_aligner.orthogonality_error(),
+                    diagnostics={"mode": "symbolic_offline", "system2_policy": active_policy},
+                    system2_policy=active_policy,
+                    verified_action_vetoes=compiled_off["verified_action_vetoes"],
+                    verified_action_bonuses=compiled_off["verified_action_bonuses"],
+                    subgoal_weights_verified=compiled_off["subgoal_weights_verified"],
+                    spatial_map_verified=compiled_off["spatial_map_verified"],
+                )
+                self.last_result = res
+                return res
+
+            # Legacy prior_injection offline fallback
+            for idx_k, cand in enumerate(cands_list):
+                ak = _extract_candidate_action_key(cand, idx_k)
                 action_priors[ak] = 0.0
             res = System2DeliberationResult(
                 called=False,
@@ -1975,7 +3027,8 @@ class Arc3System2Bridge:
                 blueprint_image=blueprint_img,
                 z_H_modulated=z_H_super,
                 stiefel_orthogonality_error=self.stiefel_aligner.orthogonality_error(),
-                diagnostics={"mode": "symbolic_offline"},
+                diagnostics={"mode": "symbolic_offline", "system2_policy": active_policy},
+                system2_policy=active_policy,
             )
             self.last_result = res
             return res
@@ -2006,6 +3059,12 @@ class Arc3System2Bridge:
         new_verified: List[DSLRule] = []
         new_rejected: List[DSLRule] = []
         z_H_out = z_H_super
+        eff_max_new_tokens = (
+            self.max_new_tokens
+            if self._explicit_max_new_tokens
+            else (48 if is_retro_compiler else self.max_new_tokens)
+        )
+        skipped_blank_ablation = False
 
         with torch.no_grad():
             out_img = self.lh_model(**enc_img, output_hidden_states=True)
@@ -2013,9 +3072,12 @@ class Arc3System2Bridge:
             hidden_states = getattr(out_img, "hidden_states", None)
 
             # Optional Blank-Image Vision-Ablation pass (arXiv:2606.31257)
+            # Skipped in `retrodiction_compiler` mode (2x faster VLM latency: ~13s -> ~6s/call!)
             logits_blank = None
             h_blank_layer = None
-            if self.enable_vision_ablation and used_image:
+            if is_retro_compiler:
+                skipped_blank_ablation = bool(self.enable_vision_ablation and used_image)
+            elif self.enable_vision_ablation and used_image:
                 blank_img = render_blank_blueprint(self.blueprint_size)
                 enc_blank, _ = self._encode_inputs(briefing, blank_img, dev)
                 out_blank = self.lh_model(**enc_blank, output_hidden_states=True)
@@ -2025,13 +3087,12 @@ class Arc3System2Bridge:
                     idx_lb = min(self.hook_layer + 1, len(hs_blank) - 1)
                     h_blank_layer = hs_blank[idx_lb].float()
 
-            # Pathway A: Exact token-span Gram resonance (NO T_seq // 6 or T_seq // 4 slicing!)
+            # Pathway A: Exact token-span alignment & Callosal features
             if hidden_states is not None and len(hidden_states) > 0:
                 idx_l = min(self.hook_layer + 1, len(hidden_states) - 1)
                 h_layer = hidden_states[idx_l].float()
                 if h_layer.ndim == 3 and h_layer.shape[1] >= 2:
                     t_seq = int(h_layer.shape[1])
-                    # Locate exact spans for [G0..G4] and [0..valid_k-1] on the encoded prompt text
                     sg_markers = [f"[G{i}]" for i in range(5)]
                     cand_markers = [f"[{i}]" for i in range(valid_k)]
                     span_text = str(getattr(self, "_last_encoded_text", briefing) or briefing)
@@ -2041,8 +3102,6 @@ class Arc3System2Bridge:
                         sg_markers + cand_markers,
                         seq_len=t_seq,
                     )
-                    # If multimodal processor expanded `<|image|>` into extra vision tokens before the text,
-                    # shift text marker spans right by the exact vision-token expansion delta!
                     if used_image and token_spans and tok_for_spans is not None:
                         try:
                             raw_txt_ids = (
@@ -2062,75 +3121,74 @@ class Arc3System2Bridge:
                         except Exception:
                             pass
 
-                    # Vision-ablation hidden-state contrast when blank-image pass ran
-                    h_tok_raw = h_layer[0]
-                    if h_blank_layer is not None and h_blank_layer.shape == h_layer.shape:
-                        h_diff = h_tok_raw - h_blank_layer[0]
-                        h_for_gram = h_tok_raw + 0.5 * self.vision_ablation_beta * h_diff
-                    else:
-                        h_for_gram = h_tok_raw
-
-                    h_sphere = self._all_but_the_top_sphere(h_for_gram)
-                    # Query vector anchored on final non-padding prompt token(s)
-                    h_query = F.normalize(h_sphere[-1], p=2, dim=-1)
-
-                    # 5 Subgoal Archetype weights in Delta^4 (active from Level 1 onward!)
-                    sg_scores: List[float] = []
-                    for g_idx in range(5):
-                        mk = f"[G{g_idx}]"
-                        if mk in token_spans:
-                            ga, gb = token_spans[mk]
-                            ga = min(ga, t_seq - 1)
-                            gb = max(ga + 1, min(gb, t_seq))
-                            h_sub = F.normalize(h_sphere[ga:gb].mean(dim=0), p=2, dim=-1)
-                            sg_scores.append(float(torch.dot(h_sub, h_query).item()))
+                    if not is_retro_compiler:
+                        h_tok_raw = h_layer[0]
+                        if h_blank_layer is not None and h_blank_layer.shape == h_layer.shape:
+                            h_diff = h_tok_raw - h_blank_layer[0]
+                            h_for_gram = h_tok_raw + 0.5 * self.vision_ablation_beta * h_diff
                         else:
-                            sg_scores.append(0.0)
-                    sg_t = torch.tensor(sg_scores, dtype=torch.float32) / max(0.08, 0.5 * temp_g)
-                    subgoal_weights = F.softmax(sg_t, dim=-1).cpu().numpy().astype(np.float32)
+                            h_for_gram = h_tok_raw
 
-                    # Candidate action Gram resonance over exact [0]..[K-1] spans
-                    if valid_k > 0:
-                        gram_scores: List[float] = []
-                        for k_idx in range(valid_k):
-                            mk = f"[{k_idx}]"
+                        h_sphere = self._all_but_the_top_sphere(h_for_gram)
+                        h_query = F.normalize(h_sphere[-1], p=2, dim=-1)
+
+                        sg_scores: List[float] = []
+                        for g_idx in range(5):
+                            mk = f"[G{g_idx}]"
                             if mk in token_spans:
-                                ta, tb = token_spans[mk]
-                                ta = min(ta, t_seq - 1)
-                                tb = max(ta + 1, min(tb, t_seq))
-                                h_c = F.normalize(h_sphere[ta:tb].mean(dim=0), p=2, dim=-1)
-                                gram_scores.append(float(torch.dot(h_c, h_query).item()))
+                                ga, gb = token_spans[mk]
+                                ga = min(ga, t_seq - 1)
+                                gb = max(ga + 1, min(gb, t_seq))
+                                h_sub = F.normalize(h_sphere[ga:gb].mean(dim=0), p=2, dim=-1)
+                                sg_scores.append(float(torch.dot(h_sub, h_query).item()))
                             else:
-                                gram_scores.append(0.0)
-                        g_t = torch.tensor(gram_scores, dtype=torch.float32) / max(0.08, 0.5 * temp_g)
-                        p_gram_np = F.softmax(g_t, dim=-1).cpu().numpy()
-                        gram_resonance_computed = True
+                                sg_scores.append(0.0)
+                        sg_t = torch.tensor(sg_scores, dtype=torch.float32) / max(0.08, 0.5 * temp_g)
+                        subgoal_weights = F.softmax(sg_t, dim=-1).cpu().numpy().astype(np.float32)
 
-                    # Stiefel-aligned Callosal latent modulation of `z_H_super`
-                    pooled_h = h_for_gram.mean(dim=0)  # (D,)
-                    if pooled_h.numel() >= self.d_callosal:
-                        # Deterministic chunk-mean down-projection to d_callosal before Stiefel alignment
-                        d_src = int(pooled_h.numel())
-                        stride = max(1, d_src // self.d_callosal)
-                        trimmed = pooled_h[: stride * self.d_callosal].view(self.d_callosal, stride).mean(dim=-1)
-                    else:
-                        trimmed = torch.zeros(self.d_callosal, device=pooled_h.device, dtype=torch.float32)
-                        trimmed[: pooled_h.numel()] = pooled_h
+                        if valid_k > 0:
+                            gram_scores: List[float] = []
+                            for k_idx in range(valid_k):
+                                mk = f"[{k_idx}]"
+                                if mk in token_spans:
+                                    ta, tb = token_spans[mk]
+                                    ta = min(ta, t_seq - 1)
+                                    tb = max(ta + 1, min(tb, t_seq))
+                                    h_c = F.normalize(h_sphere[ta:tb].mean(dim=0), p=2, dim=-1)
+                                    gram_scores.append(float(torch.dot(h_c, h_query).item()))
+                                else:
+                                    gram_scores.append(0.0)
+                            d_hidden = max(1, int(h_sphere.shape[-1]))
+                            dim_noise_scale = math.sqrt(max(1.0, 128.0 / float(d_hidden)))
+                            g_t = torch.tensor(gram_scores, dtype=torch.float32) / (
+                                max(0.08, 0.5 * temp_g) * dim_noise_scale
+                            )
+                            p_gram_np = F.softmax(g_t, dim=-1).cpu().numpy()
+                            gram_resonance_computed = True
 
-                    aligned_r = self.stiefel_aligner.project(trimmed.to(self.stiefel_aligner.device))
-                    lifted_d = self.stiefel_aligner.lift(aligned_r)
-                    if z_H_super is not None and z_H_super.shape[-1] == self.d_callosal:
-                        inj = lifted_d.to(device=z_H_super.device, dtype=z_H_super.dtype)
-                        while inj.ndim < z_H_super.ndim:
-                            inj = inj.unsqueeze(0)
-                        alpha_shell = 0.25 * alpha_ei
-                        z_H_out = F.normalize(
-                            z_H_super.float() + alpha_shell * inj.float(), p=2, dim=-1
-                        ).to(dtype=z_H_super.dtype) * math.sqrt(float(z_H_super.shape[-1]))
-                        pathway_a_injected = True
+                        pooled_h = h_for_gram.mean(dim=0)
+                        if pooled_h.numel() >= self.d_callosal:
+                            d_src = int(pooled_h.numel())
+                            stride = max(1, d_src // self.d_callosal)
+                            trimmed = pooled_h[: stride * self.d_callosal].view(self.d_callosal, stride).mean(dim=-1)
+                        else:
+                            trimmed = torch.zeros(self.d_callosal, device=pooled_h.device, dtype=torch.float32)
+                            trimmed[: pooled_h.numel()] = pooled_h
 
-            # Pathway B: Vision-Ablation Contrastive Digit Logit Prior
-            if logits_img is not None and logits_img.ndim == 3 and valid_k > 0:
+                        aligned_r = self.stiefel_aligner.project(trimmed.to(self.stiefel_aligner.device))
+                        lifted_d = self.stiefel_aligner.lift(aligned_r)
+                        if z_H_super is not None and z_H_super.shape[-1] == self.d_callosal:
+                            inj = lifted_d.to(device=z_H_super.device, dtype=z_H_super.dtype)
+                            while inj.ndim < z_H_super.ndim:
+                                inj = inj.unsqueeze(0)
+                            alpha_shell = 0.25 * alpha_ei
+                            z_H_out = F.normalize(
+                                z_H_super.float() + alpha_shell * inj.float(), p=2, dim=-1
+                            ).to(dtype=z_H_super.dtype) * math.sqrt(float(z_H_super.shape[-1]))
+                            pathway_a_injected = True
+
+            # Pathway B: Soft Digit Logit Prior (only computed in `prior_injection` mode)
+            if not is_retro_compiler and logits_img is not None and logits_img.ndim == 3 and valid_k > 0:
                 cand_logits_img = self._extract_candidate_digit_logits(logits_img[0, -1, :], valid_k)
                 if logits_blank is not None and logits_blank.ndim == 3:
                     cand_logits_blank = self._extract_candidate_digit_logits(logits_blank[0, -1, :], valid_k)
@@ -2141,7 +3199,7 @@ class Arc3System2Bridge:
                     cand_logits_grounded = cand_logits_img
                 p_lh_np = F.softmax(cand_logits_grounded / max(0.05, temp_g), dim=-1).cpu().numpy()
 
-            # Pathway C: Optional Fixed-DSL Hypothesis Generation + 100% Retrodiction Gate
+            # Pathway C: Fixed-DSL Hypothesis Generation + 100% Retrodiction Gate
             if self.enable_dsl_generation and hasattr(self.lh_model, "generate"):
                 try:
                     pad_id = getattr(tok_for_spans, "pad_token_id", None)
@@ -2155,48 +3213,117 @@ class Arc3System2Bridge:
                             pad_id = int(eos_raw[0]) if eos_raw else None
                         elif eos_raw is not None:
                             pad_id = int(eos_raw)
+                    prompt_len = int(enc_img["input_ids"].shape[-1]) if "input_ids" in enc_img else 0
                     gen_kwargs: Dict[str, Any] = {
-                        "max_new_tokens": self.max_new_tokens,
+                        "max_new_tokens": int(eff_max_new_tokens),
                         "do_sample": False,
                     }
                     if pad_id is not None:
                         gen_kwargs["pad_token_id"] = int(pad_id)
+                    if is_retro_compiler:
+                        stop_crit = _build_dsl_stopping_criteria(tok_for_spans, prompt_len)
+                        if stop_crit is not None:
+                            gen_kwargs["stopping_criteria"] = stop_crit
                     try:
                         gen_ids = self.lh_model.generate(**enc_img, **gen_kwargs)
                     except TypeError:
-                        gen_kwargs.pop("pad_token_id", None)
-                        gen_ids = self.lh_model.generate(**enc_img, **gen_kwargs)
+                        gen_kwargs.pop("stopping_criteria", None)
+                        try:
+                            gen_ids = self.lh_model.generate(**enc_img, **gen_kwargs)
+                        except TypeError:
+                            gen_kwargs.pop("pad_token_id", None)
+                            gen_ids = self.lh_model.generate(**enc_img, **gen_kwargs)
                     if isinstance(gen_ids, str):
                         raw_generation = gen_ids
                     elif tok_for_spans is not None and hasattr(tok_for_spans, "decode"):
-                        prompt_len = int(enc_img["input_ids"].shape[-1]) if "input_ids" in enc_img else 0
                         seq_out = gen_ids[0] if (hasattr(gen_ids, "ndim") and gen_ids.ndim >= 2) else gen_ids
                         if hasattr(seq_out, "__len__") and len(seq_out) > prompt_len:
                             seq_out = seq_out[prompt_len:]
                         raw_generation = str(tok_for_spans.decode(seq_out, skip_special_tokens=True))
+                    if is_retro_compiler and raw_generation:
+                        raw_generation = _truncate_after_dsl_block(raw_generation)
                 except Exception:
                     raw_generation = ""
 
         # Parse & strictly verify any emitted DSL rules against empirical transition buffer
         if raw_generation:
             parsed_rules = parse_dsl_hypotheses(raw_generation)
-            new_verified, new_rejected = verify_rules_batch(parsed_rules, trans_list)
+            new_verified, new_rejected = verify_rules_batch(
+                parsed_rules, trans_list, strict_retrodiction=is_retro_compiler
+            )
             existing_sigs = {r.signature() for r in self.verified_rules}
             for vr in new_verified:
                 if vr.signature() not in existing_sigs:
                     self.verified_rules.append(vr)
                     existing_sigs.add(vr.signature())
 
-        # Fuse Pathway A + Pathway B into calibrated action_priors (NO 1e-5 clamping!)
-        # If vision ablation ran and detected zero grounding margin, gracefully shift weight to Gram/uniform
+        if is_retro_compiler:
+            compiled = compile_retrodiction_guidance(
+                grid,
+                cands_list,
+                self.verified_rules,
+                trans_list,
+                cur_hash=str(state_info.get("state_hash", state_info.get("cur_hash", "")) or ""),
+                wake_reason=str(wake_reason),
+            )
+            res = System2DeliberationResult(
+                called=True,
+                wake_reason=str(wake_reason),
+                action_priors=compiled["action_priors"],
+                subgoal_weights=compiled["subgoal_weights"],
+                spatial_precision_map=compiled["spatial_precision_map"],
+                verified_rules=list(self.verified_rules),
+                rejected_rules=new_rejected,
+                vision_margin=0.0,
+                briefing_text=briefing,
+                briefing_approx_tokens=approx_tokens,
+                blueprint_image=blueprint_img,
+                raw_generation=raw_generation,
+                token_spans=token_spans,
+                pathway_a_injected=False,
+                gram_resonance_computed=False,
+                z_H_modulated=z_H_out,
+                stiefel_orthogonality_error=self.stiefel_aligner.orthogonality_error(),
+                diagnostics={
+                    "system2_policy": active_policy,
+                    "used_image": used_image,
+                    "skipped_blank_ablation": skipped_blank_ablation,
+                    "effective_max_new_tokens": int(eff_max_new_tokens),
+                    "num_components": len(comp_list),
+                    "new_verified_count": len(new_verified),
+                    "new_rejected_count": len(new_rejected),
+                    "verified_veto_count": len(compiled["verified_action_vetoes"]),
+                    "verified_bonus_count": len(compiled["verified_action_bonuses"]),
+                    "calls_made": self.calls_made,
+                    "calls_this_level": self.calls_this_level,
+                },
+                system2_policy=active_policy,
+                verified_action_vetoes=compiled["verified_action_vetoes"],
+                verified_action_bonuses=compiled["verified_action_bonuses"],
+                subgoal_weights_verified=compiled["subgoal_weights_verified"],
+                spatial_map_verified=compiled["spatial_map_verified"],
+            )
+            self.last_result = res
+            return res
+
+        # Legacy `prior_injection` mode: Fuse Pathway A + Pathway B into calibrated action_priors
         vision_conf = 1.0
         if self.enable_vision_ablation and used_image:
             vision_conf = float(1.0 - math.exp(-vision_margin / 0.05)) if vision_margin > 0.0 else 0.15
 
         if valid_k > 0 and (p_lh_np is not None or p_gram_np is not None):
             if p_lh_np is not None and p_gram_np is not None:
-                w_lh = (1.0 - alpha_ei) * vision_conf
-                w_gr = alpha_ei
+                if valid_k >= 2:
+                    max_ent = math.log(float(valid_k))
+                    p_lh_c = np.clip(p_lh_np, 1e-12, 1.0)
+                    p_gr_c = np.clip(p_gram_np, 1e-12, 1.0)
+                    cert_lh = max(0.05, 1.0 - float(-np.sum(p_lh_c * np.log(p_lh_c))) / max_ent)
+                    cert_gr = max(0.05, 1.0 - float(-np.sum(p_gr_c * np.log(p_gr_c))) / max_ent)
+                else:
+                    cert_lh = 1.0
+                    cert_gr = 1.0
+                w_lh = (1.0 - alpha_ei) * vision_conf * cert_lh
+                w_gr = alpha_ei * cert_gr
                 w_sum = max(1e-6, w_lh + w_gr)
                 p_fused = (w_lh * p_lh_np + w_gr * p_gram_np) / w_sum
             elif p_lh_np is not None:
@@ -2212,18 +3339,14 @@ class Arc3System2Bridge:
             )
             for k_idx in range(valid_k):
                 cand = cands_list[k_idx]
-                ak = cand[1] if (isinstance(cand, tuple) and len(cand) >= 2) else (
-                    cand.get("action_key", k_idx) if isinstance(cand, Mapping) else cand
-                )
+                ak = _extract_candidate_action_key(cand, k_idx)
                 pk = float(p_fused[k_idx])
-                # Calibrated advantage prior in [0.0, 1.5] directly usable by System-1 scorer
                 action_priors[ak] = float(1.50 * max(0.0, pk - p_unif))
                 if isinstance(ak, tuple) and len(ak) == 3 and int(ak[0]) == 6:
                     cx_k, cy_k = float(ak[1]), float(ak[2])
                     gauss = np.exp(-((yy - cy_k) ** 2 + (xx - cx_k) ** 2) / (2.0 * 4.0 ** 2))
                     pi_map += float(1.50 * pk) * gauss
 
-            # Project verified @subgoal and @spatial_focus rules into the 64x64 spatial precision map
             for vr in self.verified_rules:
                 if vr.kind == "subgoal":
                     sx = float(vr.params["x"])
@@ -2260,14 +3383,19 @@ class Arc3System2Bridge:
             z_H_modulated=z_H_out,
             stiefel_orthogonality_error=self.stiefel_aligner.orthogonality_error(),
             diagnostics={
+                "system2_policy": active_policy,
                 "used_image": used_image,
                 "vision_confidence": vision_conf,
+                "effective_max_new_tokens": int(eff_max_new_tokens),
                 "num_components": len(comp_list),
                 "new_verified_count": len(new_verified),
                 "new_rejected_count": len(new_rejected),
                 "calls_made": self.calls_made,
                 "calls_this_level": self.calls_this_level,
             },
+            system2_policy=active_policy,
+            subgoal_weights_verified=True,
+            spatial_map_verified=True,
         )
         self.last_result = res
         return res
@@ -2276,6 +3404,7 @@ class Arc3System2Bridge:
 __all__ = [
     "ARC3_PALETTE_RGB",
     "SUBGOAL_ARCHETYPE_LABELS",
+    "VALID_SYSTEM2_POLICIES",
     "BlueprintComponent",
     "DSLRule",
     "ObservedTransition",
@@ -2292,6 +3421,7 @@ __all__ = [
     "parse_dsl_hypotheses",
     "verify_hypothesis_retrodiction",
     "verify_rules_batch",
+    "compile_retrodiction_guidance",
     "locate_token_spans",
     "vision_ablation_contrast",
     "project_stiefel_orthogonal",

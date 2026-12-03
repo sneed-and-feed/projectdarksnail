@@ -66,7 +66,7 @@ def _require_arc_runtime() -> None:
         ) from _ARCENGINE_IMPORT_ERROR
 
 from darksnail.arc3 import DarkSnailArc3Agent, _frame_to_2d_numpy
-from darksnail.arc3_system2 import Arc3System2Bridge
+from darksnail.arc3_system2 import VALID_SYSTEM2_POLICIES, Arc3System2Bridge
 
 
 def run_random_legal_episode(env: Any, max_actions: int = 400, seed: int = 0) -> Dict[str, Any]:
@@ -374,6 +374,7 @@ def evaluate_condition(
     processor: Any | None = None,
     system2_mode: str = "symbolic_offline",
     hook_layer: int = 29,
+    system2_policy: str = "retrodiction_compiler",
 ) -> Dict[str, Any]:
     _require_arc_runtime()
     arc = Arcade(operation_mode=OperationMode.OFFLINE, environments_dir=str(env_dir))
@@ -389,7 +390,15 @@ def evaluate_condition(
         elif condition_name == "unshielded_greedy":
             res = run_unshielded_greedy_episode(env, max_actions=max_actions, seed=seed + idx)
         elif condition_name == "darksnail_v2_arc3":
-            agent = DarkSnailArc3Agent(max_actions=max_actions, seed=seed)
+            try:
+                agent = DarkSnailArc3Agent(
+                    max_actions=max_actions,
+                    seed=seed,
+                    system2_policy=system2_policy,
+                )
+            except TypeError:
+                agent = DarkSnailArc3Agent(max_actions=max_actions, seed=seed)
+                setattr(agent, "system2_policy", system2_policy)
             if lh_model is not None and system2_mode != "symbolic_offline":
                 try:
                     agent.attach_gemma4_system2(
@@ -398,9 +407,19 @@ def evaluate_condition(
                         processor=processor,
                         hook_layer=hook_layer,
                         system2_mode=system2_mode,
+                        system2_policy=system2_policy,
                     )
                 except TypeError:
-                    agent.attach_gemma4_system2(lh_model, tokenizer=tokenizer, hook_layer=hook_layer)
+                    try:
+                        agent.attach_gemma4_system2(
+                            lh_model,
+                            tokenizer=tokenizer,
+                            processor=processor,
+                            hook_layer=hook_layer,
+                            system2_mode=system2_mode,
+                        )
+                    except TypeError:
+                        agent.attach_gemma4_system2(lh_model, tokenizer=tokenizer, hook_layer=hook_layer)
                 if getattr(agent, "system2_bridge", None) is None:
                     agent.system2_bridge = Arc3System2Bridge(
                         lh_model=lh_model,
@@ -408,8 +427,15 @@ def evaluate_condition(
                         processor=processor,
                         hook_layer=hook_layer,
                         system2_mode=system2_mode,
+                        system2_policy=system2_policy,
                         seed=seed,
                     )
+                else:
+                    agent.system2_bridge.system2_policy = system2_policy
+                    if not getattr(agent.system2_bridge, "_explicit_max_new_tokens", False):
+                        agent.system2_bridge.max_new_tokens = (
+                            48 if system2_policy == "retrodiction_compiler" else 96
+                        )
             res = agent.play_game(env, max_actions=max_actions)
         else:
             raise ValueError(f"Unknown condition: {condition_name}")
@@ -530,6 +556,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="System-2 deliberation mode (default: 'multimodal' if --gemma4-model is set, else 'symbolic_offline').",
     )
     parser.add_argument(
+        "--system2-policy",
+        type=str,
+        default="retrodiction_compiler",
+        choices=list(VALID_SYSTEM2_POLICIES),
+        help="System-2 gating policy: 'retrodiction_compiler' (default, 0-regression 100%% replay gate) or 'prior_injection'.",
+    )
+    parser.add_argument(
         "--gemma4-dtype",
         type=str,
         default="bfloat16",
@@ -594,7 +627,11 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
     results_by_cond: Dict[str, Dict[str, Any]] = existing_summary.get("conditions", {})
 
     for cond in conditions:
-        print(f"\n=== Evaluating Condition: {cond} (max_actions={args.max_actions}, system2_mode={effective_system2_mode}) ===", flush=True)
+        print(
+            f"\n=== Evaluating Condition: {cond} (max_actions={args.max_actions}, "
+            f"system2_mode={effective_system2_mode}, system2_policy={args.system2_policy}) ===",
+            flush=True,
+        )
         cond_res = evaluate_condition(
             cond,
             env_dir=env_dir,
@@ -606,6 +643,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
             processor=processor if cond == "darksnail_v2_arc3" else None,
             system2_mode=effective_system2_mode if cond == "darksnail_v2_arc3" else "symbolic_offline",
             hook_layer=args.hook_layer,
+            system2_policy=args.system2_policy,
         )
         if cond in existing_summary.get("conditions", {}) and len(game_ids) < len(all_game_ids):
             prev_games = {g["game_id"].split("-")[0]: g for g in existing_summary["conditions"][cond].get("per_game", [])}
@@ -661,6 +699,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         "max_actions_per_game": args.max_actions,
         "seed": args.seed,
         "system2_mode": effective_system2_mode,
+        "system2_policy": args.system2_policy,
         "gemma4_model": args.gemma4_model,
         "gemma4_dtype": args.gemma4_dtype if args.gemma4_model else None,
         "conditions": results_by_cond,
