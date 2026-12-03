@@ -1,0 +1,1064 @@
+{
+  "benchmark": "ARC-AGI-3 Public Offline Suite (25 Games, 183 Levels)",
+  "commit": "f0b293d",
+  "max_actions_per_game": 1000,
+  "seed": 0,
+  "system2_mode": "multimodal",
+  "gemma4_model": "google/gemma-4-31B-it",
+  "gemma4_dtype": "bfloat16",
+  "conditions": {
+    "darksnail_v2_arc3": {
+      "condition": "darksnail_v2_arc3",
+      "max_actions_per_game": 1000,
+      "num_games": 25,
+      "total_levels_available": 183,
+      "total_levels_completed": 65,
+      "level_completion_rate_pct": 35.52,
+      "games_with_at_least_1_level_completed": 24,
+      "games_with_at_least_1_level_pct": 96.0,
+      "full_games_won": 5,
+      "official_rhae_scorecard_score_pct": 22.5812,
+      "total_actions_taken": 21635,
+      "total_tropical_rules_induced": 7069,
+      "total_fsa_latch_states_discovered": 85,
+      "mean_actions_per_completed_level": 332.85,
+      "wall_time_sec": 3471.12,
+      "per_game": [
+        {
+          "game_id": "ar25-0c556536",
+          "state": "NOT_FINISHED",
+          "won": false,
+          "levels_completed": 1,
+          "win_levels": 8,
+          "actions_taken": 1000,
+          "resets_taken": 4,
+          "level_completion_steps": [
+            [
+              1,
+              172
+            ]
+          ],
+          "unique_nope_states_visited": 147,
+          "clock_pixels_masked": 64,
+          "remote_actuators_discovered": 160,
+          "tropical_rules_induced": 198,
+          "fsa_latch_states_discovered": 4,
+          "gemma4_calls_made": 6,
+          "last_amygdala_state": {
+            "valence": -0.2572,
+            "uncertainty": 0.7763,
+            "urgency": 0.8793,
+            "gamma_E": 0.0356,
+            "gamma_I": 1.7621,
+            "temperature": 0.0886,
+            "reasoning_steps": 8,
+            "bypass_active": false,
+            "reflex_decision": "Escalate to System 2",
+            "should_call_gemma4_system2": true
+          },
+          "wall_time_sec": 119.772,
+          "official_rhae_score": 0.09614806802475812
+        },
+        {
+          "game_id": "bp35-0a0ad940",
+          "state": "NOT_FINISHED",
+          "won": false,
+          "levels_completed": 1,
+          "win_levels": 9,
+          "actions_taken": 1000,
+          "resets_taken": 70,
+          "level_completion_steps": [
+            [
+              1,
+              232
+            ]
+          ],
+          "unique_nope_states_visited": 379,
+          "clock_pixels_masked": 64,
+          "remote_actuators_discovered": 12,
+          "tropical_rules_induced": 410,
+          "fsa_latch_states_discovered": 52,
+          "gemma4_calls_made": 12,
+          "last_amygdala_state": {
+            "valence": 0.0,
+            "uncertainty": 0.8545,
+            "urgency": 0.46,
+            "gamma_E": 0.0377,
+            "gamma_I": 1.575,
+            "temperature": 0.1259,
+            "reasoning_steps": 5,
+            "bypass_active": false,
+            "reflex_decision": "Escalate to System 2",
+            "should_call_gemma4_system2": true
+          },
+          "wall_time_sec": 218.419,
+          "official_rhae_score": 0.018207491082045186
+        },
+        {
+          "game_id": "cd82-fb555c5d",
+          "state": "NOT_FINISHED",
+          "won": false,
+          "levels_completed": 2,
+          "win_levels": 6,
+          "actions_taken": 1000,
+          "resets_taken": 8,
+          "level_completion_steps": [
+            [
+              1,
+              182
+            ],
+            [
+              2,
+              704
+            ]
+          ],
+          "unique_nope_states_visited": 87,
+          "clock_pixels_masked": 64,
+          "remote_actuators_discovered": 18,
+          "tropical_rules_induced": 124,
+          "fsa_latch_states_discovered": 1,
+          "gemma4_calls_made": 18,
+          "last_amygdala_state": {
+            "valence": -0.1606,
+            "uncertainty": 0.8603,
+            "urgency": 0.8724,
+            "gamma_E": 0.0187,
+            "gamma_I": 1.8944,
+            "temperature": 0.0886,
+            "reasoning_steps": 9,
+            "bypass_active": false,
+            "reflex_decision": "Escalate to System 2",
+            "should_call_gemma4_system2": true
+          },
+          "wall_time_sec": 266.002,
+          "official_rhae_score": 0.43711078097911277
+        },
+        {
+          "game_id": "cn04-2fe56bfb",
+          "state": "WIN",
+          "won": true,
+          "levels_completed": 6,
+          "win_levels": 6,
+          "actions_taken": 186,
+          "resets_taken": 0,
+          "level_completion_steps": [
+            [
+              1,
+              13
+            ],
+            [
+              2,
+              43
+            ],
+            [
+              3,
+              66
+            ],
+            [
+              4,
+              98
+            ],
+            [
+              5,
+              145
+            ],
+            [
+              6,
+              186
+            ]
+          ],
+          "unique_nope_states_visited": 41,
+          "clock_pixels_masked": 32,
+          "remote_actuators_discovered": 6,
+          "tropical_rules_induced": 40,
+          "fsa_latch_states_discovered": 1,
+          "gemma4_calls_made": 0,
+          "last_amygdala_state": {
+            "valence": 0.2414,
+            "uncertainty": 0.1,
+            "urgency": 0.1047,
+            "gamma_E": 0.8849,
+            "gamma_I": 0.5524,
+            "temperature": 0.4959,
+            "reasoning_steps": 1,
+            "bypass_active": true,
+            "reflex_decision": "System 1 (Reflex Bypass)",
+            "should_call_gemma4_system2": false
+          },
+          "wall_time_sec": 2.203,
+          "official_rhae_score": 100.0
+        },
+        {
+          "game_id": "dc22-fdcac232",
+          "state": "NOT_FINISHED",
+          "won": false,
+          "levels_completed": 1,
+          "win_levels": 6,
+          "actions_taken": 1000,
+          "resets_taken": 10,
+          "level_completion_steps": [
+            [
+              1,
+              679
+            ]
+          ],
+          "unique_nope_states_visited": 101,
+          "clock_pixels_masked": 64,
+          "remote_actuators_discovered": 2,
+          "tropical_rules_induced": 235,
+          "fsa_latch_states_discovered": 1,
+          "gemma4_calls_made": 12,
+          "last_amygdala_state": {
+            "valence": -0.0394,
+            "uncertainty": 0.7715,
+            "urgency": 0.5699,
+            "gamma_E": 0.0644,
+            "gamma_I": 1.5226,
+            "temperature": 0.1224,
+            "reasoning_steps": 5,
+            "bypass_active": false,
+            "reflex_decision": "Escalate to System 2",
+            "should_call_gemma4_system2": true
+          },
+          "wall_time_sec": 188.802,
+          "official_rhae_score": 0.03595383160324239
+        },
+        {
+          "game_id": "ft09-0d8bbf25",
+          "state": "NOT_FINISHED",
+          "won": false,
+          "levels_completed": 1,
+          "win_levels": 6,
+          "actions_taken": 1000,
+          "resets_taken": 24,
+          "level_completion_steps": [
+            [
+              1,
+              814
+            ]
+          ],
+          "unique_nope_states_visited": 87,
+          "clock_pixels_masked": 64,
+          "remote_actuators_discovered": 0,
+          "tropical_rules_induced": 132,
+          "fsa_latch_states_discovered": 1,
+          "gemma4_calls_made": 12,
+          "last_amygdala_state": {
+            "valence": 0.1065,
+            "uncertainty": 0.1,
+            "urgency": 0.3379,
+            "gamma_E": 0.6864,
+            "gamma_I": 0.7475,
+            "temperature": 0.3515,
+            "reasoning_steps": 2,
+            "bypass_active": false,
+            "reflex_decision": "Escalate to System 2",
+            "should_call_gemma4_system2": false
+          },
+          "wall_time_sec": 188.042,
+          "official_rhae_score": 0.013288281101548914
+        },
+        {
+          "game_id": "g50t-5849a774",
+          "state": "NOT_FINISHED",
+          "won": false,
+          "levels_completed": 0,
+          "win_levels": 7,
+          "actions_taken": 1000,
+          "resets_taken": 7,
+          "level_completion_steps": [],
+          "unique_nope_states_visited": 116,
+          "clock_pixels_masked": 64,
+          "remote_actuators_discovered": 0,
+          "tropical_rules_induced": 224,
+          "fsa_latch_states_discovered": 3,
+          "gemma4_calls_made": 6,
+          "last_amygdala_state": {
+            "valence": 0.2926,
+            "uncertainty": 0.1,
+            "urgency": 0.3998,
+            "gamma_E": 0.7023,
+            "gamma_I": 0.766,
+            "temperature": 0.375,
+            "reasoning_steps": 2,
+            "bypass_active": false,
+            "reflex_decision": "Escalate to System 2",
+            "should_call_gemma4_system2": false
+          },
+          "wall_time_sec": 103.656,
+          "official_rhae_score": 0.0
+        },
+        {
+          "game_id": "ka59-38d34dbb",
+          "state": "NOT_FINISHED",
+          "won": false,
+          "levels_completed": 3,
+          "win_levels": 7,
+          "actions_taken": 1000,
+          "resets_taken": 6,
+          "level_completion_steps": [
+            [
+              1,
+              11
+            ],
+            [
+              2,
+              59
+            ],
+            [
+              3,
+              140
+            ]
+          ],
+          "unique_nope_states_visited": 47,
+          "clock_pixels_masked": 64,
+          "remote_actuators_discovered": 0,
+          "tropical_rules_induced": 52,
+          "fsa_latch_states_discovered": 2,
+          "gemma4_calls_made": 6,
+          "last_amygdala_state": {
+            "valence": 0.0106,
+            "uncertainty": 0.7763,
+            "urgency": 0.7762,
+            "gamma_E": 0.0486,
+            "gamma_I": 1.6833,
+            "temperature": 0.109,
+            "reasoning_steps": 7,
+            "bypass_active": false,
+            "reflex_decision": "Escalate to System 2",
+            "should_call_gemma4_system2": true
+          },
+          "wall_time_sec": 105.134,
+          "official_rhae_score": 16.568930041152264
+        },
+        {
+          "game_id": "lf52-271a04aa",
+          "state": "NOT_FINISHED",
+          "won": false,
+          "levels_completed": 1,
+          "win_levels": 10,
+          "actions_taken": 1000,
+          "resets_taken": 1,
+          "level_completion_steps": [
+            [
+              1,
+              74
+            ]
+          ],
+          "unique_nope_states_visited": 96,
+          "clock_pixels_masked": 64,
+          "remote_actuators_discovered": 24,
+          "tropical_rules_induced": 248,
+          "fsa_latch_states_discovered": 1,
+          "gemma4_calls_made": 10,
+          "last_amygdala_state": {
+            "valence": -0.0316,
+            "uncertainty": 0.5219,
+            "urgency": 0.8999,
+            "gamma_E": 0.1204,
+            "gamma_I": 1.4474,
+            "temperature": 0.1214,
+            "reasoning_steps": 6,
+            "bypass_active": false,
+            "reflex_decision": "Escalate to System 2",
+            "should_call_gemma4_system2": false
+          },
+          "wall_time_sec": 164.193,
+          "official_rhae_score": 0.33999601567169135
+        },
+        {
+          "game_id": "lp85-305b61c3",
+          "state": "NOT_FINISHED",
+          "won": false,
+          "levels_completed": 1,
+          "win_levels": 8,
+          "actions_taken": 1000,
+          "resets_taken": 15,
+          "level_completion_steps": [
+            [
+              1,
+              13
+            ]
+          ],
+          "unique_nope_states_visited": 763,
+          "clock_pixels_masked": 64,
+          "remote_actuators_discovered": 6,
+          "tropical_rules_induced": 858,
+          "fsa_latch_states_discovered": 1,
+          "gemma4_calls_made": 7,
+          "last_amygdala_state": {
+            "valence": 0.1908,
+            "uncertainty": 0.1,
+            "urgency": 0.1048,
+            "gamma_E": 0.8658,
+            "gamma_I": 0.5599,
+            "temperature": 0.4785,
+            "reasoning_steps": 1,
+            "bypass_active": true,
+            "reflex_decision": "System 1 (Reflex Bypass)",
+            "should_call_gemma4_system2": false
+          },
+          "wall_time_sec": 131.254,
+          "official_rhae_score": 2.7777777777777777
+        },
+        {
+          "game_id": "ls20-9607627b",
+          "state": "NOT_FINISHED",
+          "won": false,
+          "levels_completed": 1,
+          "win_levels": 7,
+          "actions_taken": 1000,
+          "resets_taken": 12,
+          "level_completion_steps": [
+            [
+              1,
+              206
+            ]
+          ],
+          "unique_nope_states_visited": 322,
+          "clock_pixels_masked": 52,
+          "remote_actuators_discovered": 0,
+          "tropical_rules_induced": 516,
+          "fsa_latch_states_discovered": 1,
+          "gemma4_calls_made": 12,
+          "last_amygdala_state": {
+            "valence": 0.2325,
+            "uncertainty": 0.1,
+            "urgency": 0.3379,
+            "gamma_E": 0.7263,
+            "gamma_I": 0.7286,
+            "temperature": 0.3848,
+            "reasoning_steps": 2,
+            "bypass_active": false,
+            "reflex_decision": "Escalate to System 2",
+            "should_call_gemma4_system2": false
+          },
+          "wall_time_sec": 190.453,
+          "official_rhae_score": 0.04073360893042295
+        },
+        {
+          "game_id": "m0r0-492f87ba",
+          "state": "NOT_FINISHED",
+          "won": false,
+          "levels_completed": 1,
+          "win_levels": 6,
+          "actions_taken": 1000,
+          "resets_taken": 6,
+          "level_completion_steps": [
+            [
+              1,
+              55
+            ]
+          ],
+          "unique_nope_states_visited": 131,
+          "clock_pixels_masked": 128,
+          "remote_actuators_discovered": 0,
+          "tropical_rules_induced": 285,
+          "fsa_latch_states_discovered": 1,
+          "gemma4_calls_made": 6,
+          "last_amygdala_state": {
+            "valence": -0.2815,
+            "uncertainty": 0.196,
+            "urgency": 0.2142,
+            "gamma_E": 0.5288,
+            "gamma_I": 0.6991,
+            "temperature": 0.2487,
+            "reasoning_steps": 2,
+            "bypass_active": false,
+            "reflex_decision": "Escalate to System 2",
+            "should_call_gemma4_system2": false
+          },
+          "wall_time_sec": 105.346,
+          "official_rhae_score": 1.4167650531286893
+        },
+        {
+          "game_id": "r11l-495a7899",
+          "state": "NOT_FINISHED",
+          "won": false,
+          "levels_completed": 1,
+          "win_levels": 6,
+          "actions_taken": 1000,
+          "resets_taken": 18,
+          "level_completion_steps": [
+            [
+              1,
+              158
+            ]
+          ],
+          "unique_nope_states_visited": 402,
+          "clock_pixels_masked": 64,
+          "remote_actuators_discovered": 116,
+          "tropical_rules_induced": 627,
+          "fsa_latch_states_discovered": 2,
+          "gemma4_calls_made": 11,
+          "last_amygdala_state": {
+            "valence": 0.0037,
+            "uncertainty": 0.5232,
+            "urgency": 0.8106,
+            "gamma_E": 0.1427,
+            "gamma_I": 1.3811,
+            "temperature": 0.1322,
+            "reasoning_steps": 5,
+            "bypass_active": false,
+            "reflex_decision": "Escalate to System 2",
+            "should_call_gemma4_system2": false
+          },
+          "wall_time_sec": 178.198,
+          "official_rhae_score": 0.09232342191803815
+        },
+        {
+          "game_id": "re86-8af5384d",
+          "state": "WIN",
+          "won": true,
+          "levels_completed": 8,
+          "win_levels": 8,
+          "actions_taken": 611,
+          "resets_taken": 0,
+          "level_completion_steps": [
+            [
+              1,
+              20
+            ],
+            [
+              2,
+              56
+            ],
+            [
+              3,
+              103
+            ],
+            [
+              4,
+              171
+            ],
+            [
+              5,
+              266
+            ],
+            [
+              6,
+              329
+            ],
+            [
+              7,
+              450
+            ],
+            [
+              8,
+              611
+            ]
+          ],
+          "unique_nope_states_visited": 161,
+          "clock_pixels_masked": 64,
+          "remote_actuators_discovered": 0,
+          "tropical_rules_induced": 160,
+          "fsa_latch_states_discovered": 1,
+          "gemma4_calls_made": 0,
+          "last_amygdala_state": {
+            "valence": 0.2595,
+            "uncertainty": 0.1,
+            "urgency": 0.2829,
+            "gamma_E": 0.7716,
+            "gamma_I": 0.6833,
+            "temperature": 0.415,
+            "reasoning_steps": 1,
+            "bypass_active": false,
+            "reflex_decision": "Escalate to System 2",
+            "should_call_gemma4_system2": false
+          },
+          "wall_time_sec": 10.525,
+          "official_rhae_score": 100.0
+        },
+        {
+          "game_id": "s5i5-18d95033",
+          "state": "NOT_FINISHED",
+          "won": false,
+          "levels_completed": 1,
+          "win_levels": 8,
+          "actions_taken": 1000,
+          "resets_taken": 15,
+          "level_completion_steps": [
+            [
+              1,
+              683
+            ]
+          ],
+          "unique_nope_states_visited": 159,
+          "clock_pixels_masked": 64,
+          "remote_actuators_discovered": 7,
+          "tropical_rules_induced": 200,
+          "fsa_latch_states_discovered": 2,
+          "gemma4_calls_made": 12,
+          "last_amygdala_state": {
+            "valence": -0.1102,
+            "uncertainty": 0.7116,
+            "urgency": 0.5012,
+            "gamma_E": 0.095,
+            "gamma_I": 1.3823,
+            "temperature": 0.1297,
+            "reasoning_steps": 5,
+            "bypass_active": false,
+            "reflex_decision": "Escalate to System 2",
+            "should_call_gemma4_system2": false
+          },
+          "wall_time_sec": 186.129,
+          "official_rhae_score": 0.0023818591887721065
+        },
+        {
+          "game_id": "sb26-7fbdac44",
+          "state": "WIN",
+          "won": true,
+          "levels_completed": 8,
+          "win_levels": 8,
+          "actions_taken": 124,
+          "resets_taken": 0,
+          "level_completion_steps": [
+            [
+              1,
+              9
+            ],
+            [
+              2,
+              24
+            ],
+            [
+              3,
+              39
+            ],
+            [
+              4,
+              54
+            ],
+            [
+              5,
+              71
+            ],
+            [
+              6,
+              90
+            ],
+            [
+              7,
+              107
+            ],
+            [
+              8,
+              124
+            ]
+          ],
+          "unique_nope_states_visited": 17,
+          "clock_pixels_masked": 0,
+          "remote_actuators_discovered": 8,
+          "tropical_rules_induced": 16,
+          "fsa_latch_states_discovered": 1,
+          "gemma4_calls_made": 0,
+          "last_amygdala_state": {
+            "valence": 0.2275,
+            "uncertainty": 0.1,
+            "urgency": 0.1047,
+            "gamma_E": 0.8797,
+            "gamma_I": 0.5544,
+            "temperature": 0.4912,
+            "reasoning_steps": 1,
+            "bypass_active": true,
+            "reflex_decision": "System 1 (Reflex Bypass)",
+            "should_call_gemma4_system2": false
+          },
+          "wall_time_sec": 1.85,
+          "official_rhae_score": 100.0
+        },
+        {
+          "game_id": "sc25-635fd71a",
+          "state": "NOT_FINISHED",
+          "won": false,
+          "levels_completed": 1,
+          "win_levels": 6,
+          "actions_taken": 1000,
+          "resets_taken": 30,
+          "level_completion_steps": [
+            [
+              1,
+              227
+            ]
+          ],
+          "unique_nope_states_visited": 319,
+          "clock_pixels_masked": 128,
+          "remote_actuators_discovered": 3,
+          "tropical_rules_induced": 493,
+          "fsa_latch_states_discovered": 1,
+          "gemma4_calls_made": 12,
+          "last_amygdala_state": {
+            "valence": 0.2275,
+            "uncertainty": 0.1,
+            "urgency": 0.283,
+            "gamma_E": 0.7613,
+            "gamma_I": 0.6881,
+            "temperature": 0.4062,
+            "reasoning_steps": 1,
+            "bypass_active": false,
+            "reflex_decision": "Escalate to System 2",
+            "should_call_gemma4_system2": false
+          },
+          "wall_time_sec": 223.678,
+          "official_rhae_score": 0.11976612337574127
+        },
+        {
+          "game_id": "sk48-d8078629",
+          "state": "WIN",
+          "won": true,
+          "levels_completed": 8,
+          "win_levels": 8,
+          "actions_taken": 498,
+          "resets_taken": 0,
+          "level_completion_steps": [
+            [
+              1,
+              16
+            ],
+            [
+              2,
+              61
+            ],
+            [
+              3,
+              108
+            ],
+            [
+              4,
+              151
+            ],
+            [
+              5,
+              259
+            ],
+            [
+              6,
+              357
+            ],
+            [
+              7,
+              413
+            ],
+            [
+              8,
+              498
+            ]
+          ],
+          "unique_nope_states_visited": 85,
+          "clock_pixels_masked": 64,
+          "remote_actuators_discovered": 3,
+          "tropical_rules_induced": 84,
+          "fsa_latch_states_discovered": 1,
+          "gemma4_calls_made": 0,
+          "last_amygdala_state": {
+            "valence": 0.2275,
+            "uncertainty": 0.1,
+            "urgency": 0.1047,
+            "gamma_E": 0.8797,
+            "gamma_I": 0.5544,
+            "temperature": 0.4912,
+            "reasoning_steps": 1,
+            "bypass_active": true,
+            "reflex_decision": "System 1 (Reflex Bypass)",
+            "should_call_gemma4_system2": false
+          },
+          "wall_time_sec": 11.806,
+          "official_rhae_score": 100.0
+        },
+        {
+          "game_id": "sp80-589a99af",
+          "state": "NOT_FINISHED",
+          "won": false,
+          "levels_completed": 1,
+          "win_levels": 6,
+          "actions_taken": 1000,
+          "resets_taken": 52,
+          "level_completion_steps": [
+            [
+              1,
+              43
+            ]
+          ],
+          "unique_nope_states_visited": 229,
+          "clock_pixels_masked": 128,
+          "remote_actuators_discovered": 0,
+          "tropical_rules_induced": 397,
+          "fsa_latch_states_discovered": 1,
+          "gemma4_calls_made": 6,
+          "last_amygdala_state": {
+            "valence": -0.0008,
+            "uncertainty": 0.7459,
+            "urgency": 0.4599,
+            "gamma_E": 0.0868,
+            "gamma_I": 1.4013,
+            "temperature": 0.1393,
+            "reasoning_steps": 4,
+            "bypass_active": false,
+            "reflex_decision": "Escalate to System 2",
+            "should_call_gemma4_system2": false
+          },
+          "wall_time_sec": 101.943,
+          "official_rhae_score": 3.917175307115815
+        },
+        {
+          "game_id": "su15-1944f8ab",
+          "state": "NOT_FINISHED",
+          "won": false,
+          "levels_completed": 1,
+          "win_levels": 9,
+          "actions_taken": 1000,
+          "resets_taken": 41,
+          "level_completion_steps": [
+            [
+              1,
+              19
+            ]
+          ],
+          "unique_nope_states_visited": 146,
+          "clock_pixels_masked": 64,
+          "remote_actuators_discovered": 3,
+          "tropical_rules_induced": 228,
+          "fsa_latch_states_discovered": 1,
+          "gemma4_calls_made": 6,
+          "last_amygdala_state": {
+            "valence": -0.1967,
+            "uncertainty": 0.8088,
+            "urgency": 0.6524,
+            "gamma_E": 0.041,
+            "gamma_I": 1.6436,
+            "temperature": 0.102,
+            "reasoning_steps": 7,
+            "bypass_active": false,
+            "reflex_decision": "Escalate to System 2",
+            "should_call_gemma4_system2": true
+          },
+          "wall_time_sec": 106.288,
+          "official_rhae_score": 2.2222222222222223
+        },
+        {
+          "game_id": "tn36-ef4dde99",
+          "state": "NOT_FINISHED",
+          "won": false,
+          "levels_completed": 1,
+          "win_levels": 7,
+          "actions_taken": 1000,
+          "resets_taken": 15,
+          "level_completion_steps": [
+            [
+              1,
+              14
+            ]
+          ],
+          "unique_nope_states_visited": 639,
+          "clock_pixels_masked": 61,
+          "remote_actuators_discovered": 3,
+          "tropical_rules_induced": 781,
+          "fsa_latch_states_discovered": 2,
+          "gemma4_calls_made": 8,
+          "last_amygdala_state": {
+            "valence": 0.2032,
+            "uncertainty": 0.1,
+            "urgency": 0.5147,
+            "gamma_E": 0.601,
+            "gamma_I": 0.8655,
+            "temperature": 0.3146,
+            "reasoning_steps": 2,
+            "bypass_active": false,
+            "reflex_decision": "Escalate to System 2",
+            "should_call_gemma4_system2": false
+          },
+          "wall_time_sec": 153.617,
+          "official_rhae_score": 3.571428571428571
+        },
+        {
+          "game_id": "tr87-cd924810",
+          "state": "WIN",
+          "won": true,
+          "levels_completed": 6,
+          "win_levels": 6,
+          "actions_taken": 216,
+          "resets_taken": 0,
+          "level_completion_steps": [
+            [
+              1,
+              35
+            ],
+            [
+              2,
+              65
+            ],
+            [
+              3,
+              104
+            ],
+            [
+              4,
+              133
+            ],
+            [
+              5,
+              162
+            ],
+            [
+              6,
+              216
+            ]
+          ],
+          "unique_nope_states_visited": 54,
+          "clock_pixels_masked": 64,
+          "remote_actuators_discovered": 0,
+          "tropical_rules_induced": 53,
+          "fsa_latch_states_discovered": 1,
+          "gemma4_calls_made": 0,
+          "last_amygdala_state": {
+            "valence": 0.2126,
+            "uncertainty": 0.1,
+            "urgency": 0.1048,
+            "gamma_E": 0.8741,
+            "gamma_I": 0.5567,
+            "temperature": 0.4861,
+            "reasoning_steps": 1,
+            "bypass_active": true,
+            "reflex_decision": "System 1 (Reflex Bypass)",
+            "should_call_gemma4_system2": false
+          },
+          "wall_time_sec": 6.421,
+          "official_rhae_score": 100.0
+        },
+        {
+          "game_id": "tu93-0768757b",
+          "state": "GAME_OVER",
+          "won": false,
+          "levels_completed": 3,
+          "win_levels": 9,
+          "actions_taken": 1000,
+          "resets_taken": 35,
+          "level_completion_steps": [
+            [
+              1,
+              149
+            ],
+            [
+              2,
+              185
+            ],
+            [
+              3,
+              778
+            ]
+          ],
+          "unique_nope_states_visited": 43,
+          "clock_pixels_masked": 64,
+          "remote_actuators_discovered": 0,
+          "tropical_rules_induced": 54,
+          "fsa_latch_states_discovered": 1,
+          "gemma4_calls_made": 20,
+          "last_amygdala_state": {
+            "valence": -0.2409,
+            "uncertainty": 0.62,
+            "urgency": 0.4686,
+            "gamma_E": 0.1388,
+            "gamma_I": 1.2358,
+            "temperature": 0.1316,
+            "reasoning_steps": 4,
+            "bypass_active": false,
+            "reflex_decision": "Escalate to System 2",
+            "should_call_gemma4_system2": true
+          },
+          "wall_time_sec": 299.718,
+          "official_rhae_score": 0.9359652533706913
+        },
+        {
+          "game_id": "vc33-5430563c",
+          "state": "NOT_FINISHED",
+          "won": false,
+          "levels_completed": 2,
+          "win_levels": 7,
+          "actions_taken": 1000,
+          "resets_taken": 13,
+          "level_completion_steps": [
+            [
+              1,
+              3
+            ],
+            [
+              2,
+              182
+            ]
+          ],
+          "unique_nope_states_visited": 245,
+          "clock_pixels_masked": 64,
+          "remote_actuators_discovered": 8,
+          "tropical_rules_induced": 474,
+          "fsa_latch_states_discovered": 1,
+          "gemma4_calls_made": 12,
+          "last_amygdala_state": {
+            "valence": -0.0634,
+            "uncertainty": 0.6841,
+            "urgency": 0.7968,
+            "gamma_E": 0.076,
+            "gamma_I": 1.5656,
+            "temperature": 0.1113,
+            "reasoning_steps": 6,
+            "bypass_active": false,
+            "reflex_decision": "Escalate to System 2",
+            "should_call_gemma4_system2": false
+          },
+          "wall_time_sec": 188.102,
+          "official_rhae_score": 4.17937174245498
+        },
+        {
+          "game_id": "wa30-ee6fef47",
+          "state": "NOT_FINISHED",
+          "won": false,
+          "levels_completed": 5,
+          "win_levels": 9,
+          "actions_taken": 1000,
+          "resets_taken": 7,
+          "level_completion_steps": [
+            [
+              1,
+              29
+            ],
+            [
+              2,
+              152
+            ],
+            [
+              3,
+              246
+            ],
+            [
+              4,
+              628
+            ],
+            [
+              5,
+              748
+            ]
+          ],
+          "unique_nope_states_visited": 162,
+          "clock_pixels_masked": 64,
+          "remote_actuators_discovered": 0,
+          "tropical_rules_induced": 180,
+          "fsa_latch_states_discovered": 1,
+          "gemma4_calls_made": 14,
+          "last_amygdala_state": {
+            "valence": -0.0599,
+            "uncertainty": 0.5,
+            "urgency": 0.2554,
+            "gamma_E": 0.2816,
+            "gamma_I": 0.9416,
+            "temperature": 0.2053,
+            "reasoning_steps": 3,
+            "bypass_active": false,
+            "reflex_decision": "Escalate to System 2",
+            "should_call_gemma4_system2": false
+          },
+          "wall_time_sec": 219.543,
+          "official_rhae_score": 27.745098154629563
+        }
+      ]
+    }
+  }
+}
