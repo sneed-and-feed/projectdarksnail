@@ -14731,6 +14731,7 @@ class DarkSnailArc3Agent:
         verified_rules_out: List[Any] = []
         vision_margin_out: float = 0.0
 
+        self._last_s2_error = None
         try:
             phi_topo = self.world_model.get_topo_potential(cur_hash)
             e_target = self.world_model.get_target_energy(cur_hash)
@@ -14758,14 +14759,20 @@ class DarkSnailArc3Agent:
 
                 recent_obs: List[Any] = []
                 for step_item in self.world_model.step_history[-8:]:
-                    f_p, f_n, ak_h, nd_h, _, go_h, _, _ = step_item
+                    f_p, f_n, ak_h, _, _, go_h = step_item[:6]
+                    np_p = self.world_model.splitter.project_nope(f_p)
+                    np_n = self.world_model.splitter.project_nope(f_n)
+                    delta_px = int(np.sum(np_p != np_n))
                     recent_obs.append(
                         ObservedTransition(
-                            prev_grid=self.world_model.splitter.project_nope(f_p),
+                            prev_hash=self.world_model.splitter.hash_nope(f_p),
                             action_key=ak_h,
-                            next_grid=self.world_model.splitter.project_nope(f_n),
-                            delta_pixels=int(nd_h),
-                            is_game_over=bool(go_h),
+                            next_hash=self.world_model.splitter.hash_nope(f_n),
+                            prev_frame=np_p,
+                            next_frame=np_n,
+                            delta_pixels=delta_px,
+                            outcome_tag=("game_over" if go_h else ("changed" if delta_px > 0 else "noop")),
+                            reset_occurred=bool(go_h),
                         )
                     )
                 state_summary = {
@@ -15003,11 +15010,21 @@ class DarkSnailArc3Agent:
                     self.world_model.state_precision_maps[cur_hash] = np.clip(pi_state_map, 0.5, 4.0)
                     self.world_model.state_target_alignment.pop(cur_hash, None)
                     pathway_b_count = valid_k
-        except Exception:
-            pass
+        except Exception as exc:
+            self._last_s2_error = f"{type(exc).__name__}: {exc}"
+            if not getattr(self, "_s2_error_warned", False):
+                self._s2_error_warned = True
+                import warnings
+
+                warnings.warn(
+                    f"[DarkSnailArc3Agent] System-2 deliberation failed: {self._last_s2_error}",
+                    RuntimeWarning,
+                    stacklevel=2,
+                )
         if return_dict_mode:
             return {
-                "called": True,
+                "called": bool(self._last_s2_error is None),
+                "error": self._last_s2_error,
                 "pathway_a_injected": pathway_a_injected,
                 "gram_resonance_computed": gram_resonance_computed,
                 "pathway_b_priors": pathway_b_count,
@@ -15058,6 +15075,8 @@ class DarkSnailArc3Agent:
         self.scc_stagnation_steps: int = 0
         self.recent_state_hashes: deque = deque(maxlen=32)
         self._last_s2_wake_reason: str = "explicit"
+        self._last_s2_error: Optional[str] = None
+        self._s2_error_warned: bool = False
         self._last_clock_depletion: float = 0.0
         self._clock_depletion_rate: float = 0.0
         self._opine_surprise_count: int = 0

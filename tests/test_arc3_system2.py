@@ -766,3 +766,180 @@ def test_evaluate_darksnail_arc3_cli_args():
     assert mod.resolve_torch_dtype("float16") == torch.float16
     assert mod.resolve_torch_dtype("float32") == torch.float32
     assert mod.resolve_torch_dtype("auto") == "auto"
+
+
+# ---------------------------------------------------------------------------
+# 10. Regression Tests: Live `step_history` `ObservedTransition` & Strict `Gemma4Processor`
+# ---------------------------------------------------------------------------
+
+
+def test_agent_deliberate_with_step_history_invokes_live_system2_bridge():
+    """
+    Regression test for live Colab bug where `deliberate_with_gemma4_system2` passed invalid
+    `ObservedTransition(prev_grid=..., next_grid=..., is_game_over=...)` kwargs whenever
+    `world_model.step_history` was non-empty, causing silent `TypeError` swallowing.
+    """
+    from darksnail.arc3 import DarkSnailArc3Agent
+
+    tok = MockFastTokenizer(support_offsets=True)
+    proc = MockMultimodalProcessor(tok)
+    mock_model = MockMultimodalGemma4(
+        preferred_img_digit=1,
+        preferred_blank_digit=0,
+        generated_dsl="@fluent(color=2, op=conserved) @subgoal(x=14, y=12, color=2, weight=1.2)",
+    )
+    agent = DarkSnailArc3Agent(
+        max_gemma4_calls_per_level=4,
+    )
+    agent.attach_gemma4_system2(
+        lh_model=mock_model,
+        tokenizer=tok,
+        processor=proc,
+        hook_layer=2,
+        system2_mode="multimodal",
+    )
+
+    f0 = _make_synthetic_grid()
+    f1 = f0.copy()
+    f1[24:26, 30:32] = 0  # Color 3 changed, color 2 conserved
+    f2 = f1.copy()
+    f2[12:14, 14:16] = 2
+
+    # Populate real `world_model.step_history` (normal transition + game_over transition)
+    agent.world_model.register_state(f0, step_idx=0)
+    agent.world_model.record_transition(f0, f1, action_key=(6, 30, 24), is_game_over=False)
+    agent.world_model.record_transition(f1, f2, action_key=1, is_game_over=True)
+    assert len(agent.world_model.step_history) == 2
+
+    sh = agent.world_model.register_state(f1, step_idx=2)
+    cands = [
+        (0.6, 1, None),
+        (0.5, (6, 14, 12), {"kind": "cc", "x": 14, "y": 12, "bbox": (4, 4), "area": 16, "color": 2}),
+        (0.4, (6, 35, 28), {"kind": "cc", "x": 35, "y": 28, "bbox": (4, 4), "area": 16, "color": 3}),
+    ]
+    res = agent.deliberate_with_gemma4_system2(
+        cur_hash=sh,
+        frame_2d=f1,
+        candidate_actions=cands,
+    )
+
+    assert agent._last_s2_error is None
+    assert res["called"] is True
+    assert res["pathway_b_priors"] == len(cands)
+    assert mock_model.forward_calls >= 1
+    assert (sh, (6, 14, 12)) in agent.world_model.gemma4_action_priors
+
+
+def test_strict_gemma4_processor_chat_template_image_token_and_dtype_cast():
+    """
+    Regression test for HuggingFace `Gemma4Processor`:
+      - Requires `apply_chat_template` image placeholder token when `images` is passed
+        (raises `ValueError: Number of images does not match number of image tokens` otherwise).
+      - Casts floating-point `pixel_values` to model dtype (`bfloat16`) while keeping `input_ids` int64.
+      - Resolves scalar `pad_token_id` safely when `config.eos_token_id` is a list (`[1, 106]`).
+    """
+    IMAGE_TOK = "<|image|>"
+
+    class StrictGemma4Processor:
+        def __init__(self, tokenizer: MockFastTokenizer):
+            self.tokenizer = tokenizer
+            self.tokenizer.pad_token_id = None
+            self.template_calls = 0
+            self.call_count = 0
+
+        def apply_chat_template(self, messages, add_generation_prompt=True, tokenize=False):
+            self.template_calls += 1
+            assert isinstance(messages, list) and len(messages) == 1
+            content = messages[0]["content"]
+            has_img = any(isinstance(part, dict) and part.get("type") == "image" for part in content)
+            txt_parts = [part["text"] for part in content if isinstance(part, dict) and part.get("type") == "text"]
+            assert has_img and txt_parts
+            return f"{IMAGE_TOK}\n{txt_parts[0]}" + ("\nmodel:\n" if add_generation_prompt else "")
+
+        def __call__(self, text=None, images=None, return_tensors="pt"):
+            self.call_count += 1
+            if images is not None and (not isinstance(text, str) or IMAGE_TOK not in text):
+                raise ValueError("Number of images does not match number of image tokens")
+            enc = self.tokenizer(text or "", return_tensors=return_tensors)
+            ids = enc["input_ids"]
+            # Simulate expanding `<|image|>` into 4 vision tokens prepended to text tokens
+            vision_prefix = torch.full((1, 4), 2, dtype=torch.long)
+            ids_exp = torch.cat([vision_prefix, ids], dim=1)
+            out = {"input_ids": ids_exp, "attention_mask": torch.ones_like(ids_exp)}
+            if images is not None:
+                arr = np.asarray(images, dtype=np.float32) / 255.0
+                # Deliberately return float32 pixel_values to verify automatic cast to bfloat16
+                out["pixel_values"] = torch.from_numpy(arr).permute(2, 0, 1).unsqueeze(0).to(torch.float32)
+            return out
+
+    class StrictBf16Gemma4Model(nn.Module):
+        def __init__(self, d_model: int = 32, vocab_size: int = 128):
+            super().__init__()
+            self.weight = nn.Parameter(torch.ones((1, d_model), dtype=torch.bfloat16))
+            self.vocab_size = vocab_size
+            self.config = type("Cfg", (), {"eos_token_id": [1, 106]})()
+            self.forward_calls = 0
+            self.generate_calls = 0
+            self.seen_pixel_dtypes: list[torch.dtype] = []
+            self.seen_pad_token_ids: list[Any] = []
+
+        def forward(self, input_ids=None, attention_mask=None, pixel_values=None, output_hidden_states=False, **kwargs):
+            self.forward_calls += 1
+            assert input_ids is not None and input_ids.dtype == torch.long
+            assert pixel_values is not None
+            self.seen_pixel_dtypes.append(pixel_values.dtype)
+            assert pixel_values.dtype == torch.bfloat16
+            B, T = input_ids.shape
+            is_non_blank = float(pixel_values.float().std().item()) > 1e-4
+            logits = torch.zeros((B, T, self.vocab_size), dtype=torch.bfloat16)
+            pref_tok = tok.encode("2", add_special_tokens=False)[-1] if is_non_blank else tok.encode("0", add_special_tokens=False)[-1]
+            logits[0, -1, pref_tok] = 4.0
+            hs = tuple(
+                torch.randn((B, T, 32), dtype=torch.bfloat16) * (0.2 + 0.05 * l)
+                for l in range(4)
+            )
+            return type("Out", (), {"logits": logits, "hidden_states": hs})()
+
+        def generate(self, input_ids=None, pixel_values=None, pad_token_id=None, **kwargs):
+            self.generate_calls += 1
+            assert pixel_values is not None and pixel_values.dtype == torch.bfloat16
+            self.seen_pad_token_ids.append(pad_token_id)
+            assert isinstance(pad_token_id, int) and pad_token_id == 1
+            return "@subgoal(x=14, y=12, color=2, weight=1.5)"
+
+    tok = MockFastTokenizer(support_offsets=True)
+    strict_proc = StrictGemma4Processor(tok)
+    bf16_model = StrictBf16Gemma4Model()
+    bridge = Arc3System2Bridge(
+        lh_model=bf16_model,
+        tokenizer=tok,
+        processor=strict_proc,
+        hook_layer=2,
+        d_callosal=64,
+        stiefel_rank=4,
+        enable_vision_ablation=True,
+        enable_dsl_generation=True,
+        system2_mode="multimodal",
+    )
+
+    grid = _make_synthetic_grid()
+    candidates = [
+        (0.8, 1, None),
+        (0.7, 2, None),
+        (0.5, (6, 14, 12), {"kind": "cc"}),
+    ]
+    res = bridge.deliberate(
+        grid_64x64=grid,
+        candidate_actions=candidates,
+        state_summary={"level": 0, "step": 5, "state_hash": "strict01"},
+        z_H_super=torch.randn(1, 32, 64, dtype=torch.float32),
+    )
+
+    assert res.called is True
+    assert strict_proc.template_calls == 2  # Blueprint + blank-image ablation pass
+    assert bf16_model.forward_calls == 2
+    assert bf16_model.generate_calls == 1
+    assert bf16_model.seen_pixel_dtypes == [torch.bfloat16, torch.bfloat16]
+    assert bf16_model.seen_pad_token_ids == [1]
+    assert res.vision_margin > 0.05
+    assert res.action_priors[(6, 14, 12)] > res.action_priors[1]

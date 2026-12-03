@@ -764,3 +764,235 @@ def test_qasper_full_ctx_16384_single_pass_symmetric_prompt_and_wagner_probe():
     assert val_auroc >= 0.95
     assert bool((~probe.should_abstain(h_ans[30:], threshold=0.5)).all().item())
     assert bool(probe.should_abstain(h_unans[30:], threshold=0.5).all().item())
+
+
+# ============================================================================
+# 11. Dec-2026 Kernel-Opt: O(1) Cached Decode, Monotonic r=2..5 Budget & COBS/Bridge Parity
+# ============================================================================
+
+
+def test_o1_cached_decode_sketches_zero_full_cache_rescan_across_block_boundary(monkeypatch):
+    import ultrametric.block_sparse_kernel as bsk
+
+    torch.manual_seed(20261206)
+    cfg = _TinyGemma4Config(d_model=128, num_layers=2, h_q=8, h_kv=2, head_dim=64)
+    model = prepare_darksnail_gemma4_model(
+        _Tiny2LayerGemma4Model(cfg),
+        attention_backend="block_sparse",
+        prime_arities=(2, 2),
+        route_stride=1,
+        kv_grouped_routing=True,
+        attach_callosal_shell_hook=False,
+    )
+    RB = 32
+    model.config.surgical_route_block = RB
+    model.config.surgical_local_window = 16
+    model.config.surgical_req_depth = 4
+    model.config.surgical_darksnail_mode = True
+    model.config.surgical_enable_hils_landmark = True
+    model.config.surgical_enable_jssa = True
+    model.config.surgical_jssa_rank = 16
+    model.config.surgical_enable_cvsa = True
+    model.config.surgical_enable_certkv = True
+    model.config.surgical_enable_kvfetch = True
+
+    # Prefill S0 = 62 (2 tokens before block boundary 64 -> NB=2)
+    S0 = 62
+    attn0: SurgicalGemma4Attention = model.layers[0].self_attn
+    x_pref = torch.randn(1, S0, cfg.hidden_size)
+    k_hist_list = []
+    v_hist_list = []
+
+    class _SimpleCache:
+        def __init__(self):
+            self.kv = {}
+
+        def get_seq_length(self, layer_idx: int = 0) -> int:
+            return self.kv[layer_idx][0].shape[-2] if layer_idx in self.kv else 0
+
+        def update(self, k_new: torch.Tensor, v_new: torch.Tensor, layer_idx: int):
+            if layer_idx not in self.kv:
+                self.kv[layer_idx] = (k_new, v_new)
+            else:
+                k_p, v_p = self.kv[layer_idx]
+                self.kv[layer_idx] = (torch.cat([k_p, k_new], dim=-2), torch.cat([v_p, v_new], dim=-2))
+            return self.kv[layer_idx]
+
+    cache = _SimpleCache()
+    with torch.no_grad():
+        out_p, _ = attn0(x_pref, past_key_value=cache, output_attentions=False)
+    assert out_p.shape == (1, S0, cfg.hidden_size)
+    assert attn0._cached_jssa_proj is not None
+    assert attn0._cached_jssa_k_sketch is not None and attn0._cached_jssa_k_sketch.shape[2] == 2
+    assert attn0._cached_jssa_len == S0
+
+    # Spy on full-cache JSSA builders: decode steps MUST trigger ZERO calls even across boundary 64!
+    full_build_calls = []
+    orig_build = bsk.build_jssa_block_sketches
+    orig_proj = bsk.compute_jssa_projection
+
+    def _forbid_build(*args, **kwargs):
+        full_build_calls.append("build_jssa_block_sketches")
+        return orig_build(*args, **kwargs)
+
+    def _forbid_proj(*args, **kwargs):
+        full_build_calls.append("compute_jssa_projection")
+        return orig_proj(*args, **kwargs)
+
+    monkeypatch.setattr(bsk, "build_jssa_block_sketches", _forbid_build)
+    monkeypatch.setattr(bsk, "compute_jssa_projection", _forbid_proj)
+
+    for step in range(6):  # L_kv = 63, 64, 65, 66, 67, 68 (crosses NB=2 -> NB=3 at L_kv=65!)
+        x_dec = torch.randn(1, 1, cfg.hidden_size)
+        with torch.no_grad():
+            out_d, _ = attn0(x_dec, past_key_value=cache, output_attentions=False)
+        assert out_d.shape == (1, 1, cfg.hidden_size)
+        assert torch.isfinite(out_d).all()
+
+    assert full_build_calls == [], f"Decode rescanned full KV cache: {full_build_calls}"
+    assert attn0._cached_jssa_len == S0 + 6
+    assert attn0._cached_jssa_k_sketch.shape[2] == 3  # Crossed 64 -> 3 blocks!
+
+    # Verify exact parity of incrementally cached JSSA sketch & CertKV v_tail_mean vs full recomputation
+    k_all, v_all = cache.kv[attn0.layer_idx]
+    ref_sk, _ = orig_build(k_all, proj=attn0._cached_jssa_proj, route_block=RB, rank=16)
+    assert float((attn0._cached_jssa_k_sketch - ref_sk).abs().max().item()) <= 1e-5
+    ref_v_mean = v_all.float().mean(dim=-2)
+    assert float((attn0._cached_v_tail_mean - ref_v_mean).abs().max().item()) <= 1e-5
+
+
+def test_monotonic_budget_reduction_r2_to_r5_at_4096_and_r4_ne_r5():
+    torch.manual_seed(20261207)
+    cfg = _TinyGemma4Config(d_model=128, num_layers=2, h_q=8, h_kv=2, head_dim=64)
+    model = prepare_darksnail_gemma4_model(
+        _Tiny2LayerGemma4Model(cfg),
+        attention_backend="block_sparse",
+        prime_arities=(2, 2),
+        route_stride=1,
+        kv_grouped_routing=True,
+        attach_callosal_shell_hook=False,
+    )
+    model.config.surgical_route_block = 128
+    model.config.surgical_local_window = 16
+    model.config.surgical_collect_stats = True
+    model.config.surgical_darksnail_mode = True
+    model.config.surgical_enable_hils_landmark = True
+    model.config.surgical_enable_cobs = True
+
+    # S = 4096 -> NB = 32 blocks (exact NIAH regime where r=4 and r=5 used to collide!)
+    x = torch.randn(1, 4096, cfg.hidden_size)
+    attn0: SurgicalGemma4Attention = model.layers[0].self_attn
+    assert attn0.dlsa_min_blocks_per_leaf == 1
+
+    budgets = {}
+    outputs = {}
+    for r in (2, 3, 4, 5):
+        model.config.surgical_req_depth = r
+        with torch.no_grad():
+            out_r, _ = attn0(x)
+        budgets[r] = attn0.last_mean_allowed_keys / attn0.last_mean_causal_keys
+        outputs[r] = out_r
+
+    assert budgets[2] > budgets[3] > budgets[4] > budgets[5], (
+        f"Expected strict monotonic budget reduction across r=2..5 at S=4096, got {budgets}"
+    )
+    assert not torch.equal(outputs[4], outputs[5]), "r=4 and r=5 must NOT produce identical outputs at S=4096"
+
+
+def test_fast_cobs_subspace_iteration_parity_and_on_device_bridge_zero_cpu_sync():
+    import inspect
+
+    torch.manual_seed(20261208)
+    # 1. Verify fast COBS subspace iteration matches exact SVD COBS scores within < 1e-3 relative error
+    B, H_q, H_kv, S, D, RB = 1, 8, 2, 512, 128, 128  # NB = 4
+    k_nope = torch.randn(B, H_kv, S, D) * 0.3
+    # Plant strong rank-2 spikes inside block 1 and block 2
+    u1 = torch.randn(D)
+    u2 = torch.randn(D)
+    k_nope[:, :, RB + 10, :] += 6.0 * u1
+    k_nope[:, :, RB + 11, :] -= 6.0 * u1
+    k_nope[:, :, 2 * RB + 20, :] += 5.0 * u2
+    q_nope = torch.randn(B, H_q, 16, D)
+    q_nope[:, :, 0, :] = u1
+
+    km_fast, xi_fast = compute_cobs_block_stats(k_nope, route_block=RB, rank=4)
+    sc_fast = score_blocks_cobs(q_nope, km_fast, xi_fast, sm_scale=1.0 / (D ** 0.5))
+
+    # Exact SVD reference
+    NB = S // RB
+    k_blk = k_nope.view(B, H_kv, NB, RB, D)
+    km_ref = k_blk.mean(dim=3)
+    flat_c = (k_blk - km_ref.unsqueeze(3)).reshape(B * H_kv * NB, RB, D)
+    _, sv, vh = torch.linalg.svd(flat_c, full_matrices=False)
+    xi_ref = (vh[:, :4, :] * (sv[:, :4] / (RB ** 0.5)).unsqueeze(-1)).view(B, H_kv, NB, 4, D)
+    sc_ref = score_blocks_cobs(q_nope, km_ref, xi_ref, sm_scale=1.0 / (D ** 0.5))
+
+    rel_err = float((sc_fast - sc_ref).abs().max().item() / max(1.0, float(sc_ref.abs().max().item())))
+    assert rel_err < 1e-3, f"Fast COBS subspace iteration drifted from exact SVD: rel_err={rel_err:.3e}"
+
+    # 2. Verify _apply_darksnail_block_bridge contains zero .cpu() syncs
+    bridge_src = inspect.getsource(SurgicalGemma4Attention._apply_darksnail_block_bridge)
+    assert ".cpu()" not in bridge_src, "_apply_darksnail_block_bridge must run on-device with zero .cpu() syncs!"
+
+
+def test_synthetic_2layer_gemma4_prefill_and_decode_timing_benchmark():
+    import time
+
+    torch.manual_seed(20261209)
+    cfg = _TinyGemma4Config(d_model=128, num_layers=2, h_q=8, h_kv=2, head_dim=64)
+    model = prepare_darksnail_gemma4_model(
+        _Tiny2LayerGemma4Model(cfg),
+        attention_backend="block_sparse",
+        prime_arities=(2, 2),
+        route_stride=1,
+        kv_grouped_routing=True,
+        attach_callosal_shell_hook=False,
+    )
+    model.config.surgical_route_block = 64
+    model.config.surgical_local_window = 16
+    model.config.surgical_req_depth = 5
+    model.config.surgical_darksnail_mode = True
+    model.config.surgical_enable_hils_landmark = True
+    model.config.surgical_enable_cobs = True
+    model.config.surgical_enable_jssa = True
+    model.config.surgical_jssa_rank = 16
+    model.config.surgical_enable_cvsa = True
+    model.config.surgical_enable_certkv = True
+    model.config.surgical_enable_kvfetch = True
+
+    class _BenchCache:
+        def __init__(self):
+            self.kv = {}
+
+        def get_seq_length(self, layer_idx: int = 0) -> int:
+            return self.kv[layer_idx][0].shape[-2] if layer_idx in self.kv else 0
+
+        def update(self, k_new: torch.Tensor, v_new: torch.Tensor, layer_idx: int):
+            if layer_idx not in self.kv:
+                self.kv[layer_idx] = (k_new, v_new)
+            else:
+                k_p, v_p = self.kv[layer_idx]
+                self.kv[layer_idx] = (torch.cat([k_p, k_new], dim=-2), torch.cat([v_p, v_new], dim=-2))
+            return self.kv[layer_idx]
+
+    S = 2048  # NB = 32 blocks at RB = 64
+    x = torch.randn(1, S, cfg.hidden_size)
+
+    cache = _BenchCache()
+    t0 = time.perf_counter()
+    with torch.no_grad():
+        out_pre = model(x, past_key_value=cache)
+    prefill_ms = (time.perf_counter() - t0) * 1000.0
+    assert out_pre.shape == (1, S, cfg.hidden_size) and torch.isfinite(out_pre).all()
+
+    t1 = time.perf_counter()
+    with torch.no_grad():
+        for _ in range(16):
+            x_tok = torch.randn(1, 1, cfg.hidden_size)
+            out_dec = model(x_tok, past_key_value=cache)
+            assert out_dec.shape == (1, 1, cfg.hidden_size) and torch.isfinite(out_dec).all()
+    decode_ms_per_tok = ((time.perf_counter() - t1) * 1000.0) / 16.0
+
+    # Generous CPU sanity ceiling (runs in ~50-200ms prefill & ~2-15ms/tok decode on CPU)
+    assert prefill_ms < 10000.0, f"Synthetic 2-layer prefill too slow: {prefill_ms:.1f}ms"
+    assert decode_ms_per_tok < 500.0, f"Synthetic 2-layer decode too slow: {decode_ms_per_tok:.1f}ms/tok"

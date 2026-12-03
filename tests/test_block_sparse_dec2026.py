@@ -52,12 +52,14 @@ from ultrametric.block_list import (
 )
 from ultrametric.block_sparse_kernel import (
     BlockLists,
+    _fuse_hils_causal_landmarks,
     block_sparse_gemma4_prefill,
     build_jssa_block_sketches,
     compute_causal_budget,
     compute_hils_causal_landmarks,
     compute_jssa_projection,
     span_shielded_gemma4_decode,
+    update_jssa_block_sketches_incremental,
 )
 
 
@@ -640,3 +642,126 @@ class TestDecodePrimitivesDec2026:
             kvfetch_prefetch_blocks=stats["prefetched_blocks"],
         )
         assert float(out_step2.mean().item()) > 4.0
+
+
+# ==============================================================================
+# 9. Dec-2026 Kernel-Opt: Vectorized HiLS, Block-Direct Decode & O(1) Incremental JSSA
+# ==============================================================================
+
+
+class TestKernelOptParityAndIncrementalDecode:
+    def test_vectorized_hils_fusion_exact_parity_and_no_qb_loop(self):
+        import ast
+
+        # Verify per-block Python `for qb` loop and `.item()` syncs were eliminated from _fuse_hils_causal_landmarks
+        src = inspect.getsource(_fuse_hils_causal_landmarks)
+        tree = ast.parse(src)
+        for node in ast.walk(tree):
+            if isinstance(node, ast.For):
+                target_id = getattr(node.target, "id", "")
+                assert target_id != "qb", "_fuse_hils_causal_landmarks must not loop per query block `qb`"
+            if isinstance(node, ast.Attribute):
+                assert node.attr != "item", "_fuse_hils_causal_landmarks must be GPU->CPU sync-free"
+
+        torch.manual_seed(20261203)
+        B, H_q, H_kv, S, D, RB = 1, 8, 2, 300, 64, 64  # partial tail block (44 tokens)
+        NB = (S + RB - 1) // RB
+        scale = 1.0 / math.sqrt(D)
+        q = torch.randn(B, H_q, S, D, dtype=torch.float32)
+        k = torch.randn(B, H_kv, S, D, dtype=torch.float32)
+        v = torch.randn(B, H_kv, S, D, dtype=torch.float32)
+
+        block_route = torch.randint(0, 2, (B, H_kv, NB, 3), dtype=torch.int32)
+        bl_kv = build_block_lists(block_route, 3, is_causal=True, sink_block=True, local_blocks=1, arity=2)
+        G = H_q // H_kv
+        bl_q = BlockLists(
+            bl_kv.lists.repeat_interleave(G, dim=1),
+            bl_kv.counts.repeat_interleave(G, dim=1),
+            bl_kv.max_count,
+        )
+
+        for is_causal in (True, False):
+            out_vec = block_sparse_gemma4_prefill(
+                q, k, v, bl_q, route_block=RB, is_causal=is_causal, sm_scale=scale,
+                enable_hils_landmark=True,
+            )
+            ref = _reference_prefill_with_hils(
+                q, k, v, bl_q, route_block=RB, sm_scale=scale, is_causal=is_causal,
+            )
+            max_err = float((out_vec - ref).abs().max().item())
+            assert max_err <= 1e-5, f"Vectorized HiLS mismatch (is_causal={is_causal}): max_err={max_err:.3e}"
+
+    def test_block_direct_decode_matches_token_mask_path_exactly(self):
+        torch.manual_seed(20261204)
+        B, H_q, H_kv, L_kv, D, RB = 1, 8, 2, 540, 64, 64  # NB = 9 (partial tail block = 28)
+        NB = (L_kv + RB - 1) // RB
+        G = H_q // H_kv
+        scale = 1.0 / math.sqrt(D)
+
+        q = torch.randn(B, H_q, 1, D)
+        k_cache = torch.randn(B, H_kv, L_kv, D)
+        v_cache = torch.randn(B, H_kv, L_kv, D)
+        proj = compute_jssa_projection(q, k_cache, rank=32)
+        k_sk, proj = build_jssa_block_sketches(k_cache, proj=proj, route_block=RB, rank=32)
+        v_tail = v_cache.float().mean(dim=-2)
+
+        blk_br_kv = torch.randint(0, 8, (B, H_kv, NB), dtype=torch.long)
+        tok_br_q = blk_br_kv.repeat_interleave(G, dim=1).repeat_interleave(RB, dim=-1)[:, :, :L_kv]
+        # Per-Q-head shield tokens including intentional duplicates & overlap with sink/local
+        sh_tokens = torch.randint(0, L_kv, (B, H_q, 24), dtype=torch.long)
+        sh_tokens[:, :, 0] = 5  # inside sink block 0
+        sh_tokens[:, :, 1] = L_kv - 3  # inside local window
+        sh_tokens[:, :, 2] = sh_tokens[:, :, 3]  # duplicate entry
+
+        out_blk, st_blk = span_shielded_gemma4_decode(
+            q, k_cache, v_cache,
+            block_branch_id=blk_br_kv,
+            shield_tokens=sh_tokens,
+            local_window=16, sink_block=True, route_block=RB, sm_scale=scale,
+            enable_jssa=True, jssa_rank=32, jssa_top_k=2, jssa_proj=proj, jssa_k_sketch=k_sk,
+            enable_cvsa=True, cvsa_threshold=0.95, cvsa_expand_blocks=2, cvsa_max_rounds=2,
+            enable_certkv=True, v_tail_mean=v_tail,
+            enable_kvfetch=True,
+            return_stats=True,
+        )
+        out_tok, st_tok = span_shielded_gemma4_decode(
+            q, k_cache, v_cache,
+            branch_id=tok_br_q,
+            shield_tokens=sh_tokens,
+            local_window=16, sink_block=True, route_block=RB, sm_scale=scale,
+            enable_jssa=True, jssa_rank=32, jssa_top_k=2, jssa_proj=proj, jssa_k_sketch=k_sk,
+            enable_cvsa=True, cvsa_threshold=0.95, cvsa_expand_blocks=2, cvsa_max_rounds=2,
+            enable_certkv=True, v_tail_mean=v_tail,
+            enable_kvfetch=True,
+            return_stats=True,
+        )
+
+        max_err = float((out_blk - out_tok).abs().max().item())
+        assert max_err <= 1e-5, f"Block-direct decode mismatch vs token-mask path: max_err={max_err:.3e}"
+        assert abs(st_blk["active_tokens_mean"] - st_tok["active_tokens_mean"]) < 1e-6
+        assert float((st_blk["coverage_initial"] - st_tok["coverage_initial"]).abs().max().item()) <= 1e-5
+        assert float((st_blk["coverage_final"] - st_tok["coverage_final"]).abs().max().item()) <= 1e-5
+
+    def test_jssa_incremental_sketch_exact_parity_across_block_boundary(self):
+        torch.manual_seed(20261205)
+        B, H_kv, S0, D, RB, rank = 1, 4, 253, 64, 128, 32  # 3 tokens before 256 boundary
+        k_full = torch.randn(B, H_kv, S0 + 10, D)
+        k_pref = k_full[:, :, :S0, :]
+        proj = compute_jssa_projection(k_pref, k_pref, rank=rank)
+        k_sk, proj = build_jssa_block_sketches(k_pref, proj=proj, route_block=RB, rank=rank)
+        rem = S0 % RB
+        tail_sum = k_pref[:, :, -rem:, :].float().sum(dim=2) if rem > 0 else None
+        cur_len = S0
+
+        for step in range(10):
+            k_step = k_full[:, :, S0 + step : S0 + step + 1, :]
+            k_sk, tail_sum, cur_len = update_jssa_block_sketches_incremental(
+                k_sk, proj, k_step, prev_len=cur_len, tail_sum=tail_sum, route_block=RB
+            )
+            ref_sk, _ = build_jssa_block_sketches(
+                k_full[:, :, :cur_len, :], proj=proj, route_block=RB, rank=rank
+            )
+            assert k_sk.shape == ref_sk.shape
+            err = float((k_sk - ref_sk).abs().max().item())
+            assert err <= 1e-5, f"Incremental JSSA sketch drifted at L={cur_len}: err={err:.3e}"
+        assert cur_len == S0 + 10 and k_sk.shape[2] == 3  # Crossed 256 -> NB=3!

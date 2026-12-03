@@ -1256,17 +1256,18 @@ def compute_topocompress_ppr_block_salience(
     hybrid sequential-plus-semantic block transition graph:
         W = beta * W_seq + (1 - beta) * W_sem,   P = D^{-1} W
         s^{(m+1)} = (1 - eta) * s^{(0)} + eta * P^T s^{(m)}
-    Propagates query-tail salience from matched Section-4 blocks back onto their
-    Section-2 cross-passage antecedent blocks even when initial s_b^{(0)} ~ 0.
+    Supports native GQA broadcasting when `k_blk_nope` has `H_kv` heads and `s0` has `H_q` heads
+    (computing the `NB x NB` transition matrix strictly once per KV head).
     """
-    B, H, NB, _ = k_blk_nope.shape
+    B, H_k, NB, _ = k_blk_nope.shape
+    H_s = s0.shape[1]
     s0_f = s0.float()
     if NB <= 2 or steps <= 0:
         return s0_f
 
     dev = k_blk_nope.device
     k_unit = F.normalize(k_blk_nope.float(), p=2, dim=-1, eps=1e-6)
-    sim = torch.matmul(k_unit, k_unit.transpose(-2, -1))  # (B, H, NB, NB)
+    sim = torch.matmul(k_unit, k_unit.transpose(-2, -1))  # (B, H_k, NB, NB)
     eye = torch.eye(NB, device=dev, dtype=torch.bool).unsqueeze(0).unsqueeze(0)
     w_sem = F.relu(sim).masked_fill(eye, 0.0)
 
@@ -1275,7 +1276,17 @@ def compute_topocompress_ppr_block_salience(
 
     W = float(beta) * w_seq + (1.0 - float(beta)) * w_sem
     row_sum = W.sum(dim=-1, keepdim=True).clamp(min=1e-6)
-    P = W / row_sum
+    P = W / row_sum  # (B, H_k, NB, NB)
+
+    if H_k != H_s and H_s % H_k == 0:
+        G = H_s // H_k
+        s0_g = s0_f.view(B, H_k, G, NB)
+        s_g = s0_g
+        for _ in range(int(steps)):
+            # (P^T @ s) == (s @ P) for row-vectors s
+            propagated = torch.matmul(s_g, P)
+            s_g = (1.0 - float(eta)) * s0_g + float(eta) * propagated
+        return s_g.reshape(B, H_s, NB)
 
     s = s0_f
     for _ in range(int(steps)):
@@ -1327,6 +1338,60 @@ def select_mmr_diverse_blocks(
         max_sim = torch.maximum(max_sim, sim_mat[:, best])
 
     return torch.tensor(chosen, dtype=torch.long, device=blk_sal.device)
+
+
+def select_mmr_diverse_blocks_batched(
+    blk_sal: torch.Tensor,
+    k_blk_nope: torch.Tensor,
+    k: int,
+    *,
+    lambda_1: float = 0.15,
+    lambda_2: float = -0.35,
+    blk_std: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """
+    Fully vectorized, GPU-native, zero-sync batched MMR block selection over `(B, H, M)`.
+
+    Supports GQA `k_blk_nope` of shape `(B, H_kv, M, D)` or `(B, H, M, D)` without duplicating
+    the `(M, M)` cosine similarity matrix across query heads.
+    Returns `(B, H, min(k, M))` int64 selected local indices in selection order.
+    """
+    B, H, M = blk_sal.shape
+    dev = blk_sal.device
+    k_eff = min(max(0, int(k)), M)
+    if k_eff == 0:
+        return torch.empty((B, H, 0), dtype=torch.long, device=dev)
+
+    base = blk_sal.float()
+    if blk_std is not None and float(lambda_1) != 0.0:
+        base = base + float(lambda_1) * blk_std.float()
+
+    H_k = k_blk_nope.shape[1]
+    k_unit = F.normalize(k_blk_nope.float(), p=2, dim=-1, eps=1e-6)
+    sim_mat = torch.matmul(k_unit, k_unit.transpose(-2, -1))  # (B, H_k, M, M)
+    gqa_shared = (H_k != H) and (H % H_k == 0)
+    G = H // H_k if gqa_shared else 1
+
+    used = torch.zeros((B, H, M), dtype=torch.bool, device=dev)
+    max_sim = torch.zeros((B, H, M), dtype=torch.float32, device=dev)
+    chosen_cols: List[torch.Tensor] = []
+
+    for step_i in range(k_eff):
+        score = base if step_i == 0 else (base + float(lambda_2) * max_sim)
+        score = score.masked_fill(used, float("-inf"))
+        best = score.argmax(dim=-1, keepdim=True)  # (B, H, 1)
+        chosen_cols.append(best)
+        used.scatter_(-1, best, True)
+        if step_i + 1 < k_eff:
+            if gqa_shared:
+                best_g = best.view(B, H_k, G, 1, 1).expand(B, H_k, G, 1, M)
+                sim_view = sim_mat.unsqueeze(2).expand(B, H_k, G, M, M)
+                sim_best = torch.gather(sim_view, dim=3, index=best_g).reshape(B, H, M)
+            else:
+                sim_best = torch.gather(sim_mat, dim=2, index=best.unsqueeze(-1).expand(B, H, 1, M)).squeeze(2)
+            max_sim = torch.maximum(max_sim, sim_best)
+
+    return torch.cat(chosen_cols, dim=-1)
 
 
 def quantize_keys_4bit_group(
@@ -1518,11 +1583,29 @@ def diagnose_blind_heads_ig(
     }
 
 
+_COBS_SKETCH_CACHE: Dict[Tuple[int, int, str], torch.Tensor] = {}
+
+
+def _get_cobs_dct_sketch(d_in: int, l_dim: int, device: torch.device) -> torch.Tensor:
+    key = (int(d_in), int(l_dim), str(device))
+    cached = _COBS_SKETCH_CACHE.get(key)
+    if cached is not None:
+        return cached
+    idx = torch.arange(d_in, dtype=torch.float32, device=device).unsqueeze(1)
+    freq = torch.arange(1, l_dim + 1, dtype=torch.float32, device=device).unsqueeze(0)
+    raw = torch.cos(math.pi * (idx + 0.5) * freq / float(d_in))
+    q_orth, _ = torch.linalg.qr(raw, mode="reduced")
+    q_orth = q_orth.contiguous()
+    _COBS_SKETCH_CACHE[key] = q_orth
+    return q_orth
+
+
 def compute_cobs_block_stats(
     k_nope: torch.Tensor,
     *,
     route_block: int = 128,
     rank: int = 4,
+    power_iters: int = 2,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """
     COBS Rank-4 Block Covariance Statistics (Tian et al., arXiv:2607.09052).
@@ -1531,13 +1614,10 @@ def compute_cobs_block_stats(
     `xi_{b,i} = sqrt(lambda_{b,i}) * u_{b,i}` capturing within-block needle variance spikes
     that are invisible to first-order mean pooling.
 
-    Args:
-        k_nope: `(B, H, S, D)` unrotated semantic key tensor.
-        route_block: block size `R_B`.
-        rank: covariance subspace rank (default 4).
-    Returns:
-        k_mean: `(B, H, NB, D)` float32 block means.
-        basis_xi: `(B, H, NB, r_eff, D)` float32 scaled principal covariance vectors.
+    Uses fast deterministic 2-step subspace iteration (Halko-Martinsson-Tropp with oversampling)
+    whenever `min(RB, D) >= 32` and `r_eff <= min(RB, D) // 4`, eliminating the slow batched
+    cuSOLVER `torch.linalg.svd` stall on CUDA while preserving exact rank-r covariance factors
+    (`U_top^T B_mat / sqrt(count_b) = (sigma_i / sqrt(count_b)) * v_i^T`, zero 0/0 divisions).
     """
     k_f = k_nope.float()
     B, H, S, D = k_f.shape
@@ -1557,15 +1637,34 @@ def compute_cobs_block_stats(
     k_mean = (k_blk * valid).sum(dim=3) / counts  # (B, H, NB, D)
     centered = (k_blk - k_mean.unsqueeze(3)) * valid  # (B, H, NB, RB, D)
 
-    # Reshape to (N_total, RB, D) and extract top-rank right singular vectors
     r_eff = min(max(1, int(rank)), RB, D)
-    flat_c = centered.reshape(B * H * NB, RB, D)
-    # Gram SVD on min(RB, D): fast exact covariance factors
+    n_total = B * H * NB
+    flat_c = centered.reshape(n_total, RB, D)
+    denom_sqrt = torch.sqrt(counts.expand(B, H, NB, 1).reshape(n_total, 1, 1)).clamp(min=1.0)
+
+    min_dim = min(RB, D)
+    if min_dim >= 32 and r_eff <= (min_dim // 4):
+        l_dim = min(min_dim, r_eff + 8)
+        omega = _get_cobs_dct_sketch(D, l_dim, k_f.device)  # (D, l_dim)
+        Y = torch.matmul(flat_c, omega)  # (n_total, RB, l_dim)
+        Q_basis, _ = torch.linalg.qr(Y, mode="reduced")
+        c_t = flat_c.transpose(-2, -1)
+        for _ in range(max(1, int(power_iters))):
+            Z = torch.matmul(c_t, Q_basis)  # (n_total, D, l_dim)
+            Y = torch.matmul(flat_c, Z)  # (n_total, RB, l_dim)
+            Q_basis, _ = torch.linalg.qr(Y, mode="reduced")
+        B_mat = torch.matmul(Q_basis.transpose(-2, -1), flat_c)  # (n_total, l_dim, D)
+        G_small = torch.matmul(B_mat, B_mat.transpose(-2, -1))  # (n_total, l_dim, l_dim)
+        G_small = 0.5 * (G_small + G_small.transpose(-2, -1))
+        _, eigvecs = torch.linalg.eigh(G_small)
+        u_top = eigvecs[:, :, -r_eff:].flip(dims=[-1])  # (n_total, l_dim, r_eff)
+        # U_top^T @ B_mat == diag(S_top) @ Vh_top directly (exact even when sigma_i == 0!)
+        xi = torch.matmul(u_top.transpose(-2, -1), B_mat) / denom_sqrt
+        return k_mean, xi.view(B, H, NB, r_eff, D)
+
     _, S_vals, Vh = torch.linalg.svd(flat_c, full_matrices=False)
-    denom_sqrt = torch.sqrt(counts.expand(B, H, NB, 1).reshape(B * H * NB, 1)).clamp(min=1.0)
-    # sqrt(lambda_i) = sigma_i / sqrt(count_b)
-    sqrt_eig = S_vals[:, :r_eff] / denom_sqrt  # (B*H*NB, r_eff)
-    xi = Vh[:, :r_eff, :] * sqrt_eig.unsqueeze(-1)  # (B*H*NB, r_eff, D)
+    sqrt_eig = S_vals[:, :r_eff] / denom_sqrt.squeeze(-1)  # (n_total, r_eff)
+    xi = Vh[:, :r_eff, :] * sqrt_eig.unsqueeze(-1)  # (n_total, r_eff, D)
     return k_mean, xi.view(B, H, NB, r_eff, D)
 
 
@@ -1580,28 +1679,27 @@ def score_blocks_cobs(
     Evaluates the COBS 2nd-order Cumulant Generating Function block score (arXiv:2607.09052):
         S_COBS(q, b) = (q^T k_mean_b) * s + 0.5 * s^2 * sum_{i=1}^r (xi_{b,i}^T q)^2
 
-    Args:
-        q_nope: `(B, H_q, Q, D)` query tensor
-        k_mean: `(B, H_k, NB, D)` block mean tensor
-        basis_xi: `(B, H_k, NB, r, D)` covariance basis tensor
-        sm_scale: attention scaling factor
-    Returns:
-        scores: `(B, H_q, Q, NB)` float32 COBS block scores
+    Uses native GQA batched GEMMs without duplicating `k_mean` or `basis_xi` across query heads.
     """
     q_f = q_nope.float()
-    B, H_q, Q, _ = q_f.shape
-    H_k = k_mean.shape[1]
-    km = _repeat_kv(k_mean.float(), max(1, H_q // max(1, H_k))) if H_k != H_q else k_mean.float()
-    if H_k != H_q:
-        groups = max(1, H_q // max(1, H_k))
-        xi = basis_xi.float().repeat_interleave(groups, dim=1)
-    else:
-        xi = basis_xi.float()
-
+    B, H_q, Q, D = q_f.shape
+    H_k, NB, r_dim = k_mean.shape[1], k_mean.shape[2], basis_xi.shape[3]
     s = float(sm_scale)
-    first_order = torch.matmul(q_f, km.transpose(-2, -1)) * s  # (B, H_q, Q, NB)
-    # proj: (B, H_q, Q, NB, r)
-    proj = torch.einsum("bhqd,bhnrd->bhqnr", q_f, xi)
+
+    if H_k != H_q and H_q % H_k == 0:
+        G = H_q // H_k
+        q_g = q_f.reshape(B, H_k, G * Q, D)
+        first_order = torch.matmul(q_g, k_mean.float().transpose(-2, -1)).reshape(B, H_q, Q, NB) * s
+        xi_flat = basis_xi.float().reshape(B, H_k, NB * r_dim, D)
+        proj = torch.matmul(q_g, xi_flat.transpose(-2, -1)).reshape(B, H_q, Q, NB, r_dim)
+        second_order = 0.5 * (s * s) * (proj * proj).sum(dim=-1)
+        return first_order + second_order
+
+    km = _repeat_kv(k_mean.float(), max(1, H_q // max(1, H_k))) if H_k != H_q else k_mean.float()
+    xi = basis_xi.float().repeat_interleave(max(1, H_q // max(1, H_k)), dim=1) if H_k != H_q else basis_xi.float()
+    first_order = torch.matmul(q_f, km.transpose(-2, -1)) * s
+    xi_flat = xi.reshape(B, H_q, NB * r_dim, D)
+    proj = torch.matmul(q_f, xi_flat.transpose(-2, -1)).view(B, H_q, Q, NB, r_dim)
     second_order = 0.5 * (s * s) * (proj * proj).sum(dim=-1)
     return first_order + second_order
 
@@ -1886,13 +1984,18 @@ class SurgicalGemma4Attention(nn.Module):
         self._cached_assignments: Optional[torch.Tensor] = None
         self._cached_block_assignments: Optional[torch.Tensor] = None
         self._cached_branch_id: Optional[torch.Tensor] = None
+        self._cached_block_branch_id: Optional[torch.Tensor] = None
         self._cached_branch_r: Optional[int] = None
         self._cached_q_blk: Optional[torch.Tensor] = None
         self._cached_k_blk: Optional[torch.Tensor] = None
         self._cached_k_blk_nope: Optional[torch.Tensor] = None
         self._cached_v_tail_mean: Optional[torch.Tensor] = None
+        self._cached_v_sum: Optional[torch.Tensor] = None
+        self._cached_v_count: int = 0
         self._cached_jssa_proj: Optional[torch.Tensor] = None
         self._cached_jssa_k_sketch: Optional[torch.Tensor] = None
+        self._cached_jssa_tail_sum: Optional[torch.Tensor] = None
+        self._cached_jssa_len: int = 0
         self._last_k_raw_log_norm: Optional[torch.Tensor] = None
         self._darksnail_shield_tokens: Optional[torch.Tensor] = None
         self._darksnail_token_salience: Optional[torch.Tensor] = None
@@ -1949,8 +2052,12 @@ class SurgicalGemma4Attention(nn.Module):
         eff_r = max(1, min(levels, base_r + int(self._dynamic_req_depth_delta)))
         min_bpl = int(getattr(self.config, "surgical_dlsa_min_blocks_per_leaf", self.dlsa_min_blocks_per_leaf))
         if min_bpl > 0 and self._compute_dlsa_effective_depth is not None:
+            # For tiny block counts (NB < 24), keep >= 2 blocks/leaf to avoid singleton-leaf starvation;
+            # for long-context NB >= 24 (e.g. NB=32 at 4K, NB=47 at 6K, NB=128 at 16K), honor min_bpl=1
+            # so r=5 (32 leaves) genuinely splits finer than r=4 (16 leaves).
+            eff_min_bpl = 2 if (min_bpl == 1 and int(num_blocks) < 24) else min_bpl
             eff_r = self._compute_dlsa_effective_depth(
-                num_blocks=num_blocks, req_depth=eff_r, arity=self.p, min_blocks_per_leaf=min_bpl
+                num_blocks=num_blocks, req_depth=eff_r, arity=self.p, min_blocks_per_leaf=eff_min_bpl
             )
         return max(1, min(levels, eff_r))
 
@@ -2003,18 +2110,20 @@ class SurgicalGemma4Attention(nn.Module):
         k: torch.Tensor,
         tau: float,
         past_key_value: Any = None,
-    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        need_token_assignments: bool = True,
+    ) -> Tuple[Optional[torch.Tensor], torch.Tensor, torch.Tensor]:
         """
         Full Prefill (`seq_len > 1`) AND Autoregressive Decode (`seq_len == 1, L > 1`)
         post-p-RoPE `k_nope` routing with:
         - Live alternating `swin_shift` (evaluates `swin_active` BEFORE stride cache check so
           `route_stride=2` never dead-codes odd-layer shifts!),
         - Default `route_stride = 1` for independent Global-layer KV projections (CLSA/HySparse2),
-        - Optional `H_kv`-aligned KV-grouped binary routing (`kv_grouped_routing=True`).
+        - Native unexpanded `H_kv` input support (`kv_grouped_routing=True` without `_repeat_kv`),
+        - Zero per-token `L`-length `torch.cat` copies on `block_sparse` decode when
+          `need_token_assignments=False`.
         """
-        q_r, k_r = self._extract_routing_qk(q, k)
-        B, H_q, seq_len, D = q_r.shape
-        L = k_r.shape[-2]
+        B, H_q, seq_len, _ = q.shape
+        L = k.shape[-2]
         cfg_rb = int(getattr(self.config, "surgical_route_block", 128))
         RB = max(1, min(cfg_rb, max(1, L // 8)) if L >= 8 else 1)
         stride = max(1, int(getattr(self.config, "surgical_route_stride", self.route_stride)))
@@ -2031,15 +2140,31 @@ class SurgicalGemma4Attention(nn.Module):
         self.last_swin_shift_applied = shift
 
         use_kv_group = self.kv_grouped_routing and self.router.num_heads == self.num_key_value_heads and H_q > self.num_key_value_heads
+        g_rep = max(1, H_q // max(1, self.num_key_value_heads)) if use_kv_group else 1
+
+        # O(1) slice on decode BEFORE _extract_routing_qk so we never split/copy the full L-token KV cache!
+        is_decode_step = (
+            past_key_value is not None
+            and seq_len == 1
+            and self._cached_block_assignments is not None
+        )
+        if is_decode_step:
+            NB_total = -(-L // RB)
+            tail_start = (NB_total - 1) * RB
+            k_slice_in = k[:, :, tail_start:L, :]
+        else:
+            k_slice_in = k[:, :, -seq_len:, :] if L >= seq_len else k
+
+        q_r, k_r = self._extract_routing_qk(q, k_slice_in)
+        D = q_r.shape[-1]
+
         if use_kv_group:
-            g_rep = max(1, H_q // max(1, self.num_key_value_heads))
-            q_route = q_r.view(B, self.num_key_value_heads, g_rep, seq_len, D).mean(dim=2)
-            k_route = k_r[:, ::g_rep, :, :]
+            q_route = q_r.reshape(B, self.num_key_value_heads, g_rep, seq_len, D).mean(dim=2)
+            k_route = k_r if k_r.shape[1] == self.num_key_value_heads else k_r[:, ::g_rep, :, :]
             H_route = self.num_key_value_heads
         else:
-            g_rep = 1
             q_route = q_r
-            k_route = k_r
+            k_route = _repeat_kv(k_r, H_q // k_r.shape[1]) if k_r.shape[1] != H_q else k_r
             H_route = H_q
 
         # Stride cache only reuses an anchor with MATCHING shift parity (never dead-coding swin_shift!)
@@ -2058,8 +2183,8 @@ class SurgicalGemma4Attention(nn.Module):
                 self._cached_k_blk = cached.get("k_blk")
                 return cached["assignments"], cached["block_assignments"], cached["load_balance_loss"]
 
-        if past_key_value is None or seq_len > 1 or self._cached_block_assignments is None:
-            k_curr = k_route[:, :, -seq_len:, :] if L >= seq_len else k_route
+        if not is_decode_step:
+            k_curr = k_route
             q_in = torch.roll(q_route, shifts=shift, dims=-2) if (shift > 0 and seq_len > 1) else q_route
             k_in = torch.roll(k_curr, shifts=shift, dims=-2) if (shift > 0 and k_curr.shape[-2] > 1) else k_curr
 
@@ -2070,39 +2195,35 @@ class SurgicalGemma4Attention(nn.Module):
             block_assignments_raw, load_balance_loss = self.router(qk_desc, tau_override=tau)
             if use_kv_group:
                 block_assignments = block_assignments_raw.repeat_interleave(g_rep, dim=1)
-                q_blk_full = q_blk.repeat_interleave(g_rep, dim=1)
-                k_blk_full = k_blk.repeat_interleave(g_rep, dim=1)
             else:
                 block_assignments = block_assignments_raw
-                q_blk_full = q_blk
-                k_blk_full = k_blk
 
             self._cached_block_assignments = block_assignments
             if self.training or self.router.training:
-                self._cached_q_blk = q_blk_full
-                self._cached_k_blk = k_blk_full
+                self._cached_q_blk = q_blk.repeat_interleave(g_rep, dim=1) if use_kv_group else q_blk
+                self._cached_k_blk = k_blk.repeat_interleave(g_rep, dim=1) if use_kv_group else k_blk
             else:
                 self._cached_q_blk = None
                 self._cached_k_blk = None
 
-            if RB > 1:
-                token_assign = block_assignments.repeat_interleave(RB, dim=2)[:, :, :seq_len, :, :]
-                if shift > 0 and seq_len > 1:
-                    token_assign = torch.roll(token_assign, shifts=-shift, dims=2)
-            else:
-                token_assign = block_assignments[:, :, :seq_len, :, :]
+            if need_token_assignments:
+                if RB > 1:
+                    token_assign = block_assignments.repeat_interleave(RB, dim=2)[:, :, :seq_len, :, :]
+                    if shift > 0 and seq_len > 1:
+                        token_assign = torch.roll(token_assign, shifts=-shift, dims=2)
+                else:
+                    token_assign = block_assignments[:, :, :seq_len, :, :]
 
-            if L > seq_len and self._cached_assignments is not None and self._cached_assignments.shape[2] == L - seq_len:
-                assignments = torch.cat([self._cached_assignments, token_assign], dim=2)
+                if L > seq_len and self._cached_assignments is not None and self._cached_assignments.shape[2] == L - seq_len:
+                    assignments = torch.cat([self._cached_assignments, token_assign], dim=2)
+                else:
+                    assignments = token_assign
+                self._cached_assignments = assignments
             else:
-                assignments = token_assign
-            self._cached_assignments = assignments
+                assignments = None
         else:
-            # Decode step: seq_len == 1 with cached history of total length L
-            NB_total = -(-L // RB)
-            tail_start = (NB_total - 1) * RB
-            k_tail = k_route[:, :, tail_start:L, :]
-            k_tail_blk = self._pool_tensor_blocks(k_tail, RB)[:, :, :1, :]
+            # Decode step: seq_len == 1 with cached history of total length L (O(RB) tail-only routing!)
+            k_tail_blk = self._pool_tensor_blocks(k_route, RB)[:, :, :1, :]
             q_tail_blk = q_route  # (B, H_route, 1, D)
             qk_tail_desc = torch.cat([q_tail_blk, k_tail_blk], dim=-1)
 
@@ -2114,14 +2235,18 @@ class SurgicalGemma4Attention(nn.Module):
             if NB_total > prev_nb:
                 block_assignments = torch.cat([self._cached_block_assignments, tail_block_assign], dim=2)
             else:
-                block_assignments = torch.cat([self._cached_block_assignments[:, :, :-1], tail_block_assign], dim=2)
+                block_assignments = self._cached_block_assignments
+                block_assignments[:, :, -1:, :, :] = tail_block_assign
             self._cached_block_assignments = block_assignments
 
-            if self._cached_assignments is not None and self._cached_assignments.shape[2] == L - 1:
-                assignments = torch.cat([self._cached_assignments, tail_block_assign], dim=2)
+            if need_token_assignments:
+                if self._cached_assignments is not None and self._cached_assignments.shape[2] == L - 1:
+                    assignments = torch.cat([self._cached_assignments, tail_block_assign], dim=2)
+                else:
+                    assignments = block_assignments.repeat_interleave(RB, dim=2)[:, :, :L, :, :]
+                self._cached_assignments = assignments
             else:
-                assignments = block_assignments.repeat_interleave(RB, dim=2)[:, :, :L, :, :]
-            self._cached_assignments = assignments
+                assignments = None
 
         if stride > 1 and p_idx is not None and self._route_cache_ref is not None:
             self._route_cache_ref[(H_q, D, (p_idx // stride) * stride, shift)] = {
@@ -2184,7 +2309,7 @@ class SurgicalGemma4Attention(nn.Module):
         )
         max_dist = getattr(self.config, "surgical_max_dist", None)
         if max_dist is None or req_depth_override is not None:
-            max_dist = max(levels - eff_req_depth, 1)
+            max_dist = max(levels - eff_req_depth, 0)
         tau = max(float(getattr(self.config, "surgical_tau", 1.0)), 1e-4)
 
         idx_b = torch.arange(NB, device=q.device)
@@ -2370,16 +2495,16 @@ class SurgicalGemma4Attention(nn.Module):
     ) -> None:
         """
         Debiased Beltrami + VestigeKV + 3-point Discrete Morse + MAD Query-Tail Outlier Shielding:
-        - Evaluates `res_scores` strictly on SWA-centered `384-D` unrotated `k_nope` (eliminating
-          both `25%` `p-RoPE` rotary recency bias and 5-layer SWA causal moving-average drift).
+        - Evaluates `res_scores` strictly on SWA-centered `384-D` unrotated `k_nope` via native
+          GQA matmul (eliminating both `25%` `p-RoPE` rotary recency bias and 8x KV expansion).
         - Incorporates pre-RMSNorm `VestigeKV` (`2609.03949`) norm signal (`log(1 + ||k_raw||_2)`).
-        - Applies 3-point Discrete Morse strict peak gating + robust MAD z-scoring (eliminating
-          55x repeated-haystack `std()` inflation).
-        - Optionally propagates salience via 2-step `TopoCompress` PPR (`2608.30811`), applies
-          `COBS` rank-4 block covariance (`2607.09052`), and repairs flagged `blind_kv_heads`
-          with 4-bit Max-Scoring (`2611.21917`).
+        - Applies single-pass 3-point Discrete Morse strict peak gating + robust MAD z-scoring.
+        - Optionally propagates salience via GQA 2-step `TopoCompress` PPR (`2608.30811`), applies
+          fast subspace-iteration `COBS` rank-4 block covariance (`2607.09052`), and repairs flagged
+          `blind_kv_heads` with 4-bit Max-Scoring (`2611.21917`).
         """
-        B, H, S, _ = k.shape
+        B, H, _, _ = q.shape
+        S = k.shape[-2]
         local_window = int(getattr(self.config, "surgical_local_window", 16))
         shield_k = int(getattr(self.config, "surgical_darksnail_shield_k", 96))
         cfg_w_q = int(getattr(self.config, "surgical_darksnail_query_window", 48))
@@ -2396,24 +2521,27 @@ class SurgicalGemma4Attention(nn.Module):
             swa_kernel = int(getattr(self.config, "surgical_swa_center_kernel", 256))
             k_nope_centered_src = swa_center_knope(k_nope_src, kernel_size=swa_kernel)
 
-            # Cache block-level k_nope centroids for MMR bridge selection & TopoCompress PPR
+            # Cache block-level k_nope centroids at H_src (no 8x GQA duplication!)
             NB = -(-S // RB)
             k_blk_nope_src = self._pool_tensor_blocks(k_nope_src.float(), RB)  # (B, H_src, NB, d_nope)
-            self._cached_k_blk_nope = (
-                k_blk_nope_src.repeat_interleave(max(1, H // max(1, H_src)), dim=1)
-                if H_src != H
-                else k_blk_nope_src
-            )
+            self._cached_k_blk_nope = k_blk_nope_src
 
-            # 1. Jump-flux dk on unrotated k_nope + 3-point Discrete Morse + MAD z-score
+            # 1. Jump-flux dk on unrotated k_nope + single-pass 3-point Discrete Morse + MAD z-score
             dk = torch.zeros((B, H_src, S), dtype=torch.float32, device=k.device)
             if S > 1:
                 dk[:, :, 1:] = torch.linalg.vector_norm(
                     k_nope_src[:, :, 1:, :].float() - k_nope_src[:, :, :-1, :].float(), ord=2, dim=-1
                 )
             flux_norm = dk / (dk.mean(dim=-1, keepdim=True) + 1e-6)
-            flux_morse_z = morse_mad_zscore(flux_norm, apply_morse=True, strict_peaks_only=True)
             flux_mad_z = morse_mad_zscore(flux_norm, apply_morse=False)
+            if S >= 3:
+                d_prev = flux_norm[..., 1:-1] - flux_norm[..., :-2]
+                d_next = flux_norm[..., 1:-1] - flux_norm[..., 2:]
+                peak_mask = torch.zeros_like(flux_norm, dtype=torch.bool)
+                peak_mask[..., 1:-1] = (d_prev > 0.0) & (d_next > 0.0)
+                flux_morse_z = torch.where(peak_mask, flux_mad_z, torch.zeros_like(flux_mad_z))
+            else:
+                flux_morse_z = flux_mad_z
             flux_comb = 0.65 * flux_morse_z + 0.35 * flux_mad_z
             ksize_f = min(9, S if S % 2 == 1 else max(1, S - 1))
             flux_z = F.max_pool1d(
@@ -2422,15 +2550,19 @@ class SurgicalGemma4Attention(nn.Module):
             if H_src != H:
                 flux_z = flux_z.repeat_interleave(max(1, H // max(1, H_src)), dim=1)
 
-            # 2. Debiased Query-Tail Resonance strictly on SWA-centered 384-D k_nope (zero p-RoPE recency bias!)
-            k_nope_centered = (
-                k_nope_centered_src.repeat_interleave(max(1, H // max(1, H_src)), dim=1)
-                if H_src != H
-                else k_nope_centered_src
-            )
-            res_scores = (
-                torch.matmul(q_nope[:, :, -w_q:, :].float(), k_nope_centered.transpose(-2, -1)) * self.scale
-            )
+            # 2. Debiased Query-Tail Resonance strictly on SWA-centered 384-D k_nope (native GQA GEMM!)
+            q_tail_nope = q_nope[:, :, -w_q:, :].float()
+            if H_src != H and H % H_src == 0:
+                G_src = H // H_src
+                q_tg = q_tail_nope.reshape(B, H_src, G_src * w_q, -1)
+                res_scores = torch.matmul(q_tg, k_nope_centered_src.transpose(-2, -1)).reshape(B, H, w_q, S) * self.scale
+            else:
+                k_nc = (
+                    k_nope_centered_src.repeat_interleave(max(1, H // max(1, H_src)), dim=1)
+                    if H_src != H
+                    else k_nope_centered_src
+                )
+                res_scores = torch.matmul(q_tail_nope, k_nc.transpose(-2, -1)) * self.scale
             res_max = res_scores.max(dim=-2).values  # (B, H, S)
             ksize_r = min(13, S if S % 2 == 1 else max(1, S - 1))
             res_shield = F.max_pool1d(
@@ -2449,6 +2581,11 @@ class SurgicalGemma4Attention(nn.Module):
                     v_z = v_z.repeat_interleave(max(1, H // max(1, v_z.shape[1])), dim=1)
                 salience = salience + vestige_w * v_z
 
+            def _block_to_tok_mad_z(blk_vals: torch.Tensor) -> torch.Tensor:
+                if S == NB * RB:
+                    return morse_mad_zscore(blk_vals, apply_morse=False).repeat_interleave(RB, dim=-1)
+                return morse_mad_zscore(blk_vals.repeat_interleave(RB, dim=-1)[:, :, :S], apply_morse=False)
+
             # 4. Optional 2-step TopoCompress Personalized PageRank multi-hop propagation (arXiv:2608.30811)
             enable_ppr = bool(getattr(self.config, "surgical_enable_topocompress_ppr", True))
             if enable_ppr and NB >= 4 and S >= RB:
@@ -2457,14 +2594,13 @@ class SurgicalGemma4Attention(nn.Module):
                 blk_s0 = sal_pad.view(B, H, NB, RB).max(dim=-1).values
                 blk_s0 = torch.where(torch.isfinite(blk_s0), blk_s0, torch.zeros_like(blk_s0))
                 ppr_blk = compute_topocompress_ppr_block_salience(
-                    self._cached_k_blk_nope,
+                    k_blk_nope_src,
                     blk_s0,
                     beta=float(getattr(self.config, "surgical_ppr_beta", 0.35)),
                     eta=float(getattr(self.config, "surgical_ppr_eta", 0.30)),
                     steps=int(getattr(self.config, "surgical_ppr_steps", 2)),
                 )
-                ppr_tok = ppr_blk.repeat_interleave(RB, dim=-1)[:, :, :S]
-                salience = salience + 0.25 * morse_mad_zscore(ppr_tok, apply_morse=False)
+                salience = salience + 0.25 * _block_to_tok_mad_z(ppr_blk)
 
             # 5. Optional COBS rank-4 block covariance boost (arXiv:2607.09052)
             if bool(getattr(self.config, "surgical_enable_cobs", False)) and NB >= 2:
@@ -2472,15 +2608,14 @@ class SurgicalGemma4Attention(nn.Module):
                 cobs_scores = self.compute_cobs_block_scores(
                     q[:, :, -w_q:, :], k_flux_src, route_block=RB, rank=cobs_rank
                 ).max(dim=-2).values  # (B, H, NB)
-                cobs_tok = cobs_scores.repeat_interleave(RB, dim=-1)[:, :, :S]
-                salience = salience + 0.30 * morse_mad_zscore(cobs_tok, apply_morse=False)
+                salience = salience + 0.30 * _block_to_tok_mad_z(cobs_scores)
 
             # 6. Blind-Head 4-Bit Max-Scoring Repair (arXiv:2611.21917) for flagged KV heads
             if self.blind_kv_heads and NB >= 2:
                 max4_scores = self.compute_blind_head_block_scores(
                     q[:, :, -w_q:, :], k_flux_src, route_block=RB
                 ).max(dim=-2).values  # (B, H, NB)
-                max4_tok = morse_mad_zscore(max4_scores.repeat_interleave(RB, dim=-1)[:, :, :S], apply_morse=False)
+                max4_tok = _block_to_tok_mad_z(max4_scores)
                 g_rep = max(1, H // max(1, self.num_key_value_heads))
                 for kv_h in self.blind_kv_heads:
                     h0 = kv_h * g_rep
@@ -2507,7 +2642,11 @@ class SurgicalGemma4Attention(nn.Module):
                 self._darksnail_shield_tokens = None
 
     def _block_list_eligible(
-        self, hidden_states: torch.Tensor, attention_mask: Optional[torch.Tensor], past_key_value: Any
+        self,
+        hidden_states: torch.Tensor,
+        attention_mask: Optional[torch.Tensor],
+        past_key_value: Any,
+        past_len: Optional[int] = None,
     ) -> bool:
         if getattr(self.config, "surgical_attention_backend", "eager") != "block_list":
             return False
@@ -2521,16 +2660,19 @@ class SurgicalGemma4Attention(nn.Module):
             return False
         if getattr(self.config, "surgical_mask_override", None) is not None:
             return False
-        if past_key_value is not None:
-            past_len = 0
+        if past_len is not None:
+            if int(past_len) != 0:
+                return False
+        elif past_key_value is not None:
+            eff_past = 0
             if hasattr(past_key_value, "get_seq_length"):
                 try:
-                    past_len = int(past_key_value.get_seq_length(self.layer_idx))
+                    eff_past = int(past_key_value.get_seq_length(self.layer_idx))
                 except TypeError:
-                    past_len = int(past_key_value.get_seq_length())
+                    eff_past = int(past_key_value.get_seq_length())
             elif isinstance(past_key_value, tuple) and len(past_key_value) == 2:
-                past_len = past_key_value[0].shape[-2]
-            if past_len != 0:
+                eff_past = past_key_value[0].shape[-2]
+            if eff_past != 0:
                 return False
         return True
 
@@ -2543,8 +2685,9 @@ class SurgicalGemma4Attention(nn.Module):
 
         lists = bl.lists.clone()
         counts = bl.counts.clone()
-        max_count = bl.max_count
+        max_count = int(bl.max_count)
         B, H, NB = counts.shape
+        dev = lists.device
         if NB <= local_blocks + 3 or max_count <= 2:
             return bl
 
@@ -2556,8 +2699,8 @@ class SurgicalGemma4Attention(nn.Module):
         use_mmr = bool(getattr(self.config, "surgical_enable_mmr_bridge", True))
         use_native = bool(getattr(self.config, "surgical_use_native_bridge", False))
 
-        # Optional Rust SparseRouteArena zero-alloc fast path when MMR is disabled
-        if use_native and not use_mmr:
+        # Only invoke CPU Rust SparseRouteArena when already on CPU (never stall CUDA for CPU bridge!)
+        if use_native and not use_mmr and not lists.is_cuda:
             try:
                 from darksnail._sparse_native import apply_darksnail_block_bridge as _native_bridge
 
@@ -2579,16 +2722,15 @@ class SurgicalGemma4Attention(nn.Module):
         pad_len = NB * RB - S
         sal_pad = F.pad(salience, (0, pad_len), value=float("-inf")) if pad_len > 0 else salience[:, :, : NB * RB]
         sal_blocks = sal_pad.view(B, H, NB, RB)
-        blk_sal = sal_blocks.max(dim=-1).values
+        blk_sal = sal_blocks.max(dim=-1).values.to(dev)
         finite_sal = torch.where(torch.isfinite(sal_blocks), sal_blocks, torch.zeros_like(sal_blocks))
-        blk_std = finite_sal.std(dim=-1, correction=0)
+        blk_std = finite_sal.std(dim=-1, correction=0).to(dev)
 
-        k_blk_nope_cpu = (
-            self._cached_k_blk_nope.detach().cpu()
+        k_blk_nope_dev = (
+            self._cached_k_blk_nope.detach().to(dev)
             if (use_mmr and self._cached_k_blk_nope is not None and self._cached_k_blk_nope.shape[2] == NB)
             else None
         )
-        # Layer-wise MMR diversity: anti-redundancy on shallow/late Global layers, consolidation on mid-stack
         is_mid_layer = self.layer_idx in (17, 23, 29, 35, 41) or self.patched_layer_idx in (2, 3, 4, 5, 6)
         mmr_lambda1 = float(getattr(self.config, "surgical_mmr_lambda1", 0.15))
         mmr_lambda2 = float(
@@ -2597,79 +2739,113 @@ class SurgicalGemma4Attention(nn.Module):
             else getattr(self.config, "surgical_mmr_lambda2_edge", -0.35)
         )
 
-        lists_cpu = lists.cpu()
-        counts_cpu = counts.cpu()
-        sal_cpu = blk_sal.cpu()
-        std_cpu = blk_std.cpu()
-
-        def _pick_top_interior(b_i: int, h_i: int, int_end: int, k_take: int) -> torch.Tensor:
-            if k_blk_nope_cpu is not None and k_take > 1:
-                sel_local = select_mmr_diverse_blocks(
-                    sal_cpu[b_i, h_i, 1:int_end],
-                    k_blk_nope_cpu[b_i, h_i, 1:int_end],
-                    k=k_take,
+        def _pick_top_interior_batched(int_end: int, k_take_max: int) -> torch.Tensor:
+            if k_blk_nope_dev is not None and k_take_max > 1:
+                sel_local = select_mmr_diverse_blocks_batched(
+                    blk_sal[:, :, 1:int_end],
+                    k_blk_nope_dev[:, :, 1:int_end],
+                    k=k_take_max,
                     lambda_1=mmr_lambda1,
                     lambda_2=mmr_lambda2,
-                    blk_std=std_cpu[b_i, h_i, 1:int_end],
+                    blk_std=blk_std[:, :, 1:int_end],
                 )
-                return sel_local + 1
-            return torch.argsort(sal_cpu[b_i, h_i, 1:int_end], descending=True)[:k_take] + 1
+                return (sel_local + 1).to(torch.int32)
+            return (torch.topk(blk_sal[:, :, 1:int_end], k=k_take_max, dim=-1).indices + 1).to(torch.int32)
 
-        for b_i in range(B):
-            for h_i in range(H):
-                if NB >= local_blocks + 5:
-                    qb2 = NB - 2
-                    int_end2 = qb2 - local_blocks
-                    cnt2 = int(counts_cpu[b_i, h_i, qb2].item())
-                    n_loc2 = qb2 - int_end2 + 1
-                    n_int2 = max(0, cnt2 - 1 - n_loc2)
-                    if n_int2 > 0 and int_end2 > 1:
-                        top2 = _pick_top_interior(b_i, h_i, int_end2, n_int2)
-                        top2_sorted, _ = torch.sort(top2.to(torch.int32))
-                        lists_cpu[b_i, h_i, qb2, 1 : 1 + n_int2] = top2_sorted
+        n_loc = local_blocks + 1
 
-                qb = NB - 1
-                int_end = qb - local_blocks
-                if int_end <= 1:
-                    continue
-                m_int = int_end - 1
-                cnt = int(counts_cpu[b_i, h_i, qb].item())
-                n_loc = qb - int_end + 1
-                n_int = max(0, cnt - 1 - n_loc)
-                target_int = max(n_int, min(bridge_k, m_int, max_count - 1 - n_loc))
+        # 1. Penultimate block NB - 2 retargeting (vectorized on-device, preserves counts identically)
+        if NB >= local_blocks + 5:
+            qb2 = NB - 2
+            int_end2 = qb2 - local_blocks
+            if int_end2 > 1:
+                cnt2 = counts[:, :, qb2].to(torch.long)  # (B, H)
+                n_int2 = (cnt2 - 1 - n_loc).clamp(min=0, max=int_end2 - 1)
+                k2_max = int(n_int2.max().item())
+                if k2_max > 0:
+                    top2_all = _pick_top_interior_batched(int_end2, k2_max)  # (B, H, k2_max)
+                    slot_k2 = torch.arange(k2_max, device=dev).view(1, 1, k2_max)
+                    valid_k2 = slot_k2 < n_int2.unsqueeze(-1)
+                    cand2 = torch.where(valid_k2, top2_all, torch.full_like(top2_all, NB + 1))
+                    sorted2, _ = torch.sort(cand2, dim=-1)
+                    cur_slice2 = lists[:, :, qb2, 1 : 1 + k2_max]
+                    lists[:, :, qb2, 1 : 1 + k2_max] = torch.where(valid_k2, sorted2, cur_slice2)
 
-                if target_int > n_int:
-                    need = target_int - n_int
-                    donated = 0
-                    for d_qb in range(local_blocks + 2, NB - 2):
-                        if donated >= need:
-                            break
-                        d_cnt = int(counts_cpu[b_i, h_i, d_qb].item())
-                        d_int_end = d_qb - local_blocks
-                        d_n_loc = d_qb - d_int_end + 1
-                        d_n_int = d_cnt - 1 - d_n_loc
-                        while d_n_int > 0 and donated < need and (cnt + 1) <= max_count:
-                            lists_cpu[b_i, h_i, d_qb, 1 : d_cnt - 1] = lists_cpu[b_i, h_i, d_qb, 2:d_cnt].clone()
-                            lists_cpu[b_i, h_i, d_qb, d_cnt - 1] = 0
-                            d_cnt -= 1
-                            d_n_int -= 1
-                            counts_cpu[b_i, h_i, d_qb] = d_cnt
-                            cnt += 1
-                            n_int += 1
-                            counts_cpu[b_i, h_i, qb] = cnt
-                            donated += 1
+        # 2. Tail query block NB - 1 donor-to-tail transfer (vectorized on-device, Delta Budget <= 0)
+        qb = NB - 1
+        int_end = qb - local_blocks
+        if int_end > 1:
+            m_int = int_end - 1
+            cnt = counts[:, :, qb].to(torch.long)  # (B, H)
+            n_int = (cnt - 1 - n_loc).clamp(min=0)
+            cap_int = max(0, min(bridge_k, m_int, max_count - 1 - n_loc))
+            target_int = torch.maximum(n_int, torch.full_like(n_int, cap_int))
+            need = (target_int - n_int).clamp(min=0)
+            need = torch.minimum(need, (max_count - cnt).clamp(min=0))
 
-                if n_int > 0:
-                    top_int = _pick_top_interior(b_i, h_i, int_end, n_int)
-                    top_sorted, _ = torch.sort(top_int.to(torch.int32))
-                    lists_cpu[b_i, h_i, qb, 0] = 0
-                    lists_cpu[b_i, h_i, qb, 1 : 1 + n_int] = top_sorted
-                    lists_cpu[b_i, h_i, qb, 1 + n_int : cnt] = torch.arange(int_end, qb + 1, dtype=torch.int32)
+            d_start = local_blocks + 2
+            d_end = NB - 2
+            if d_end > d_start:
+                d_cnt = counts[:, :, d_start:d_end].to(torch.long)  # (B, H, n_donors)
+                d_n_int = (d_cnt - 1 - n_loc).clamp(min=0)
+                cum_avail = d_n_int.cumsum(dim=-1)
+                prev_avail = cum_avail - d_n_int
+                take = torch.minimum((need.unsqueeze(-1) - prev_avail).clamp(min=0), d_n_int)
+                donated = take.sum(dim=-1)  # (B, H)
 
-        return BlockLists(lists_cpu.to(lists.device), counts_cpu.to(counts.device), max_count)
+                new_d_cnt = d_cnt - take
+                slot_m = torch.arange(max_count, device=dev).view(1, 1, 1, max_count)
+                src_slot = torch.where(
+                    slot_m == 0,
+                    slot_m,
+                    (slot_m + take.unsqueeze(-1)).clamp(max=max_count - 1),
+                )
+                donor_lists = lists[:, :, d_start:d_end, :]
+                shifted = torch.gather(donor_lists, dim=-1, index=src_slot)
+                lists[:, :, d_start:d_end, :] = torch.where(
+                    slot_m < new_d_cnt.unsqueeze(-1), shifted, torch.zeros_like(shifted)
+                )
+                counts[:, :, d_start:d_end] = new_d_cnt.to(counts.dtype)
+
+                cnt = cnt + donated
+                n_int = n_int + donated
+                counts[:, :, qb] = cnt.to(counts.dtype)
+
+            n_int_clamped = n_int.clamp(max=m_int)
+            k_tail_max = int(n_int_clamped.max().item())
+            if k_tail_max > 0:
+                top_tail_all = _pick_top_interior_batched(int_end, k_tail_max)  # (B, H, k_tail_max)
+                slot_kt = torch.arange(k_tail_max, device=dev).view(1, 1, k_tail_max)
+                valid_kt = slot_kt < n_int_clamped.unsqueeze(-1)
+                cand_t = torch.where(valid_kt, top_tail_all, torch.full_like(top_tail_all, NB + 1))
+                sorted_t, _ = torch.sort(cand_t, dim=-1)  # (B, H, k_tail_max)
+
+                slot_row = torch.arange(max_count, device=dev).view(1, 1, max_count)
+                has_int = (n_int_clamped > 0).unsqueeze(-1)
+                is_sink = slot_row == 0
+                int_end_pos = 1 + n_int_clamped.unsqueeze(-1)
+                is_int = (slot_row >= 1) & (slot_row < int_end_pos)
+                is_loc = (slot_row >= int_end_pos) & (slot_row < cnt.unsqueeze(-1))
+
+                gather_k = (slot_row - 1).clamp(0, k_tail_max - 1).expand(B, H, max_count)
+                int_vals = torch.gather(sorted_t, dim=-1, index=gather_k)
+                loc_vals = (int_end + (slot_row - int_end_pos)).to(torch.int32)
+                cur_row = lists[:, :, qb, :]
+                new_row = torch.where(
+                    is_sink,
+                    torch.zeros((1, 1, 1), dtype=torch.int32, device=dev),
+                    torch.where(is_int, int_vals, torch.where(is_loc, loc_vals, cur_row)),
+                )
+                lists[:, :, qb, :] = torch.where(has_int, new_row, cur_row)
+
+        return BlockLists(lists, counts, max_count)
 
     def _block_sparse_prefill_eligible(
-        self, hidden_states: torch.Tensor, attention_mask: Optional[torch.Tensor], past_key_value: Any
+        self,
+        hidden_states: torch.Tensor,
+        attention_mask: Optional[torch.Tensor],
+        past_key_value: Any,
+        past_len: Optional[int] = None,
     ) -> bool:
         """Checks whether `attention_backend='block_sparse'` should run `block_sparse_gemma4_prefill`."""
         if getattr(self.config, "surgical_attention_backend", "eager") != "block_sparse":
@@ -2678,16 +2854,19 @@ class SurgicalGemma4Attention(nn.Module):
             return False
         if getattr(self.config, "surgical_mask_override", None) is not None:
             return False
-        if past_key_value is not None:
-            past_len = 0
+        if past_len is not None:
+            if int(past_len) != 0:
+                return False
+        elif past_key_value is not None:
+            eff_past = 0
             if hasattr(past_key_value, "get_seq_length"):
                 try:
-                    past_len = int(past_key_value.get_seq_length(self.layer_idx))
+                    eff_past = int(past_key_value.get_seq_length(self.layer_idx))
                 except TypeError:
-                    past_len = int(past_key_value.get_seq_length())
+                    eff_past = int(past_key_value.get_seq_length())
             elif isinstance(past_key_value, tuple) and len(past_key_value) == 2:
-                past_len = int(past_key_value[0].shape[-2])
-            if past_len != 0:
+                eff_past = int(past_key_value[0].shape[-2])
+            if eff_past != 0:
                 return False
         return True
 
@@ -2696,14 +2875,15 @@ class SurgicalGemma4Attention(nn.Module):
         q: torch.Tensor,
         k: torch.Tensor,
         v: torch.Tensor,
-        assignments: torch.Tensor,
+        assignments: Optional[torch.Tensor],
         r: int,
         block_assignments: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         """
-        Wires `qasper-kernel`'s `block_sparse_gemma4_prefill` (bfloat16/float16 Triton + CPU
-        block-gather fallback + optional HiLS causal landmark block) and `SparseRouteArena`
-        block bridge into `SurgicalGemma4Attention`.
+        Wires `block_sparse_gemma4_prefill` (native-GQA bfloat16/float16 Triton + CPU
+        block-gather fallback + vectorized HiLS causal landmark block) and on-device
+        block bridge into `SurgicalGemma4Attention`, while caching O(1) incremental
+        decode states (`jssa_proj`, `jssa_k_sketch`, `jssa_tail_sum`, `v_sum`, `block_branch_id`).
         """
         from ultrametric.block_list import build_block_lists
         from ultrametric.block_sparse_kernel import (
@@ -2716,22 +2896,47 @@ class SurgicalGemma4Attention(nn.Module):
         RB = int(getattr(self.config, "surgical_route_block", 128))
         B, H, S, _ = q.shape
         NB = -(-S // RB)
-        eff_r = self._resolve_effective_depth(r, levels=assignments.shape[-2], num_blocks=NB)
+        levels = (
+            block_assignments.shape[-2]
+            if block_assignments is not None
+            else (assignments.shape[-2] if assignments is not None else 5)
+        )
+        eff_r = self._resolve_effective_depth(r, levels=levels, num_blocks=NB)
 
         if block_assignments is not None and block_assignments.shape[2] == NB:
             block_route = block_assignments[:, :, :NB, :eff_r, :].argmax(dim=-1).to(torch.int32)
-        else:
+        elif assignments is not None:
             idx = assignments[:, :, :S, :eff_r, :].argmax(dim=-1)
             votes = F.one_hot(idx, self.p).to(torch.float32)
             if NB * RB != S:
                 votes = F.pad(votes, (0, 0, 0, 0, 0, NB * RB - S))
             block_route = votes.view(B, H, NB, RB, eff_r, self.p).sum(3).argmax(-1).to(torch.int32)
+        else:
+            assert block_assignments is not None
+            # Down-bin fine-grained router blocks to NB target blocks via majority vote
+            nb_src = block_assignments.shape[2]
+            ba_f = block_assignments[:, :, :, :eff_r, :].float().permute(0, 1, 3, 4, 2).reshape(B * H * eff_r * self.p, 1, nb_src)
+            ba_bin = F.adaptive_avg_pool1d(ba_f, NB).reshape(B, H, eff_r, self.p, NB).permute(0, 1, 4, 2, 3)
+            block_route = ba_bin.argmax(dim=-1).to(torch.int32)
 
-        # Cache token branch_id, v_tail_mean (CertKV), and optional JSSA sketch for decode steps
-        powers = self.p ** torch.arange(eff_r, device=assignments.device)
-        self._cached_branch_id = (assignments[:, :, :S, :eff_r, :].argmax(dim=-1) * powers).sum(dim=-1)
+        # Cache O(1) incremental decode states: block_branch_id, v_sum/v_tail_mean (CertKV), and JSSA sketch
+        powers = (self.p ** torch.arange(eff_r, device=q.device, dtype=torch.long)).view(1, 1, 1, eff_r)
+        if self.kv_grouped_routing and self.router.num_heads == self.num_key_value_heads and H > self.num_key_value_heads:
+            g_rep = max(1, H // max(1, self.num_key_value_heads))
+            self._cached_block_branch_id = (block_route[:, ::g_rep, :, :].long() * powers).sum(dim=-1)
+        else:
+            self._cached_block_branch_id = (block_route.long() * powers).sum(dim=-1)
         self._cached_branch_r = eff_r
-        self._cached_v_tail_mean = v.float().mean(dim=-2).detach()
+        if assignments is not None:
+            self._cached_branch_id = (assignments[:, :, :S, :eff_r, :].argmax(dim=-1) * powers.view(-1)).sum(dim=-1)
+        else:
+            self._cached_branch_id = None
+
+        v_sum = v.float().sum(dim=-2).detach()
+        self._cached_v_sum = v_sum
+        self._cached_v_count = S
+        self._cached_v_tail_mean = v_sum / float(max(1, S))
+
         if bool(getattr(self.config, "surgical_enable_jssa", False)):
             jssa_rank = int(getattr(self.config, "surgical_jssa_rank", 64))
             try:
@@ -2739,9 +2944,21 @@ class SurgicalGemma4Attention(nn.Module):
                 k_sketch, proj = build_jssa_block_sketches(k.detach(), proj=proj, route_block=RB, rank=jssa_rank)
                 self._cached_jssa_proj = proj
                 self._cached_jssa_k_sketch = k_sketch
+                rem = S % RB
+                self._cached_jssa_tail_sum = (
+                    k[:, :, -rem:, :].float().sum(dim=2).detach() if rem > 0 else None
+                )
+                self._cached_jssa_len = S
             except Exception:
                 self._cached_jssa_proj = None
                 self._cached_jssa_k_sketch = None
+                self._cached_jssa_tail_sum = None
+                self._cached_jssa_len = 0
+        else:
+            self._cached_jssa_proj = None
+            self._cached_jssa_k_sketch = None
+            self._cached_jssa_tail_sum = None
+            self._cached_jssa_len = 0
 
         local_window = int(getattr(self.config, "surgical_local_window", 16))
         local_blocks = -(-local_window // RB) if local_window > 0 else 0
@@ -2753,8 +2970,11 @@ class SurgicalGemma4Attention(nn.Module):
             arity=self.p,
         )
         if self.router.prime_arities is not None:
-            sig = inspect.signature(build_block_lists)
-            if "head_arities" in sig.parameters:
+            if not hasattr(SurgicalGemma4Attention, "_bl_has_head_arities"):
+                SurgicalGemma4Attention._bl_has_head_arities = (
+                    "head_arities" in inspect.signature(build_block_lists).parameters
+                )
+            if SurgicalGemma4Attention._bl_has_head_arities:
                 bl_kwargs["head_arities"] = self.router.head_arities
 
         bl = build_block_lists(block_route, eff_r, **bl_kwargs)
@@ -2800,36 +3020,70 @@ class SurgicalGemma4Attention(nn.Module):
         r: int,
         local_window: int,
         darksnail_mode: bool,
+        block_assignments: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         """
-        Wires `qasper-kernel`'s upgraded `span_shielded_gemma4_decode` (JSSA + CVSA + CertKV +
-        KVFetch) into `SurgicalGemma4Attention` for `seq_len == 1` autoregressive decoding.
+        Wires `span_shielded_gemma4_decode` (JSSA + CVSA + CertKV + KVFetch) into
+        `SurgicalGemma4Attention` for `seq_len == 1` autoregressive decoding with O(1)
+        incremental state updates (`block_branch_id`, `jssa_k_sketch`, `v_tail_mean`).
         """
-        from ultrametric.block_sparse_kernel import span_shielded_gemma4_decode
+        from ultrametric.block_sparse_kernel import (
+            build_jssa_block_sketches,
+            compute_jssa_projection,
+            span_shielded_gemma4_decode,
+            update_jssa_block_sketches_incremental,
+        )
 
         RB = int(getattr(self.config, "surgical_route_block", 128))
+        B, H, _, _ = q.shape
         L_kv = k_kv.shape[-2]
         NB = -(-L_kv // RB)
-        levels = assignments.shape[-2] if assignments is not None else 5
+        levels = (
+            block_assignments.shape[-2]
+            if block_assignments is not None
+            else (assignments.shape[-2] if assignments is not None else 5)
+        )
         eff_r = self._resolve_effective_depth(r, levels=levels, num_blocks=NB)
 
-        branch_id = None
-        if assignments is not None:
-            powers = self.p ** torch.arange(eff_r, device=assignments.device)
+        # O(1) incremental block_branch_id update (size NB <= 128 instead of L_kv <= 16384!)
+        block_branch_id: Optional[torch.Tensor] = None
+        if block_assignments is not None:
+            powers = self.p ** torch.arange(eff_r, device=block_assignments.device, dtype=torch.long)
+            use_kv_b = (
+                self.kv_grouped_routing
+                and self.router.num_heads == self.num_key_value_heads
+                and block_assignments.shape[1] > self.num_key_value_heads
+            )
+            g_rep = max(1, block_assignments.shape[1] // max(1, self.num_key_value_heads))
+            ba_src = block_assignments[:, ::g_rep, :, :, :] if use_kv_b else block_assignments
             if (
-                self._cached_branch_id is not None
+                self._cached_block_branch_id is not None
                 and self._cached_branch_r == eff_r
-                and self._cached_branch_id.shape[2] == L_kv - 1
+                and self._cached_block_branch_id.shape[1] == ba_src.shape[1]
+                and self._cached_block_branch_id.shape[2] in (NB, NB - 1)
             ):
-                new_b = (assignments[:, :, -1:, :eff_r, :].argmax(dim=-1) * powers).sum(dim=-1)
-                branch_id = torch.cat([self._cached_branch_id, new_b], dim=-1)
+                tail_b = (ba_src[:, :, -1:, :eff_r, :].argmax(dim=-1) * powers).sum(dim=-1)
+                if NB > self._cached_block_branch_id.shape[2]:
+                    block_branch_id = torch.cat([self._cached_block_branch_id, tail_b], dim=-1)
+                else:
+                    block_branch_id = self._cached_block_branch_id
+                    block_branch_id[:, :, -1:] = tail_b
             else:
-                branch_id = (assignments[:, :, :L_kv, :eff_r, :].argmax(dim=-1) * powers).sum(dim=-1)
-            self._cached_branch_id = branch_id
+                if ba_src.shape[2] >= NB:
+                    block_branch_id = (ba_src[:, :, :NB, :eff_r, :].argmax(dim=-1) * powers).sum(dim=-1)
+                else:
+                    nb_src = ba_src.shape[2]
+                    ba_f = ba_src[:, :, :, :eff_r, :].float().permute(0, 1, 3, 4, 2).reshape(
+                        B * ba_src.shape[1] * eff_r * self.p, 1, nb_src
+                    )
+                    ba_bin = F.adaptive_avg_pool1d(ba_f, NB).reshape(
+                        B, ba_src.shape[1], eff_r, self.p, NB
+                    ).permute(0, 1, 4, 2, 3)
+                    block_branch_id = (ba_bin.argmax(dim=-1) * powers).sum(dim=-1)
+            self._cached_block_branch_id = block_branch_id
             self._cached_branch_r = eff_r
 
         shield_tokens = self._darksnail_shield_tokens if darksnail_mode else None
-        decode_k = int(getattr(self.config, "surgical_darksnail_decode_k", 64)) if darksnail_mode else 0
         enable_jssa = bool(getattr(self.config, "surgical_enable_jssa", False))
         enable_cvsa = bool(getattr(self.config, "surgical_enable_cvsa", False))
         enable_certkv = bool(getattr(self.config, "surgical_enable_certkv", False))
@@ -2837,22 +3091,78 @@ class SurgicalGemma4Attention(nn.Module):
         cvsa_threshold = float(getattr(self.config, "surgical_cvsa_threshold", 0.90))
         jssa_rank = int(getattr(self.config, "surgical_jssa_rank", 64))
         jssa_top_k = int(getattr(self.config, "surgical_jssa_top_k", 4))
-
-        jssa_sketch_use = (
-            self._cached_jssa_k_sketch
-            if (
-                enable_jssa
-                and self._cached_jssa_k_sketch is not None
-                and self._cached_jssa_k_sketch.shape[2] == NB
-            )
-            else None
+        # When JSSA (+ CVSA/KVFetch/shield_tokens) is active, avoid the O(L_kv) full-cache decode_k scan!
+        decode_k = (
+            0
+            if enable_jssa
+            else (int(getattr(self.config, "surgical_darksnail_decode_k", 64)) if darksnail_mode else 0)
         )
+
+        # O(1) incremental CertKV running mean update
+        if enable_certkv:
+            if self._cached_v_sum is not None and self._cached_v_count == L_kv - 1:
+                self._cached_v_sum = self._cached_v_sum + v_kv[:, :, -1, :].float().detach()
+                self._cached_v_count = L_kv
+                self._cached_v_tail_mean = self._cached_v_sum / float(L_kv)
+            elif self._cached_v_tail_mean is None or self._cached_v_count != L_kv:
+                self._cached_v_sum = v_kv.float().sum(dim=-2).detach()
+                self._cached_v_count = L_kv
+                self._cached_v_tail_mean = self._cached_v_sum / float(max(1, L_kv))
+
+        # O(1) incremental JSSA block-sketch update (zero full-cache rescan even across block boundaries!)
+        jssa_proj_use: Optional[torch.Tensor] = None
+        jssa_sketch_use: Optional[torch.Tensor] = None
+        if enable_jssa:
+            if (
+                self._cached_jssa_proj is not None
+                and self._cached_jssa_k_sketch is not None
+                and self._cached_jssa_len == L_kv - 1
+            ):
+                k_sk, t_sum, new_len = update_jssa_block_sketches_incremental(
+                    self._cached_jssa_k_sketch,
+                    self._cached_jssa_proj,
+                    k_kv[:, :, -1:, :].detach(),
+                    prev_len=L_kv - 1,
+                    tail_sum=self._cached_jssa_tail_sum,
+                    route_block=RB,
+                )
+                self._cached_jssa_k_sketch = k_sk
+                self._cached_jssa_tail_sum = t_sum
+                self._cached_jssa_len = new_len
+            elif (
+                self._cached_jssa_proj is not None
+                and self._cached_jssa_k_sketch is not None
+                and self._cached_jssa_len == L_kv
+                and self._cached_jssa_k_sketch.shape[2] == NB
+            ):
+                pass
+            else:
+                # Cold start without preceding prefill: build once and cache for all subsequent steps
+                proj_in = (
+                    self._cached_jssa_proj
+                    if self._cached_jssa_proj is not None
+                    else compute_jssa_projection(q.detach(), k_kv.detach(), rank=jssa_rank)
+                )
+                k_sk, proj_in = build_jssa_block_sketches(
+                    k_kv.detach(), proj=proj_in, route_block=RB, rank=jssa_rank
+                )
+                rem = L_kv % RB
+                self._cached_jssa_proj = proj_in
+                self._cached_jssa_k_sketch = k_sk
+                self._cached_jssa_tail_sum = (
+                    k_kv[:, :, -rem:, :].float().sum(dim=2).detach() if rem > 0 else None
+                )
+                self._cached_jssa_len = L_kv
+
+            jssa_proj_use = self._cached_jssa_proj
+            jssa_sketch_use = self._cached_jssa_k_sketch
 
         return span_shielded_gemma4_decode(
             q,
             k_kv,
             v_kv,
-            branch_id=branch_id,
+            branch_id=None,
+            block_branch_id=block_branch_id,
             shield_tokens=shield_tokens,
             r=eff_r,
             local_window=local_window,
@@ -2863,7 +3173,7 @@ class SurgicalGemma4Attention(nn.Module):
             enable_jssa=enable_jssa,
             jssa_rank=jssa_rank,
             jssa_top_k=jssa_top_k,
-            jssa_proj=self._cached_jssa_proj if enable_jssa else None,
+            jssa_proj=jssa_proj_use,
             jssa_k_sketch=jssa_sketch_use,
             enable_cvsa=enable_cvsa,
             cvsa_threshold=cvsa_threshold,
@@ -3086,17 +3396,30 @@ class SurgicalGemma4Attention(nn.Module):
             if self.store_full_length_kv and shared_kv_states is not None:
                 shared_kv_states[self.layer_type] = (k, v)
 
-        # Broadcast 4 KV heads -> 32 Query heads (GQA group factor = 8)
-        k_exp = _repeat_kv(k, self.num_key_value_groups)
-        v_exp = _repeat_kv(v, self.num_key_value_groups)
-
         # --- Step 5: Post-p-RoPE `k_nope` Ultrametric Routing & DarkSnail Outlier Shield ---
-        use_block_sparse = self._block_sparse_prefill_eligible(hidden_states, attention_mask, past_key_value)
-        use_block_list = (not use_block_sparse) and self._block_list_eligible(hidden_states, attention_mask, past_key_value)
+        # Determine sparse fast-paths BEFORE calling `_repeat_kv` so `block_sparse` prefill and
+        # decode NEVER allocate or copy 8x expanded KV caches!
+        # Use `eff_past_len = L_kv - seq_len` (0 for true prefill, even after `past_key_value.update()`
+        # mutated the cache in Step 4 and on KV-shared layers!).
+        L_kv = k.shape[-2]
+        eff_past_len = int(L_kv - seq_len)
+        use_block_sparse = self._block_sparse_prefill_eligible(
+            hidden_states, attention_mask, past_key_value, past_len=eff_past_len
+        )
+        use_block_list = (not use_block_sparse) and self._block_list_eligible(
+            hidden_states, attention_mask, past_key_value, past_len=eff_past_len
+        )
         tau = float(getattr(self.config, "surgical_tau", 1.0))
-        L_kv = k_exp.shape[-2]
         local_window = int(getattr(self.config, "surgical_local_window", 16))
         surgical_req_depth = req_depth_cfg if req_depth_cfg == 0 else getattr(self.config, "surgical_req_depth", None)
+        use_block_sparse_decode = (
+            seq_len == 1
+            and L_kv > 1
+            and getattr(self.config, "surgical_attention_backend", "eager") == "block_sparse"
+            and mask_override is None
+            and surgical_req_depth != 0
+            and not bool(kwargs.get("output_attentions", False))
+        )
 
         skip_routing = (
             ((surgical_req_depth == 0 and mask_override is None) or mask_override == "window")
@@ -3107,13 +3430,20 @@ class SurgicalGemma4Attention(nn.Module):
             assignments = None
             block_assignments = None
         else:
+            # Pass unexpanded `k` (H_kv) directly; skip L_kv token-assignment concat on block_sparse decode
+            # and long-context block_sparse prefill (when router block size == surgical_route_block).
+            cfg_rb_eff = int(getattr(self.config, "surgical_route_block", 128))
+            rb_matches_cfg = (L_kv >= 8 * cfg_rb_eff) or (cfg_rb_eff <= 1)
+            need_tok_assign = not (
+                use_block_sparse_decode or (use_block_sparse and req_depth_cfg != 0 and rb_matches_cfg)
+            )
             assignments, block_assignments, load_balance_loss = self._compute_qk_routing(
-                q, k_exp, tau=tau, past_key_value=past_key_value
+                q, k, tau=tau, past_key_value=past_key_value, need_token_assignments=need_tok_assign
             )
             self.current_penalty = load_balance_loss
 
         if darksnail_mode and seq_len > 1 and mask_override is None:
-            self._update_darksnail_shield(q, k_exp, k_kv=k, k_raw_log_norm=k_raw_log_norm)
+            self._update_darksnail_shield(q, k, k_kv=k, k_raw_log_norm=k_raw_log_norm)
 
         if use_block_sparse:
             if req_depth_cfg == 0:
@@ -3122,17 +3452,48 @@ class SurgicalGemma4Attention(nn.Module):
                     self.last_mean_allowed_keys = float((S + 1) / 2.0)
                     self.last_mean_causal_keys = float((S + 1) / 2.0)
                     self.last_block_density = 1.0
+                k_exp = _repeat_kv(k, self.num_key_value_groups)
+                v_exp = _repeat_kv(v, self.num_key_value_groups)
                 out = F.scaled_dot_product_attention(q, k_exp, v_exp, is_causal=True, scale=self.scale)
             else:
-                r = req_depth_cfg if req_depth_cfg is not None else assignments.shape[-2] // 2
+                levels_p = block_assignments.shape[-2] if block_assignments is not None else assignments.shape[-2]
+                r = req_depth_cfg if req_depth_cfg is not None else levels_p // 2
                 out = self._block_sparse_prefill(
-                    q, k, v, assignments, min(r, assignments.shape[-2]), block_assignments=block_assignments
+                    q, k, v, assignments, min(r, levels_p), block_assignments=block_assignments
                 )
             out = out.transpose(1, 2).contiguous().view(batch_size, seq_len, -1)
             proj_out = self.o_proj(out)
             if delta_h_bridge is not None:
                 proj_out = proj_out + delta_h_bridge
             return proj_out, None
+
+        # Fast-path 6B-sparse: `attention_backend == "block_sparse"` single-token decode via `span_shielded_gemma4_decode`
+        if use_block_sparse_decode:
+            levels = (
+                block_assignments.shape[-2]
+                if block_assignments is not None
+                else (assignments.shape[-2] if assignments is not None else 5)
+            )
+            r_dec = surgical_req_depth if surgical_req_depth is not None else (levels // 2)
+            out = self._block_sparse_decode(
+                q,
+                k,
+                v,
+                assignments=assignments,
+                r=r_dec,
+                local_window=local_window,
+                darksnail_mode=darksnail_mode,
+                block_assignments=block_assignments,
+            )
+            out = out.transpose(1, 2).contiguous().view(batch_size, 1, -1)
+            proj_out = self.o_proj(out)
+            if delta_h_bridge is not None:
+                proj_out = proj_out + delta_h_bridge
+            return proj_out, None
+
+        # Broadcast 4 KV heads -> 32 Query heads only for dense / block_list / eager paths
+        k_exp = _repeat_kv(k, self.num_key_value_groups)
+        v_exp = _repeat_kv(v, self.num_key_value_groups)
 
         if use_block_list:
             if req_depth_cfg == 0:
@@ -3155,26 +3516,6 @@ class SurgicalGemma4Attention(nn.Module):
 
         # --- Step 6: Memory-Efficient Chunked Ultrametric + Beltrami Masking ---
         want_attn_weights = bool(kwargs.get("output_attentions", False)) or (seq_len <= 64 and L_kv <= 128)
-
-        # Fast-path 6B-sparse: `attention_backend == "block_sparse"` single-token decode via `span_shielded_gemma4_decode`
-        if (
-            seq_len == 1
-            and L_kv > 1
-            and getattr(self.config, "surgical_attention_backend", "eager") == "block_sparse"
-            and mask_override is None
-            and surgical_req_depth != 0
-            and not bool(kwargs.get("output_attentions", False))
-        ):
-            levels = assignments.shape[-2] if assignments is not None else 5
-            r_dec = surgical_req_depth if surgical_req_depth is not None else (levels // 2)
-            out = self._block_sparse_decode(
-                q, k, v, assignments=assignments, r=r_dec, local_window=local_window, darksnail_mode=darksnail_mode
-            )
-            out = out.transpose(1, 2).contiguous().view(batch_size, 1, -1)
-            proj_out = self.o_proj(out)
-            if delta_h_bridge is not None:
-                proj_out = proj_out + delta_h_bridge
-            return proj_out, None
 
         # Fast-path 6A: Dense attention (`surgical_req_depth == 0` and `mask_override is None`)
         if surgical_req_depth == 0 and mask_override is None:
@@ -4187,7 +4528,7 @@ def prepare_darksnail_gemma4_model(
     prime_arities: Sequence[int] = (2, 2),
     route_stride: int = 1,
     kv_grouped_routing: bool = True,
-    dlsa_min_blocks_per_leaf: int = 2,
+    dlsa_min_blocks_per_leaf: int = 1,
     enable_peekkv_gating: bool = False,
     **kwargs: Any,
 ) -> nn.Module:
@@ -4280,6 +4621,7 @@ __all__ = [
     "swa_center_knope",
     "compute_topocompress_ppr_block_salience",
     "select_mmr_diverse_blocks",
+    "select_mmr_diverse_blocks_batched",
     "quantize_keys_4bit_group",
     "score_blocks_4bit_max",
     "diagnose_blind_heads_ig",

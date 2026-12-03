@@ -1802,13 +1802,34 @@ class Arc3System2Bridge:
         """Encodes multimodal or text-only inputs safely for HuggingFace or mock models."""
         used_image = False
         enc: Any = None
+        prompt_text = briefing
         if self.processor is not None and image is not None and self.system2_mode == "multimodal":
+            if hasattr(self.processor, "apply_chat_template"):
+                try:
+                    messages = [
+                        {
+                            "role": "user",
+                            "content": [
+                                {"type": "image"},
+                                {"type": "text", "text": briefing},
+                            ],
+                        }
+                    ]
+                    templated = self.processor.apply_chat_template(
+                        messages,
+                        add_generation_prompt=True,
+                        tokenize=False,
+                    )
+                    if isinstance(templated, str) and templated:
+                        prompt_text = templated
+                except Exception:
+                    prompt_text = briefing
             try:
-                enc = self.processor(text=briefing, images=image, return_tensors="pt")
+                enc = self.processor(text=prompt_text, images=image, return_tensors="pt")
                 used_image = True
             except TypeError:
                 try:
-                    enc = self.processor(briefing, image, return_tensors="pt")
+                    enc = self.processor(prompt_text, image, return_tensors="pt")
                     used_image = True
                 except Exception:
                     enc = None
@@ -1816,6 +1837,7 @@ class Arc3System2Bridge:
                 enc = None
 
         if enc is None:
+            prompt_text = briefing
             tok = self.tokenizer if self.tokenizer is not None else getattr(self.processor, "tokenizer", None)
             if tok is not None:
                 try:
@@ -1826,14 +1848,31 @@ class Arc3System2Bridge:
             else:
                 enc = {"input_ids": torch.zeros((1, 8), dtype=torch.long)}
 
-        if hasattr(enc, "to"):
-            enc = enc.to(device)
+        self._last_encoded_text = prompt_text
+        model_dtype: Optional[torch.dtype] = None
+        if self.lh_model is not None and hasattr(self.lh_model, "parameters"):
+            try:
+                for p in self.lh_model.parameters():
+                    if isinstance(p, torch.Tensor) and p.is_floating_point():
+                        model_dtype = p.dtype
+                        break
+            except Exception:
+                model_dtype = None
+
         out_dict: Dict[str, Any] = {}
         if isinstance(enc, Mapping):
             for k, v in enc.items():
                 if k == "offset_mapping":
                     continue
-                out_dict[k] = v.to(device) if hasattr(v, "to") else v
+                if isinstance(v, torch.Tensor):
+                    if v.is_floating_point() and model_dtype is not None:
+                        out_dict[k] = v.to(device=device, dtype=model_dtype)
+                    else:
+                        out_dict[k] = v.to(device=device)
+                elif hasattr(v, "to"):
+                    out_dict[k] = v.to(device)
+                else:
+                    out_dict[k] = v
         else:
             out_dict["input_ids"] = torch.zeros((1, 8), dtype=torch.long, device=device)
         return out_dict, used_image
@@ -1992,15 +2031,36 @@ class Arc3System2Bridge:
                 h_layer = hidden_states[idx_l].float()
                 if h_layer.ndim == 3 and h_layer.shape[1] >= 2:
                     t_seq = int(h_layer.shape[1])
-                    # Locate exact spans for [G0..G4] and [0..valid_k-1]
+                    # Locate exact spans for [G0..G4] and [0..valid_k-1] on the encoded prompt text
                     sg_markers = [f"[G{i}]" for i in range(5)]
                     cand_markers = [f"[{i}]" for i in range(valid_k)]
+                    span_text = str(getattr(self, "_last_encoded_text", briefing) or briefing)
                     token_spans = locate_token_spans(
                         tok_for_spans,
-                        briefing,
+                        span_text,
                         sg_markers + cand_markers,
                         seq_len=t_seq,
                     )
+                    # If multimodal processor expanded `<|image|>` into extra vision tokens before the text,
+                    # shift text marker spans right by the exact vision-token expansion delta!
+                    if used_image and token_spans and tok_for_spans is not None:
+                        try:
+                            raw_txt_ids = (
+                                tok_for_spans.encode(span_text)
+                                if hasattr(tok_for_spans, "encode")
+                                else None
+                            )
+                            if raw_txt_ids is not None and t_seq > len(raw_txt_ids):
+                                img_shift = int(t_seq - len(raw_txt_ids))
+                                token_spans = {
+                                    mk: (
+                                        min(t_seq - 1, a + img_shift),
+                                        min(t_seq, b + img_shift),
+                                    )
+                                    for mk, (a, b) in token_spans.items()
+                                }
+                        except Exception:
+                            pass
 
                     # Vision-ablation hidden-state contrast when blank-image pass ran
                     h_tok_raw = h_layer[0]
@@ -2084,11 +2144,28 @@ class Arc3System2Bridge:
             # Pathway C: Optional Fixed-DSL Hypothesis Generation + 100% Retrodiction Gate
             if self.enable_dsl_generation and hasattr(self.lh_model, "generate"):
                 try:
-                    gen_ids = self.lh_model.generate(
-                        **enc_img,
-                        max_new_tokens=self.max_new_tokens,
-                        do_sample=False,
-                    )
+                    pad_id = getattr(tok_for_spans, "pad_token_id", None)
+                    if pad_id is None:
+                        eos_raw = getattr(tok_for_spans, "eos_token_id", None)
+                        if eos_raw is None:
+                            eos_raw = getattr(
+                                getattr(self.lh_model, "config", None), "eos_token_id", None
+                            )
+                        if isinstance(eos_raw, (list, tuple)):
+                            pad_id = int(eos_raw[0]) if eos_raw else None
+                        elif eos_raw is not None:
+                            pad_id = int(eos_raw)
+                    gen_kwargs: Dict[str, Any] = {
+                        "max_new_tokens": self.max_new_tokens,
+                        "do_sample": False,
+                    }
+                    if pad_id is not None:
+                        gen_kwargs["pad_token_id"] = int(pad_id)
+                    try:
+                        gen_ids = self.lh_model.generate(**enc_img, **gen_kwargs)
+                    except TypeError:
+                        gen_kwargs.pop("pad_token_id", None)
+                        gen_ids = self.lh_model.generate(**enc_img, **gen_kwargs)
                     if isinstance(gen_ids, str):
                         raw_generation = gen_ids
                     elif tok_for_spans is not None and hasattr(tok_for_spans, "decode"):
