@@ -167,9 +167,13 @@ def test_bridge_aware_r5_cell7_surgical_fix() -> None:
     assert "should_run_warmup" in cell7
     assert "if should_run_warmup:" in cell7
 
-    # 3. Calibration switched away from LongBench test[:8] to held-out QASPER train split
+    # 3. Calibration switched away from LongBench test[:8] to held-out QASPER train split (datasets >= 4.0 safe)
     assert "load_qasper_dataset()[:8]" not in cell7, "Cell 7 must never calibrate on QASPER test[:8]!"
-    assert 'load_dataset("allenai/qasper", split="train")' in cell7
+    assert 'load_dataset("allenai/qasper", split="train")' not in cell7, (
+        "Bare allenai/qasper script loader crashes under datasets >= 4.0; use parquet + AllenAI tarball fallback."
+    )
+    assert "refs/convert/parquet" in cell7
+    assert "qasper-train-dev-v0.3.tgz" in cell7
     assert "bridge_aware_warmup_executed" in cell7
 
 
@@ -217,7 +221,8 @@ def test_dec2026_notebook_sections_and_required_features() -> None:
         "research/arxiv-dec2026-upgrades",
         "google/gemma-4-31B-it",
         "OVERWRITE_SIDECAR",
-        'load_dataset("allenai/qasper", split="train")',
+        "refs/convert/parquet",
+        "qasper-train-dev-v0.3.tgz",
         "gemma4_31b_router_v5_dec2026.safetensors",
         'optimizer_type="stiefel_adamw"',
         "use_sas_loss=True",
