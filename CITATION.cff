@@ -5,9 +5,9 @@ type: software
 authors:
   - family-names: "Cohen"
     given-names: "Noah"
-version: 0.2.0
+version: 0.3.0
 doi: 10.5281/zenodo.23497692
-date-released: 2026-10-20
+date-released: "2026-12-03"
 license: CC0-1.0
 repository-code: "https://github.com/sneed-and-feed/projectdarksnail"
 url: "https://doi.org/10.5281/zenodo.23497692"

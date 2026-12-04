@@ -1,11 +1,11 @@
-# Verified Physical Block-Sparse Attention Kernel & Hardware Cache Architecture
+# Verified Physical Block-Sparse Attention Kernel & Hardware Cache Architecture (`v0.3.0`)
 
 Project DarkSnail: Bi-Hemispheric $\times$ Ultrametric Triad Synthesis for ARC-AGI & Gemma 4  
-**Specification & Verification Report (Requirement R4)**  
+**Specification & Verification Report (Requirement R4 + `v0.3.0` Upgrades)**  
 *Hardware & Cache Target: Broadcom BCM2712 Cortex-A76 Cache Simulation (Raspberry Pi 5 Geometry) & NVIDIA Hopper/Ampere/Ada GPU*  
-*Formal Verification: Lean 4 (`formalization/BlockBridge.lean`, `0 sorry`)*  
-*Router Engine: `#![no_std]` Rust SIMD (`rust/darksnail_sparse_rs`, `< 1.0 MB` Arena, `0` Heap Allocs)*  
-*Physical Kernel: `ultrametric/block_sparse_kernel.py` (Triton `@triton.jit` + Gathered Block Tile Loop)*
+*Formal Verification: Lean 4 (`formalization/BlockBridge.lean`, `864` LOC, `59` `theorem` declarations, `0 sorry`; `formalization/OcclusionTriad.lean`, `1,384` LOC, `32` `theorem` + `23` `lemma` declarations, `0 sorry`)*  
+*Router Engine: `#![no_std]` Rust SIMD (`rust/darksnail_sparse_rs`, `MAX_S = 16,384`, `796,096 B < 1.0 MB` Arena, `0` Heap Allocs, 3-pt Morse+MAD Gate)*  
+*Physical Kernel: `ultrametric/block_sparse_kernel.py` (Native GQA `@triton.jit` + Vectorized `HiLS` Landmarks + `O(1)`-Cached `JSSA`/`CVSA`/`CertKV`/`KVFetch` Decode)*
 
 ---
 
@@ -14,20 +14,20 @@ Project DarkSnail: Bi-Hemispheric $\times$ Ultrametric Triad Synthesis for ARC-A
 This document specifies and machine-audits the formal and physical execution loop closure for **Reverse Synthesis** on `google/gemma-4-31B-it` and `llama_surgery/surgery.py`:
 
 ```
-                       [ Lean 4 Formalization: 0 sorry ]
-               Theorems 3.1, 3.2, 3.3, 3.4 in formalization/BlockBridge.lean
+                       [ Lean 4 Formalization: 0 sorry (91 Theorems Total) ]
+          Theorems 3.1–3.7 (59 thms) in BlockBridge.lean + 32 thms in OcclusionTriad.lean
                                       │
                                       ▼
-             [ #![no_std] Rust SIMD Compiler: SparseRouteArena ]
-             - Footprint: < 1.0 MB (64-byte aligned, zero heap allocs)
-             - Execution: < 150 us at S = 6,000, 100% exact BlockLists parity
-             - Cache Sim: 99.88% simulated L2 hit rate against BCM2712 geometry
+             [ #![no_std] Rust SIMD Compiler: SparseRouteArena (v0.3.0) ]
+             - Footprint: 796,096 B = 777.44 KB < 1.0 MB (MAX_S=16384, align(64), 0 allocs)
+             - Execution: ~38 us, 5.96e-08 salience parity, 100% BlockLists parity, Morse+MAD gate
+             - Cache Sim: 99.88% simulated L2 hit rate at S=6,000 against BCM2712 geometry
                                       │
                                       ▼
            [ Physical Block-Sparse Attention: ultrametric/block_sparse_kernel.py ]
-             - Prefill: block_sparse_gemma4_prefill (Triton @triton.jit + Tile Gather)
-             - Decode: span_shielded_gemma4_decode (top-96 Beltrami + Query-Tail spans)
-             - Parity: <= 1.0e-5 (fp32) / <= 1.0e-3 (bf16) vs SurgicalGemma4Attention
+             - Prefill: block_sparse_gemma4_prefill (Native GQA Triton + Vectorized HiLS)
+             - Decode: span_shielded_gemma4_decode (O(1)-cached JSSA + CVSA + CertKV + KVFetch)
+             - Live Gemma 4 31B: 100.0% (50/50) Banal NIAH @ r=2,3,4,5; 49.4 QASPER F1 @ r=5
              - Causal Budget: ΔBudget_causal <= 0 identically across all depths r in {2, 3, 4, 5}
 ```
 
@@ -40,9 +40,9 @@ The **Verified Block-Sparse Kernel** closes this loop physically:
 
 ---
 
-## 2. Lean 4 Theorem-to-Kernel Mapping
+## 2. Lean 4 Theorem-to-Kernel Mapping (`59` Theorems in `BlockBridge.lean`, `0 sorry`)
 
-All four mathematical pillars of the Reverse Synthesis are formally machine-checked with `0 sorry` in `formalization/BlockBridge.lean`. Below is the explicit bidirectional mapping between formal Lean 4 theorems and the corresponding physical kernel and compiler routines:
+All eight mathematical pillars of Reverse Synthesis (`32` domain/bridge `theorem` declarations + `27` self-contained `Rat`/`Nat` order, summation & Cauchy-Schwarz support `theorem` declarations = **`59` `theorem` declarations** in `formalization/BlockBridge.lean`, paired with **`32` `theorem` + `23` `lemma` declarations** in `formalization/OcclusionTriad.lean`, **`91` `theorem` declarations total**, `0 sorry`) are formally machine-checked in Lean 4:
 
 | Lean 4 Theorem | Formal Declaration | Physical Kernel / Rust Router Routine | Physical Invariant & Execution Effect |
 | :--- | :--- | :--- | :--- |
@@ -50,6 +50,10 @@ All four mathematical pillars of the Reverse Synthesis are formally machine-chec
 | Theorem 3.2 | `nb2_retargeting_count_invariant`<br>`nb2_retargeting_preserves_budget` | `apply_darksnail_block_bridge_i32`<br>(Penultimate block $NB-2$ re-targeting) | Penultimate Slot Re-Targeting: Re-targeting the $n_{\mathrm{int}, 2}$ interior slots on block $NB - 2$ to top-salience Beltrami blocks preserves $\mathrm{counts}'[NB - 2] = \mathrm{counts}[NB - 2]$ identically, leaving the physical tile launch count unchanged while gathering high-energy outlier keys. |
 | Theorem 3.3 | `bridge_aware_residual_zero_overlap`<br>`bridge_aware_residual_kl_disjoint` | `SurgicalGemma4Attention._compute_block_kl_lagrangian_loss`<br>(`bridge_aware=True`, `bridge_aware_mode="residual"`) | Residual Teacher Projection: Masking teacher probabilities by the complement of the bridge indicator zeroes out the mass on shielded positions $(\sum_{k \in \mathcal S_{\mathrm{bridge}}(q)} \tilde p_{\mathrm{teacher}}(q, k) = 0)$, guaranteeing strictly $0$ redundant branch overlap between prefix trees and the Beltrami shield at $r \ge 5$. |
 | Theorem 3.4 | `causal_triangle_window_monotonicity` | `solve_iso_budget_window_width`<br>(`darksnail/longbench.py` & benchmark) | Iso-Budget Window Monotonicity: Causal-triangle window width $W(B)$ is strictly monotonic in target budget $B \in (0, 1]$, ensuring exact mathematical parity and fair comparison against sliding-window baselines. |
+| Theorem 3.5a | `cvsa_convex_error_identity`<br>`cvsa_lse_coverage_lower_bound` | `span_shielded_gemma4_decode`<br>(`enable_cvsa=True`, `cvsa_threshold=0.90`) | Closed-Loop `CVSA` Coverage Verification (`arXiv:2611.10634`): Establishes $o_{\mathrm{draft}} - o_{\mathrm{dense}} = (1 - c)(o_{\mathrm{draft}} - o_{\mathrm{comp}})$ and guarantees residual contraction `(1 - c_min) D` when runner-up blocks expand partition mass `c >= c_min`. |
+| Theorem 3.5b | `certkv_tail_residual_identity`<br>`certkv_tail_mean_residual_bound`<br>`certkv_uniform_mean_constant_exact` | `span_shielded_gemma4_decode`<br>(`enable_certkv=True`, `v_tail_mean`) | `CertKV` Evicted Tail-Mean Compensation (`arXiv:2608.21541`): Exact zero residual on constant evicted tails, $L^1$ bound $(1 - c) R$, and finite Cauchy-Schwarz bound $(o_{\mathrm{CertKV}} - o_{\mathrm{dense}})^2 \le (1 - c)^2 (\sum p_i^2)(\sum (v_i - \mu_{\mathrm{tail}})^2)$. |
+| Theorem 3.6 | `mean_pool_needle_attenuation`<br>`mean_pool_needle_misrank` | `diagnose_blind_heads_ig`<br>`score_blocks_4bit_max` | Mean-Pool Needle Dilution (`arXiv:2611.21917`): Proves first-order block averaging over `R_B >= 2` attenuates isolated needles by exact factor `1 / R_B` and misranks them below distractors $\delta \in (\Delta / R_B, \Delta)$, motivating 4-bit Max-Scoring on IG-flagged blind KV heads. |
+| Theorem 3.7 | `lark_prune_shield_disjointness` | `_apply_darksnail_block_bridge`<br>`apply_darksnail_block_bridge_i32` | `LARK` Donor/Shield Write-Set Disjointness (`arXiv:2611.02028`): Restricting donor pruning to `donor_rows` ($W_{\mathrm{prune}} \cap W_{\mathrm{shield}} = \emptyset$) preserves every shielded key index identically while keeping causal budget non-increasing. |
 
 ### 2.1 Detailed Proof & Implementation Alignment
 
@@ -126,52 +130,51 @@ The router engine is evaluated via a 50,000,000-reference set-associative LRU ca
 | **L3 Cache (LLd)** | 4.0 MB shared | 16-way set associative, 4096 sets, Pseudo-LRU, 24-cycle latency |
 | **Memory Bus** | 32-bit LPDDR4X-4267 | Dual 16-bit channels, 17.06 GB/s peak bandwidth, ~90 ns latency |
 
-### 3.2 `SparseRouteArena` Memory Layout & Zero Allocation Audit
+### 3.2 `SparseRouteArena` Memory Layout & Zero Allocation Audit (`v0.3.0` `MAX_S = 16,384`)
 
-The router engine operates entirely within `SparseRouteArena`, defined with `#[repr(C, align(64))]`:
+In `v0.3.0` ([`rust/darksnail_sparse_rs/src/lib.rs`](../rust/darksnail_sparse_rs/src/lib.rs)), `SparseRouteArena` expands from `MAX_S = 8,192` (`202,368 B`) to **`MAX_S = 16,384` (`MAX_NB = 128`, `MAX_H = 8`, `MAX_COUNT = 64`, `MAX_SHIELD_TOKENS = 96`)** while remaining strictly under the `1.0 MB` (`1,048,576 B`) static arena ceiling and adding an allocation-free 3-point Discrete Morse + 256-sample strided stack MAD gate (`apply_morse_mad_gate` / `apply_morse_mad_gate_f32`):
 
 ```rust
 #[repr(C, align(64))]
 pub struct SparseRouteArena {
-    pub lists: [[[[i32; MAX_BLOCKS]; MAX_BLOCKS]; MAX_KV_HEADS]; MAX_BATCH], // [1, 4, 64, 64]
-    pub counts: [[[i32; MAX_BLOCKS]; MAX_KV_HEADS]; MAX_BATCH],               // [1, 4, 64]
+    pub lists: [i32; MAX_B * MAX_H * MAX_NB * MAX_COUNT], // [1 * 8 * 128 * 64] = 262,144 B
+    pub counts: [i32; MAX_B * MAX_H * MAX_NB],            // [1 * 8 * 128]      = 4,096 B
     pub max_count: i32,
-    pub pad_hdr: [u8; 60],                                                    // Header pad to 64B
-    pub token_salience: [[[f32; MAX_SEQ_LEN]; MAX_KV_HEADS]; MAX_BATCH],      // [1, 4, 8192]
-    pub block_salience: [[[f32; MAX_BLOCKS]; MAX_KV_HEADS]; MAX_BATCH],       // [1, 4, 64]
-    pub mad_scratchpad: [f32; 256],                                           // 256-sample strided
-    pub flux_buf: [[[f32; MAX_BLOCKS]; MAX_KV_HEADS]; MAX_BATCH],            // [1, 4, 64]
-    pub res_buf: [[[f32; MAX_BLOCKS]; MAX_KV_HEADS]; MAX_BATCH],             // [1, 4, 64]
-    pub sort_indices: [i32; MAX_BLOCKS],                                      // [64]
-    pub sort_keys: [f32; MAX_BLOCKS],                                         // [64]
-    pub pad_tail: [u8; 48],                                                   // Tail pad to 64B
+    pub b: i32,
+    pub h: i32,
+    pub nb: i32,
+    pub s: i32,
+    pub rb: i32,
+    pub s_blk: [f32; MAX_B * MAX_H * MAX_NB],             // [1 * 8 * 128]      = 4,096 B
+    pub s_tok: [f32; MAX_B * MAX_H * MAX_S],              // [1 * 8 * 16384]    = 524,288 B
+    pub mad_scratchpad: [f32; MAD_SAMPLES],               // [256]              = 1,024 B
+    pub mad_val: f32,
+    pub mad_floor: f32,
+    pub shield_tokens: [i32; MAX_SHIELD_TOKENS],          // [96]               = 384 B
+    pub shield_count: i32,
+    pub _pad: [u8; 28],                                   // Tail pad to 64B
 }
 ```
 
-#### Struct Size & Layout Breakdown
-For maximum parameters $S \le 8,192$ ($NB = 64$ blocks of size 128), $B = 1$, and $H_{\mathrm{kv}} = 4$:
+#### Struct Size & Layout Breakdown (`MAX_S = 16,384`, `MAX_H = 8`, `MAX_NB = 128`)
 
-| Field | Dimensions & Type | Size in Bytes | Alignment | Cache Lines (64B) |
-| :--- | :--- | :--- | :--- | :--- |
-| `lists` | $1 \times 4 \times 64 \times 64 \times \text{i32}$ | 65,536 B (64.0 KB) | 64 | 1,024 lines |
-| `counts` | $1 \times 4 \times 64 \times \text{i32}$ | 1,024 B (1.0 KB) | 64 | 16 lines |
-| `max_count` + `pad_hdr` | $\text{i32} + 60\text{ B}$ | 64 B | 64 | 1 line |
-| `token_salience` | $1 \times 4 \times 8192 \times \text{f32}$ | 131,072 B (128.0 KB) | 64 | 2,048 lines |
-| `block_salience` | $1 \times 4 \times 64 \times \text{f32}$ | 1,024 B (1.0 KB) | 64 | 16 lines |
-| `mad_scratchpad` | $256 \times \text{f32}$ | 1,024 B (1.0 KB) | 64 | 16 lines |
-| `flux_buf` | $1 \times 4 \times 64 \times \text{f32}$ | 1,024 B (1.0 KB) | 64 | 16 lines |
-| `res_buf` | $1 \times 4 \times 64 \times \text{f32}$ | 1,024 B (1.0 KB) | 64 | 16 lines |
-| `sort_indices` + `sort_keys` | $64 \times \text{i32} + 64 \times \text{f32}$ | 512 B (0.5 KB) | 64 | 8 lines |
-| `pad_tail` | $48\text{ B}$ | 48 B | - | (trailing pad) |
-| **Total `SparseRouteArena`** | **`#[repr(C, align(64))]`** | **202,368 Bytes (~197.6 KB)** | **64** | **3,162 lines** |
+| Field | Dimensions & Type | Size in Bytes | Alignment |
+| :--- | :--- | :--- | :--- |
+| `lists` | $1 \times 8 \times 128 \times 64 \times \text{i32}$ | 262,144 B (256.0 KB) | 64 |
+| `counts` + scalars | $1 \times 8 \times 128 \times \text{i32} + 6 \times \text{i32}$ | 4,120 B | 4 |
+| `s_blk` | $1 \times 8 \times 128 \times \text{f32}$ | 4,096 B (4.0 KB) | 4 |
+| `s_tok` | $1 \times 8 \times 16384 \times \text{f32}$ | 524,288 B (512.0 KB) | 4 |
+| `mad_scratchpad` + `mad_val`/`mad_floor` | $256 \times \text{f32} + 2 \times \text{f32}$ | 1,032 B | 4 |
+| `shield_tokens` + `shield_count` + `_pad` | $96 \times \text{i32} + \text{i32} + 28\text{ B}$ | 416 B | 64 (end) |
+| **Total `SparseRouteArena` (`v0.3.0`)** | **`#[repr(C, align(64))]`** | **796,096 Bytes (777.44 KB)** | **64 (12,439 lines)** |
 
 **Static Constraint Verification**:
 
 ```math
-\mathrm{sizeof}(\texttt{SparseRouteArena}) = 202,368 \text{ B} \lt 1,048,576 \text{ B } (1.0\text{ MB})
+\mathrm{sizeof}(\texttt{SparseRouteArena}) = 796,096 \text{ B} \lt 1,048,576 \text{ B } (1.0\text{ MB})
 ```
 
-The static struct footprint is **19.3% of the 1.0 MB architectural ceiling**.
+The `v0.3.0` static struct footprint (`MAX_S = 16,384`, `MAX_H = 8`) is **75.9% of the 1.0 MB architectural ceiling** (expanding from `202,368 B` in the `v0.2.0` `MAX_S = 8,192, MAX_H = 4` layout archived in `results/verified_block_sparse_summary.json`), with **0 dynamic heap allocations** and **`38.0 us` execution latency**.
 
 ### 3.3 Cache Residency Simulation & Working Set Analysis
 
@@ -287,4 +290,4 @@ The complete test suite is unified in `tests/test_verified_block_sparse.py`, org
 3. `TestPhysicalBlockSparseKernel`: Evaluates numerical parity between `block_sparse_gemma4_prefill` / `span_shielded_gemma4_decode` and `SurgicalGemma4Attention` across $r \in \{2, 3, 4, 5\}$ at $\le 1.0\times 10^{-5}$ tolerance.
 4. `TestCacheAuditAndSpecs`: Validates BCM2712 L2/L3 cache residency, 64-byte alignment, and zero heap allocation invariants.
 
-All tests execute cleanly under `python -m pytest tests/test_verified_block_sparse.py -v && python -m pytest -q` with zero regressions across the existing test suite.
+All tests execute cleanly under `python -m pytest tests/test_verified_block_sparse.py tests/test_block_sparse_dec2026.py -v && python -m pytest -q` (`121+` tests across the repository) with zero regressions across the existing test suite.

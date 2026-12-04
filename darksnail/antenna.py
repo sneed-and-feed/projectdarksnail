@@ -26,12 +26,123 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from .arc3_system2 import project_stiefel_orthogonal
 from .readout import DarkSnailCanvasReadout, SlowFastTriadCascade
 from .shell import (
     compute_grid_prompt_zeno_flux,
     extract_beltrami_pullback_canvas,
     infer_arc_output_shape_beltrami,
 )
+
+try:
+    import fortchuck as _fortchuck
+except Exception:  # pragma: no cover - self-contained fallback always active
+    _fortchuck = None
+
+
+def project_simplex_box(
+    z: torch.Tensor,
+    lower: float = 0.0,
+    upper: float = 1.0,
+    target_sum: float = 1.0,
+) -> torch.Tensor:
+    """
+    Projects a 1D vector `z` onto the box-constrained simplex
+    `{w in [lower, upper]^d : sum(w) = target_sum}` using optional `fortchuck.project_linear_box`
+    or a 100% self-contained exact bisection projection fallback.
+    """
+    orig_dtype = z.dtype
+    orig_device = z.device
+    z_f = z.detach().float().reshape(-1)
+    d = int(z_f.numel())
+    if d == 0:
+        return z.clone()
+
+    lo = float(lower)
+    hi = float(upper)
+    b = float(target_sum)
+    if lo * d > b:
+        lo = b / float(d)
+    if hi * d < b:
+        hi = b / float(d)
+
+    if _fortchuck is not None and hasattr(_fortchuck, "project_linear_box") and not z.is_cuda:
+        try:
+            z_np = z_f.cpu().numpy().astype(np.float64)
+            a_np = np.ones(d, dtype=np.float64)
+            l_np = np.full(d, lo, dtype=np.float64)
+            u_np = np.full(d, hi, dtype=np.float64)
+            proj_np = _fortchuck.project_linear_box(z_np, a_np, b, l_np, u_np)
+            return torch.from_numpy(np.asarray(proj_np, dtype=np.float32)).to(
+                device=orig_device, dtype=orig_dtype
+            )
+        except Exception:
+            pass
+
+    tau_lo = float((z_f - hi).min().item()) - 1.0
+    tau_hi = float((z_f - lo).max().item()) + 1.0
+    for _ in range(60):
+        tau_mid = 0.5 * (tau_lo + tau_hi)
+        s_mid = float(torch.clamp(z_f - tau_mid, min=lo, max=hi).sum().item())
+        if s_mid > b:
+            tau_lo = tau_mid
+        else:
+            tau_hi = tau_mid
+    tau_star = 0.5 * (tau_lo + tau_hi)
+    w = torch.clamp(z_f - tau_star, min=lo, max=hi)
+    return w.to(device=orig_device, dtype=orig_dtype)
+
+
+def stiefel_simplex_step(
+    weights: torch.Tensor,
+    grad_weights: torch.Tensor,
+    X_stiefel: torch.Tensor,
+    grad_X: torch.Tensor,
+    lr_simplex: float = 0.05,
+    lr_stiefel: float = 0.05,
+    min_weight: float = 1e-4,
+    landing_lambda: float = 1.0 / 3.0,
+) -> Tuple[torch.Tensor, torch.Tensor, Dict[str, float]]:
+    """
+    Coupled Simplex x Stiefel adaptation step (`Delta^{d-1} x St(n, r)`):
+      - Projected gradient step on the box-constrained simplex `weights`,
+      - `bfloat16`-safe Manifold-LoRA landing + polar retraction step on `X_stiefel in St(n, r)`.
+    Returns `(weights_new, X_new, diagnostics)`.
+    """
+    w_f = weights.detach().float().reshape(-1)
+    gw_f = grad_weights.detach().to(device=w_f.device, dtype=torch.float32).reshape(-1)
+    w_next = project_simplex_box(
+        w_f - float(lr_simplex) * gw_f,
+        lower=float(min_weight),
+        upper=1.0,
+        target_sum=1.0,
+    ).to(device=weights.device, dtype=weights.dtype)
+
+    X_f = X_stiefel.detach().float()
+    gX_f = grad_X.detach().to(device=X_f.device, dtype=torch.float32)
+    r = int(X_f.shape[-1])
+    eye = torch.eye(r, device=X_f.device, dtype=torch.float32)
+
+    xtg = X_f.t() @ gX_f
+    sym_xtg = 0.5 * (xtg + xtg.t())
+    riem_g = gX_f - X_f @ sym_xtg
+    g_norm = float(torch.linalg.norm(riem_g, ord="fro").item())
+    if g_norm > 2.0:
+        riem_g = riem_g * (2.0 / g_norm)
+
+    X_cand = X_f - float(lr_stiefel) * riem_g - float(landing_lambda) * (X_f @ (X_f.t() @ X_f - eye))
+    err = float(torch.linalg.norm(X_cand.t() @ X_cand - eye, ord="fro").item())
+    if err > 1e-5:
+        X_cand = project_stiefel_orthogonal(X_cand)
+        err = float(torch.linalg.norm(X_cand.t() @ X_cand - eye, ord="fro").item())
+
+    X_next = X_cand.to(device=X_stiefel.device, dtype=X_stiefel.dtype)
+    diag = {
+        "simplex_sum_error": float(abs(float(w_next.float().sum().item()) - 1.0)),
+        "stiefel_orthogonality_error": float(err),
+        "riemannian_grad_norm": float(g_norm),
+    }
+    return w_next, X_next, diag
 
 
 @dataclass
@@ -51,6 +162,10 @@ class DarkSnailSchedule:
     asym_gain: float = 1.5
     cascade_gain: float = 1.0
     unroll_steps: int = 1
+    cauchy_halt_eps: float = 1e-3
+    max_fprm_iters: int = 16
+    contraction_ratio: float = 0.0
+    normalized_zeno_flux: float = 0.35
 
     @property
     def ray_quantile(self) -> float:
@@ -140,6 +255,97 @@ class ZenoAmygdalaController(nn.Module):
             return float(ent[active_mask].mean().item())
         return float(ent.mean().item())
 
+    @staticmethod
+    def normalize_zeno_flux(
+        raw_flux: float,
+        hidden_dim: Optional[int] = None,
+        contraction_ratio: Optional[float] = None,
+        scale_temp: float = 1.0,
+    ) -> float:
+        """
+        Scale-normalized `zeno_flux` in `[0.0, 1.0]` preventing high-dimensional `tanh`
+        saturation (`zeno_flux == 1.0000` on high-D RMSNorm hidden states) and optionally
+        fusing the FPRM Banach contraction ratio `rho in [0, 1]` (arXiv:2606.18206).
+        """
+        val = max(0.0, float(raw_flux))
+        if hidden_dim is not None and int(hidden_dim) > 1:
+            normed = math.tanh(val / (math.sqrt(float(hidden_dim)) * max(1e-6, float(scale_temp))))
+        elif val > 1.0:
+            normed = val / (1.0 + val)
+        else:
+            normed = val
+
+        if contraction_ratio is not None:
+            rho = max(0.0, min(1.0, float(contraction_ratio)))
+            normed = 0.5 * normed + 0.5 * rho
+
+        return float(max(0.0, min(1.0, normed)))
+
+    @staticmethod
+    def check_fprm_cauchy_halt(
+        z_prev: torch.Tensor,
+        z_curr: torch.Tensor,
+        z_prev2: Optional[torch.Tensor] = None,
+        step_idx: int = 1,
+        max_steps: int = 16,
+        eps_halt: float = 1e-3,
+    ) -> Dict[str, Any]:
+        """
+        Fixed-Point Reasoner (FPRM, arXiv:2606.18206) adaptive Cauchy halting criterion:
+          - Computes scale-normalized Cauchy residual `delta = ||z_curr - z_prev||_2 / max(1, ||z_prev||_2)`.
+          - Computes empirical Banach contraction ratio `rho = ||z_curr - z_prev||_2 / max(||z_prev - z_prev2||_2, 1e-8)`.
+          - Halts cleanly when `delta < eps_halt` (Cauchy fixed point reached) or `step_idx >= max_steps`.
+        """
+        zp = z_prev.detach().float()
+        zc = z_curr.detach().float().to(device=zp.device)
+        raw_diff = float(torch.linalg.norm(zc - zp).item())
+        ref_norm = max(1.0, float(torch.linalg.norm(zp).item()))
+        rel_diff = raw_diff / ref_norm
+
+        rho = 0.0
+        is_contracting = True
+        if z_prev2 is not None:
+            zp2 = z_prev2.detach().float().to(device=zp.device)
+            prev_diff = float(torch.linalg.norm(zp - zp2).item())
+            if prev_diff > 1e-8:
+                rho = min(2.0, raw_diff / prev_diff)
+                is_contracting = rho < 1.0
+            else:
+                rho = 0.0 if raw_diff <= 1e-8 else 1.0
+                is_contracting = rho < 1.0
+
+        cauchy_converged = rel_diff < float(eps_halt)
+        budget_reached = int(step_idx) >= int(max_steps)
+        should_halt = bool(cauchy_converged or budget_reached)
+        reason = (
+            "cauchy_fixed_point"
+            if cauchy_converged
+            else ("max_steps_reached" if budget_reached else "continue")
+        )
+        return {
+            "should_halt": should_halt,
+            "reason": reason,
+            "cauchy_residual": float(rel_diff),
+            "raw_l2_diff": float(raw_diff),
+            "contraction_ratio": float(rho),
+            "is_contracting": bool(is_contracting),
+            "step_idx": int(step_idx),
+        }
+
+    @staticmethod
+    def check_elite_cost_stall(
+        prev_cost: float,
+        curr_cost: float,
+        eps_stall: float = 1e-4,
+    ) -> Tuple[bool, float]:
+        """
+        Calibrated EFE elite-cost stall detector (arXiv:2610.28011):
+        `q_n = (E_{n-1} - E_n) / max(|E_{n-1}|, 1e-8) < eps_stall`.
+        """
+        denom = max(abs(float(prev_cost)), 1e-8)
+        rel_improve = (float(prev_cost) - float(curr_cost)) / denom
+        return bool(rel_improve < float(eps_stall)), float(rel_improve)
+
     def compute_turbulence_index(
         self,
         zeno_flux: float = 0.35,
@@ -148,14 +354,18 @@ class ZenoAmygdalaController(nn.Module):
         step0_grad_norm: float = 1.0,
         s1_demo_fit: float = 0.75,
         test_entropy: float = 0.5,
+        hidden_dim: Optional[int] = None,
+        contraction_ratio: Optional[float] = None,
     ) -> float:
         """
         Computes the composite Zeno Turbulence Index `T_zeno in [0.0, 1.0]`.
         Spans the full `[0, 1]` dynamic range across laminar near-solved tasks and
-        high-turbulence compositional rules.
+        high-turbulence compositional rules, using scale-normalized `zeno_flux`.
         """
         # 1. Left-Hemisphere structural turbulence signal in [0, 1]
-        flux_clamped = max(0.0, min(1.0, float(zeno_flux)))
+        flux_clamped = self.normalize_zeno_flux(
+            zeno_flux, hidden_dim=hidden_dim, contraction_ratio=contraction_ratio
+        )
         lca_norm = math.tanh(max(0.0, float(lca_variance)) / 1.5)
         s_lh = 0.75 * flux_clamped + 0.25 * lca_norm
 
@@ -182,6 +392,9 @@ class ZenoAmygdalaController(nn.Module):
         test_entropy: float = 0.5,
         canvas_cells: int = 100,
         has_occlusion_tie: bool = False,
+        hidden_dim: Optional[int] = None,
+        contraction_ratio: Optional[float] = None,
+        cauchy_halt_eps: Optional[float] = None,
     ) -> DarkSnailSchedule:
         """
         Computes the dynamic `DarkSnailSchedule` from Step-0 tri-signal telemetry.
@@ -196,11 +409,20 @@ class ZenoAmygdalaController(nn.Module):
             test_entropy = float(d.get("test_entropy", test_entropy))
             canvas_cells = int(d.get("canvas_cells", canvas_cells))
             has_occlusion_tie = bool(d.get("has_occlusion_tie", has_occlusion_tie))
+            if "hidden_dim" in d and hidden_dim is None:
+                hidden_dim = int(d["hidden_dim"])
+            if "contraction_ratio" in d and contraction_ratio is None:
+                contraction_ratio = float(d["contraction_ratio"])
+            if "cauchy_halt_eps" in d and cauchy_halt_eps is None:
+                cauchy_halt_eps = float(d["cauchy_halt_eps"])
             zeno_flux = float(d.get("zeno_flux", 0.35))
 
+        norm_flux = self.normalize_zeno_flux(
+            float(zeno_flux), hidden_dim=hidden_dim, contraction_ratio=contraction_ratio
+        )
         n_cells = max(1, int(canvas_cells))
         t_zeno = self.compute_turbulence_index(
-            zeno_flux=float(zeno_flux),
+            zeno_flux=norm_flux,
             lca_variance=float(lca_variance),
             step0_demo_loss=float(step0_demo_loss),
             step0_grad_norm=float(step0_grad_norm),
@@ -208,6 +430,12 @@ class ZenoAmygdalaController(nn.Module):
             test_entropy=float(test_entropy),
         )
         self.last_turbulence_index = t_zeno
+        eff_halt_eps = (
+            float(cauchy_halt_eps)
+            if cauchy_halt_eps is not None
+            else float(5e-4 + 1.5e-3 * (1.0 - t_zeno))
+        )
+        eff_rho = float(contraction_ratio) if contraction_ratio is not None else float(norm_flux)
 
         # Surgical 1-cell and 2-cell quantiles for exact pixel occlusion tie-breaking
         q_1cell = min(0.25, max(1.0 / float(n_cells), 1e-4))
@@ -234,7 +462,10 @@ class ZenoAmygdalaController(nn.Module):
                 bypass_tta=True,
                 asym_gain=0.5,
                 cascade_gain=0.25,
-                unroll_steps=1,
+                unroll_steps=1,                cauchy_halt_eps=eff_halt_eps,
+                max_fprm_iters=1,
+                contraction_ratio=eff_rho,
+                normalized_zeno_flux=norm_flux,
             )
             self.last_schedule = sched
             return sched
@@ -247,7 +478,7 @@ class ZenoAmygdalaController(nn.Module):
             not is_near_solved
             and (
                 float(step0_demo_loss) > self.high_turb_loss_threshold
-                or (float(zeno_flux) >= 0.55 and t_zeno >= 0.55)
+                or (norm_flux >= 0.55 and t_zeno >= 0.55)
             )
         )
 
@@ -263,7 +494,7 @@ class ZenoAmygdalaController(nn.Module):
             )
             # If an occlusion tie is present on a near-solved grid, boost triad_gain to break the tie cleanly
             base_triad = 0.95 if has_occlusion_tie else 0.55
-            triad_gain = float(np.clip(base_triad + 0.35 * float(zeno_flux), self.min_triad_gain, self.max_triad_gain))
+            triad_gain = float(np.clip(base_triad + 0.35 * norm_flux, self.min_triad_gain, self.max_triad_gain))
             ray_quantiles = [q_1cell, q_2cell, 0.02]
             # Deduplicate while preserving order
             dedup_q: List[float] = []
@@ -281,7 +512,10 @@ class ZenoAmygdalaController(nn.Module):
                 bypass_tta=False,
                 asym_gain=1.65,
                 cascade_gain=0.75,
-                unroll_steps=1,
+                unroll_steps=1,                cauchy_halt_eps=eff_halt_eps,
+                max_fprm_iters=4,
+                contraction_ratio=eff_rho,
+                normalized_zeno_flux=norm_flux,
             )
         elif is_high_turbulence:
             # High-Turbulence / Compositional Rule Regime (e.g., split-panel Boolean or Kronecker rules)
@@ -318,7 +552,10 @@ class ZenoAmygdalaController(nn.Module):
                 bypass_tta=False,
                 asym_gain=1.75,
                 cascade_gain=1.25,
-                unroll_steps=unroll_k,
+                unroll_steps=unroll_k,                cauchy_halt_eps=eff_halt_eps,
+                max_fprm_iters=max(8, unroll_k),
+                contraction_ratio=eff_rho,
+                normalized_zeno_flux=norm_flux,
             )
         else:
             # Balanced Deliberation Regime (intermediate 2.5 <= L_0 <= 4.5)
@@ -351,7 +588,10 @@ class ZenoAmygdalaController(nn.Module):
                 bypass_tta=False,
                 asym_gain=1.5,
                 cascade_gain=1.0,
-                unroll_steps=unroll_k,
+                unroll_steps=unroll_k,                cauchy_halt_eps=eff_halt_eps,
+                max_fprm_iters=max(4, unroll_k),
+                contraction_ratio=eff_rho,
+                normalized_zeno_flux=norm_flux,
             )
 
         self.last_schedule = sched

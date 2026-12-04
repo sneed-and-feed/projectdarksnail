@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, "research/**"]
   pull_request:
     branches: [main]
   workflow_dispatch:
@@ -43,9 +43,9 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           pip install torch --index-url https://download.pytorch.org/whl/cpu
-          pip install -e . pytest numpy safetensors
+          pip install -e . pytest numpy safetensors pillow
 
-      - name: GFM & KaTeX Math Compliance Audit (21 Rules)
+      - name: GFM & KaTeX Math Compliance Audit (22 Rules)
         working-directory: projectdarksnail
         run: |
           python scripts/audit_gfm_math.py \
@@ -62,17 +62,25 @@ jobs:
         run: |
           python - << 'EOF'
           import pathlib, re, sys
-          lean_path = pathlib.Path("formalization/OcclusionTriad.lean")
-          text = lean_path.read_text(encoding="utf-8")
-          # Strip line and block comments before scanning for sorry/admit
-          clean = re.sub(r"/-.*?-/", "", text, flags=re.S)
-          clean = re.sub(r"--[^\n]*", "", clean)
-          bad = re.findall(r"\b(?:sorry|admit)\b", clean)
-          decls = re.findall(r"^\s*(?:theorem|lemma|def|structure)\s+\w+", clean, flags=re.M)
-          print(f"OcclusionTriad.lean: {len(text.splitlines())} lines, {len(decls)} declarations, {len(bad)} sorry/admit tokens")
-          if bad or len(decls) < 60:
-              sys.exit(1)
+          for fname, min_decls in [
+              ("formalization/OcclusionTriad.lean", 60),
+              ("formalization/BlockBridge.lean", 15),
+          ]:
+              lean_path = pathlib.Path(fname)
+              text = lean_path.read_text(encoding="utf-8")
+              # Strip line and block comments before scanning for sorry/admit
+              clean = re.sub(r"/-.*?-/", "", text, flags=re.S)
+              clean = re.sub(r"--[^\n]*", "", clean)
+              bad = re.findall(r"\b(?:sorry|admit)\b", clean)
+              decls = re.findall(r"^\s*(?:theorem|lemma|def|structure)\s+\w+", clean, flags=re.M)
+              print(f"{fname}: {len(text.splitlines())} lines, {len(decls)} declarations, {len(bad)} sorry/admit tokens")
+              if bad or len(decls) < min_decls:
+                  sys.exit(1)
           EOF
+
+      - name: Run Rust SIMD Arena Unit Tests
+        working-directory: projectdarksnail/rust/darksnail_sparse_rs
+        run: cargo test
 
       - name: Run Pytest Unit & Integration Suite
         working-directory: projectdarksnail

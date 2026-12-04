@@ -261,7 +261,13 @@ class BeltramiCallosalShell(nn.Module):
         B, S, _ = u_fine.shape
         fine_innovation = torch.zeros_like(cross_shell_curl)
         if S > 1:
-            diff = torch.norm(u_fine[:, 1:, :] - u_fine[:, :-1, :], p=2, dim=-1)
+            # Scale-normalize fine-shell innovation by per-sequence RMS norm of `u_fine`
+            # so `raw_flux`, `shielded_flux`, and `zeno_flux` are invariant to high-D RMSNorm scaling
+            # (curing `tanh -> 1.0000` saturation on 4096-D / 5376-D transformer streams).
+            u_fine_rms = torch.sqrt(
+                (u_fine * u_fine).sum(dim=-1).mean(dim=-1, keepdim=True).clamp(min=1e-12)
+            )
+            diff = torch.norm(u_fine[:, 1:, :] - u_fine[:, :-1, :], p=2, dim=-1) / u_fine_rms
             fine_innovation[:, 1:] = diff
             fine_innovation[:, :-1] = torch.maximum(fine_innovation[:, :-1], diff)
 
@@ -510,10 +516,14 @@ class BeltramiCallosalShell(nn.Module):
         # Concatenate [tier1_outliers, tier2_medoids] -> (B, 32, D) in float32
         super_tokens = torch.cat([tier1_outliers, tier2_medoids], dim=1).contiguous().float()
 
-        # Compute summary Zeno flux in [0, 1] and cophenetic LCA variance
+        # Compute scale-normalized summary Zeno flux in [0, 1) and cophenetic LCA variance
         raw_mean_flux = float(shielded_flux.mean().item())
-        raw_max_flux = float(shielded_flux.max().item())
-        zeno_flux = float(math.tanh(0.65 * raw_mean_flux + 0.35 * raw_max_flux))
+        raw_p90_flux = (
+            float(torch.quantile(shielded_flux.reshape(-1), 0.90).item())
+            if shielded_flux.numel() > 0
+            else raw_mean_flux
+        )
+        zeno_flux = float(math.tanh(0.40 * raw_mean_flux + 0.15 * raw_p90_flux))
 
         # Estimate cophenetic LCA variance from block similarity hierarchy
         norm_t2 = F.normalize(tier2_raw, p=2, dim=-1)

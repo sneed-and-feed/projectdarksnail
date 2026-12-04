@@ -2364,6 +2364,8 @@ class SlowFastTriadCascade(nn.Module):
         lm_weight: Optional[torch.Tensor] = None,
         d_model: Optional[int] = None,
         unroll_steps: int = 1,
+        cauchy_halt_eps: Optional[float] = None,
+        banach_contraction_alpha: Optional[float] = None,
     ):
         super().__init__()
         if d_model is not None:
@@ -2375,6 +2377,10 @@ class SlowFastTriadCascade(nn.Module):
         self.cascade_gain = float(cascade_gain)
         self.preserve_exact_sphere_norm = bool(preserve_exact_sphere_norm)
         self.unroll_steps = max(1, min(16, int(unroll_steps)))
+        self.cauchy_halt_eps = float(cauchy_halt_eps) if cauchy_halt_eps is not None else None
+        self.banach_contraction_alpha = (
+            float(banach_contraction_alpha) if banach_contraction_alpha is not None else None
+        )
         self.triad_op = SkewSymmetricTriadOperator()
 
         self._p_cache: Dict[Any, torch.Tensor] = {}
@@ -2527,6 +2533,8 @@ class SlowFastTriadCascade(nn.Module):
         unroll_steps: Optional[int] = None,
         step_idx: Optional[int] = None,
         lm_weight: Optional[torch.Tensor] = None,
+        cauchy_halt_eps: Optional[float] = None,
+        banach_contraction_alpha: Optional[float] = None,
     ) -> Union[torch.Tensor, Tuple[torch.Tensor, Dict[str, Any]]]:
         """
         Couples slow state `z_H` and fast state `z_L` across `K` unrolled recurrent cascade steps
@@ -2619,6 +2627,11 @@ class SlowFastTriadCascade(nn.Module):
                 "max_abs_inner_product": 0.0,
                 "max_norm_drift": 0.0,
                 "unroll_steps": int(K),
+                "steps_executed": 0,
+                "cauchy_halted": True,
+                "cauchy_deltas": [],
+                "contraction_ratio": 0.0,
+                "raw_contraction_ratio": 0.0,
                 "step_orthogonality_errors": [0.0 for _ in range(K)],
                 "alpha_t": torch.zeros((B, K), device=device, dtype=torch.float32),
                 "beta_t": torch.zeros((B, K), device=device, dtype=torch.float32),
@@ -2635,9 +2648,25 @@ class SlowFastTriadCascade(nn.Module):
         alpha, beta, W_step = self.extract_guard_schedule(dz_dev, B)  # (B, 16), (B, 16), (B, M, M)
         W_step_skew = W_step - W_step.transpose(-1, -2)  # (B, M, M)
 
+        # FPRM Banach contraction & adaptive Cauchy halting (arXiv:2606.18206)
+        eff_cauchy_eps = (
+            float(cauchy_halt_eps)
+            if cauchy_halt_eps is not None
+            else self.cauchy_halt_eps
+        )
+        eff_banach_alpha = (
+            float(banach_contraction_alpha)
+            if banach_contraction_alpha is not None
+            else self.banach_contraction_alpha
+        )
+        use_banach = eff_banach_alpha is not None and 0.0 < eff_banach_alpha < 1.0
+
         # Broadcast shape for per-step scalar alpha_t: (B, 1, ..., 1) matching v_shell_0
         bcast_shape = (B,) + (1,) * (v_shell_0.dim() - 1)
         step_orth_errors: List[float] = []
+        step_cauchy_deltas: List[float] = []
+        executed_indices: List[int] = []
+        cauchy_halted = False
 
         if is_trajectory:
             cascade_shift = torch.zeros_like(v_shell_0)
@@ -2662,15 +2691,23 @@ class SlowFastTriadCascade(nn.Module):
                 alpha_t = alpha[:, t].view(*bcast_shape)
                 beta_t = beta[:, t].view(B, 1, 1, 1)
                 W_rec_t = W_rec_base + beta_t * W_step_skew.unsqueeze(1)
-                gamma_t = self.cascade_gain * (1.0 + alpha_t)
+                damp_t = (eff_banach_alpha ** idx) if use_banach else 1.0
+                gamma_t = (self.cascade_gain * damp_t) * (1.0 + alpha_t)
 
                 delta_v = self.triad_op(gamma_t * u_t, v_in_t, W_rec_t)
+                if use_banach:
+                    dv_norm = torch.norm(delta_v, p=2, dim=-1, keepdim=True)
+                    v_norm = torch.norm(v_in_t, p=2, dim=-1, keepdim=True).clamp(min=1e-6)
+                    cap = float(eff_banach_alpha) * v_norm
+                    scale_b = torch.clamp(cap / dv_norm.clamp(min=1e-12), max=1.0)
+                    if bool((scale_b < 1.0).any().item()):
+                        delta_v = _exact_orthogonality_ulp_polish(v_in_t, delta_v * scale_b)
                 orth_err_t = float((v_in_t * delta_v).sum(dim=-1).abs().max().item())
                 step_orth_errors.append(orth_err_t)
 
                 v_updated_t = v_in_t + delta_v
+                is_last = idx == len(step_indices) - 1
                 if self.preserve_exact_sphere_norm:
-                    is_last = idx == len(step_indices) - 1
                     v_cur = self._retract_to_sphere(
                         v_updated_t,
                         v_shell_0 if is_last else v_base_t,
@@ -2678,7 +2715,19 @@ class SlowFastTriadCascade(nn.Module):
                     )
                 else:
                     v_cur = v_updated_t
+                step_delta = float(torch.norm(v_cur - v_in_t, p=2, dim=-1).max().item())
+                step_cauchy_deltas.append(step_delta)
+                executed_indices.append(t)
                 cascade_shift = v_cur - v_base_t
+                if eff_cauchy_eps is not None and eff_cauchy_eps > 0.0 and step_delta < eff_cauchy_eps:
+                    cauchy_halted = True
+                    if self.preserve_exact_sphere_norm and not is_last:
+                        v_cur = self._retract_to_sphere(
+                            v_cur,
+                            v_shell_0,
+                            polish_exact_float32=True,
+                        )
+                    break
             v_retracted = v_cur
         else:
             u_cur = torch.matmul(z_H_steps[0].float(), P)
@@ -2689,15 +2738,23 @@ class SlowFastTriadCascade(nn.Module):
                 alpha_t = alpha[:, t].view(*bcast_shape)
                 beta_t = beta[:, t].view(B, 1, 1, 1)
                 W_rec_t = W_rec_base + beta_t * W_step_skew.unsqueeze(1)
-                gamma_t = self.cascade_gain * (1.0 + alpha_t)
+                damp_t = (eff_banach_alpha ** idx) if use_banach else 1.0
+                gamma_t = (self.cascade_gain * damp_t) * (1.0 + alpha_t)
 
                 delta_v = self.triad_op(gamma_t * u_cur, v_cur, W_rec_t)
+                if use_banach:
+                    dv_norm = torch.norm(delta_v, p=2, dim=-1, keepdim=True)
+                    v_norm = torch.norm(v_cur, p=2, dim=-1, keepdim=True).clamp(min=1e-6)
+                    cap = float(eff_banach_alpha) * v_norm
+                    scale_b = torch.clamp(cap / dv_norm.clamp(min=1e-12), max=1.0)
+                    if bool((scale_b < 1.0).any().item()):
+                        delta_v = _exact_orthogonality_ulp_polish(v_cur, delta_v * scale_b)
                 orth_err_t = float((v_cur * delta_v).sum(dim=-1).abs().max().item())
                 step_orth_errors.append(orth_err_t)
 
                 v_updated_t = v_cur + delta_v
+                is_last = idx == len(step_indices) - 1
                 if self.preserve_exact_sphere_norm:
-                    is_last = idx == len(step_indices) - 1
                     v_tilde_t = self._retract_to_sphere(
                         v_updated_t,
                         v_shell_0,
@@ -2705,6 +2762,21 @@ class SlowFastTriadCascade(nn.Module):
                     )
                 else:
                     v_tilde_t = v_updated_t
+
+                step_delta = float(torch.norm(v_tilde_t - v_cur, p=2, dim=-1).max().item())
+                step_cauchy_deltas.append(step_delta)
+                executed_indices.append(t)
+
+                if eff_cauchy_eps is not None and eff_cauchy_eps > 0.0 and step_delta < eff_cauchy_eps:
+                    cauchy_halted = True
+                    if self.preserve_exact_sphere_norm and not is_last:
+                        v_tilde_t = self._retract_to_sphere(
+                            v_tilde_t,
+                            v_shell_0,
+                            polish_exact_float32=True,
+                        )
+                    v_cur = v_tilde_t
+                    break
 
                 if idx + 1 < len(step_indices):
                     # Skew-coupled slow-fast feedback across unrolled substeps
@@ -2728,14 +2800,30 @@ class SlowFastTriadCascade(nn.Module):
         else:
             norm_drift = float((v_retracted.norm(dim=-1) - v_shell_0.norm(dim=-1)).abs().max().item())
 
+        if len(step_cauchy_deltas) >= 2:
+            ratios = [
+                step_cauchy_deltas[i + 1] / max(step_cauchy_deltas[i], 1e-8)
+                for i in range(len(step_cauchy_deltas) - 1)
+                if step_cauchy_deltas[i] > 1e-12
+            ]
+            raw_rho = float(max(ratios)) if ratios else 0.0
+        else:
+            raw_rho = 0.0
+        contraction_ratio = float(min(1.0, max(0.0, raw_rho)))
+
         diag = {
             "max_orthogonality_error": max_orth,
             "max_abs_inner_product": max_orth,
             "max_norm_drift": norm_drift,
             "unroll_steps": int(K),
+            "steps_executed": int(len(executed_indices)),
+            "cauchy_halted": bool(cauchy_halted),
+            "cauchy_deltas": step_cauchy_deltas,
+            "contraction_ratio": contraction_ratio,
+            "raw_contraction_ratio": raw_rho,
             "step_orthogonality_errors": step_orth_errors,
-            "alpha_t": alpha[:, step_indices].detach(),
-            "beta_t": beta[:, step_indices].detach(),
+            "alpha_t": alpha[:, executed_indices].detach() if executed_indices else alpha[:, step_indices].detach(),
+            "beta_t": beta[:, executed_indices].detach() if executed_indices else beta[:, step_indices].detach(),
             "v_retracted": v_retracted,
             "v_shell_0": v_shell_0,
         }

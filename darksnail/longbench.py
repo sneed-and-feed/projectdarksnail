@@ -68,6 +68,20 @@ QASPER_PROMPT = (
     '"unanswerable". Do not provide any explanation.\n\nQuestion: {input}\n\nAnswer:'
 )
 
+# AbstentionOPSD-style deduplicated symmetric prompt (arXiv:2611.36016):
+# Eliminates the double-warned "unanswerable" over-abstention bias in legacy QASPER_PROMPT
+# while preserving exact technical terms and AllenAI markup (BIBREF/TABREF) in concise answers.
+QASPER_PROMPT_V2 = (
+    "Read the scientific article and answer the question concisely in a single phrase or sentence. "
+    "If the article contains the answer, state it directly using the article's exact terms "
+    "(preserving citations or table references such as BIBREF/TABREF when relevant). "
+    'If the article does not provide enough information to answer the question, write "unanswerable". '
+    'For yes/no questions, reply "yes", "no", or "unanswerable". Do not add extra explanation.\n\n'
+    "Article:\n{context}\n\n"
+    "Question: {input}\n\n"
+    "Answer:"
+)
+
 
 # ============================================================================
 # Metric & Dataset Helpers
@@ -218,37 +232,213 @@ def load_qasper_dataset() -> List[Dict[str, Any]]:
                 return [json.loads(line) for line in f]
 
 
-def build_qasper_prompt_ids(tokenizer, sample: Dict[str, Any], max_ctx: int = 6000) -> Tuple[torch.Tensor, bool]:
-    """LongBench convention: middle-truncate prompts exceeding `max_ctx` tokens."""
-    prompt = QASPER_PROMPT.format(context=sample["context"], input=sample["input"])
-    ids = tokenizer(prompt, add_special_tokens=False)["input_ids"]
-    truncated = len(ids) > max_ctx
-    if truncated:
-        half = max_ctx // 2
-        prompt = (
-            tokenizer.decode(ids[:half], skip_special_tokens=True)
-            + tokenizer.decode(ids[-half:], skip_special_tokens=True)
+def compute_binary_auroc(scores: Sequence[float] | torch.Tensor, labels: Sequence[int] | torch.Tensor) -> float:
+    """Exact rank-based binary AUROC (Mann-Whitney U statistic) in `[0.0, 1.0]`."""
+    s = scores.detach().cpu().float().tolist() if isinstance(scores, torch.Tensor) else [float(x) for x in scores]
+    y = labels.detach().cpu().int().tolist() if isinstance(labels, torch.Tensor) else [int(x) for x in labels]
+    pos = [si for si, yi in zip(s, y) if yi == 1]
+    neg = [si for si, yi in zip(s, y) if yi == 0]
+    if not pos or not neg:
+        return 0.5
+    wins = 0.0
+    for p in pos:
+        for n in neg:
+            if p > n:
+                wins += 1.0
+            elif p == n:
+                wins += 0.5
+    return float(wins / float(len(pos) * len(neg)))
+
+
+class WagnerAnswerabilityProbe:
+    """
+    Lightweight Two-Axis Layer-29 Linear Answerability Probe (Wagner, arXiv:2607.08456).
+
+    Predicts context answerability `p(answerable | h_{-1}^{(29)})` directly from the last
+    prompt token's mid-layer hidden state (already cached on `model._darksnail_last_prompt_hidden`
+    by `attach_gemma4_beltrami_hook`), decoupling context-answerability abstention from output
+    token entropy. 100% self-contained PyTorch implementation (no sklearn dependency).
+    """
+
+    def __init__(self, hidden_dim: Optional[int] = None, l2_reg: float = 1.0):
+        self.hidden_dim: Optional[int] = int(hidden_dim) if hidden_dim is not None else None
+        self.l2_reg: float = float(l2_reg)
+        self.mean: Optional[torch.Tensor] = None
+        self.std: Optional[torch.Tensor] = None
+        self.weight: Optional[torch.Tensor] = None
+        self.bias: float = 0.0
+        self.is_fitted: bool = False
+
+    @staticmethod
+    def _to_2d_float(x: Any) -> torch.Tensor:
+        t = x if isinstance(x, torch.Tensor) else torch.as_tensor(x, dtype=torch.float32)
+        t = t.detach().cpu().float()
+        if t.dim() == 1:
+            t = t.unsqueeze(0)
+        return t
+
+    def fit(
+        self,
+        hidden_states: Any,
+        labels: Any,
+        *,
+        l2_reg: Optional[float] = None,
+        lr: float = 0.25,
+        steps: int = 250,
+    ) -> Dict[str, float]:
+        """Fits ridge-regularized logistic linear probe on `(N, D)` hidden states and binary labels (`1=answerable, 0=unanswerable`)."""
+        X = self._to_2d_float(hidden_states)
+        y = (
+            labels.detach().cpu().float().reshape(-1)
+            if isinstance(labels, torch.Tensor)
+            else torch.as_tensor(labels, dtype=torch.float32).reshape(-1)
         )
+        N, D = X.shape
+        if N == 0 or y.numel() != N:
+            raise ValueError(f"Mismatched hidden_states {tuple(X.shape)} and labels {tuple(y.shape)}")
+
+        self.hidden_dim = D
+        reg = float(self.l2_reg if l2_reg is None else l2_reg)
+        self.mean = X.mean(dim=0, keepdim=True)
+        self.std = X.std(dim=0, keepdim=True, correction=0).clamp(min=1e-6)
+        Xn = (X - self.mean) / self.std
+
+        w = torch.zeros(D, dtype=torch.float32, requires_grad=True)
+        b = torch.zeros(1, dtype=torch.float32, requires_grad=True)
+        opt = torch.optim.Adam([w, b], lr=float(lr))
+
+        final_loss = 0.0
+        for _ in range(max(1, int(steps))):
+            opt.zero_grad()
+            logits = torch.matmul(Xn, w) + b
+            bce = torch.nn.functional.binary_cross_entropy_with_logits(logits, y)
+            loss = bce + (0.5 * reg / float(N)) * (w * w).sum()
+            loss.backward()
+            opt.step()
+            final_loss = float(loss.detach().item())
+
+        self.weight = w.detach().clone()
+        self.bias = float(b.detach().item())
+        self.is_fitted = True
+
+        with torch.no_grad():
+            probs = self.predict_proba(X)
+            preds = (probs >= 0.5).float()
+            acc = float((preds == y).float().mean().item())
+            auroc = compute_binary_auroc(probs, y)
+        return {"train_loss": final_loss, "train_accuracy": acc, "train_auroc": auroc}
+
+    def predict_logits(self, hidden_states: Any) -> torch.Tensor:
+        if not self.is_fitted or self.weight is None or self.mean is None or self.std is None:
+            raise RuntimeError("WagnerAnswerabilityProbe must be fitted before calling predict_logits.")
+        X = self._to_2d_float(hidden_states)
+        Xn = (X - self.mean) / self.std
+        return torch.matmul(Xn, self.weight) + self.bias
+
+    def predict_proba(self, hidden_states: Any) -> torch.Tensor:
+        """Returns calibrated `p(answerable | h_{-1}^{(29)})` in `(0, 1)`."""
+        return torch.sigmoid(self.predict_logits(hidden_states))
+
+    def should_abstain(self, hidden_states: Any, threshold: float = 0.5) -> torch.Tensor:
+        """Returns boolean tensor: `True` when `p(answerable) < threshold`."""
+        return self.predict_proba(hidden_states) < float(threshold)
+
+    @staticmethod
+    def extract_model_hidden(model: nn.Module) -> Optional[torch.Tensor]:
+        """Retrieves cached last-prompt-token Layer-29 hidden state from `model`."""
+        h = getattr(model, "_darksnail_last_prompt_hidden", None)
+        return h.detach().cpu().float() if isinstance(h, torch.Tensor) else None
+
+
+def _apply_chat_or_tokenize(
+    tokenizer: Any,
+    text: str,
+    *,
+    enable_thinking: bool = False,
+) -> torch.Tensor:
     if getattr(tokenizer, "chat_template", None):
         try:
             ids_out = tokenizer.apply_chat_template(
-                [{"role": "user", "content": prompt}],
+                [{"role": "user", "content": text}],
                 add_generation_prompt=True,
-                enable_thinking=False,
+                enable_thinking=bool(enable_thinking),
                 return_tensors="pt",
             )
         except TypeError:
             ids_out = tokenizer.apply_chat_template(
-                [{"role": "user", "content": prompt}], add_generation_prompt=True, return_tensors="pt"
+                [{"role": "user", "content": text}],
+                add_generation_prompt=True,
+                return_tensors="pt",
             )
         if not isinstance(ids_out, torch.Tensor):
             ids_out = ids_out["input_ids"]
+        return ids_out
+    enc = tokenizer(text, return_tensors="pt")
+    return enc["input_ids"] if (isinstance(enc, dict) or hasattr(enc, "__getitem__")) else enc
+
+
+def build_qasper_prompt_ids(
+    tokenizer,
+    sample: Dict[str, Any],
+    max_ctx: int = 16384,
+    *,
+    prompt_style: str = "symmetric",
+    enable_thinking: bool = False,
+) -> Tuple[torch.Tensor, bool]:
+    """
+    Constructs QASPER prompt token IDs with **single-pass** middle truncation strictly on the
+    article body (fixing the legacy double middle-truncation bug in `max_ctx=6000`).
+
+    Args:
+        tokenizer: HuggingFace-compatible tokenizer.
+        sample: QASPER dict with `"context"` and `"input"`.
+        max_ctx: Maximum total prompt tokens (default `16384` full-context; pass `6000` for legacy ablation).
+        prompt_style: `"symmetric"` (`QASPER_PROMPT_V2`, AbstentionOPSD deduplicated) or `"legacy"` (`QASPER_PROMPT`).
+        enable_thinking: Whether to pass `enable_thinking=True` to `tokenizer.apply_chat_template`.
+    Returns:
+        `(input_ids, truncated)` where `input_ids` has shape `(1, S)` with `S <= max_ctx`.
+    """
+    if prompt_style not in ("symmetric", "legacy"):
+        raise ValueError(f"Unknown prompt_style={prompt_style!r}; expected 'symmetric' or 'legacy'.")
+    template = QASPER_PROMPT_V2 if prompt_style == "symmetric" else QASPER_PROMPT
+
+    context_raw = str(sample.get("context", ""))
+    question_raw = str(sample.get("input", ""))
+
+    # Measure exact wrapper/chat-template + question token overhead with empty context
+    empty_prompt = template.format(context="", input=question_raw)
+    empty_ids = _apply_chat_or_tokenize(tokenizer, empty_prompt, enable_thinking=enable_thinking)
+    overhead_tokens = int(empty_ids.shape[1])
+
+    # Single-pass truncation strictly on article context (never slicing instructions or question!)
+    ctx_ids = tokenizer(context_raw, add_special_tokens=False)["input_ids"]
+    # Reserve small BPE boundary safety margin when truncation is needed so chat template never overflows max_ctx
+    avail_ctx = max(16, int(max_ctx) - overhead_tokens)
+    truncated = len(ctx_ids) > avail_ctx
+
+    if truncated:
+        safe_avail = max(16, avail_ctx - 4)
+        half = safe_avail // 2
+        tail_n = safe_avail - half
+        kept_ids = ctx_ids[:half] + (ctx_ids[-tail_n:] if tail_n > 0 else [])
+        context_text = tokenizer.decode(kept_ids, skip_special_tokens=True)
     else:
-        ids_out = tokenizer(prompt, return_tensors="pt")["input_ids"]
+        context_text = context_raw
+
+    prompt = template.format(context=context_text, input=question_raw)
+    ids_out = _apply_chat_or_tokenize(tokenizer, prompt, enable_thinking=enable_thinking)
+
+    # Final safety guard only if BPE merge boundary pushed total length strictly > max_ctx
     if ids_out.shape[1] > max_ctx:
         truncated = True
-        half = max_ctx // 2
-        ids_out = torch.cat([ids_out[:, :half], ids_out[:, -(max_ctx - half) :]], dim=1)
+        overflow = int(ids_out.shape[1] - max_ctx)
+        # Preserve instruction prefix and question suffix; trim strictly from the middle of context
+        mid = ids_out.shape[1] // 2
+        cut_start = max(1, mid - overflow // 2)
+        cut_end = min(ids_out.shape[1] - 1, cut_start + overflow)
+        ids_out = torch.cat([ids_out[:, :cut_start], ids_out[:, cut_end:]], dim=1)
+        if ids_out.shape[1] > max_ctx:
+            ids_out = ids_out[:, :max_ctx]
     return ids_out, truncated
 
 
@@ -678,7 +868,7 @@ def evaluate_qasper_comparison(
     tokenizer,
     *,
     num_samples: int = 20,
-    max_ctx: int = 6000,
+    max_ctx: int = 16384,
     max_new_tokens: int = 64,
     depths: Sequence[int] = (2, 3, 4),
     include_window: bool = True,
@@ -687,12 +877,19 @@ def evaluate_qasper_comparison(
     stop_on_first_newline: bool = True,
     predictions_path: Optional[str] = "results/darksnail_qasper_predictions.jsonl",
     save_jsonl_path: Optional[str] = None,
-    attention_backend: str = "block_list",
+    attention_backend: str = "block_sparse",
+    prompt_style: str = "symmetric",
+    enable_thinking: bool = False,
+    thinking_max_new_tokens: int = 320,
+    answerability_probe: Optional[WagnerAnswerabilityProbe] = None,
+    abstention_threshold: float = 0.5,
 ) -> Dict[str, Any]:
     """Compare `dense`, `window@r`, `v4_triad@r` (`routed@r`), and `darksnail@r` on LongBench QASPER.
 
-    Computes both marginal bootstrap 95% CIs (`f1_ci95`) and paired within-question
-    bootstrap 95% CIs (`minus_v4_triad_ci95`, `minus_window_ci95`, `minus_dense_ci95`).
+    Supports full-context `max_ctx=16384` (with `max_ctx=6000` explicit legacy ablation mode),
+    `prompt_style="symmetric"` (`QASPER_PROMPT_V2`) vs `"legacy"` (`QASPER_PROMPT`),
+    `enable_thinking=True` (auto-raising `max_new_tokens` to `>= thinking_max_new_tokens`, default `320`),
+    and optional `WagnerAnswerabilityProbe` Layer-29 linear abstention gating.
     """
     from tqdm import tqdm
 
@@ -703,6 +900,13 @@ def evaluate_qasper_comparison(
 
     if save_jsonl_path is not None:
         predictions_path = save_jsonl_path
+
+    # Auto-raise max_new_tokens into [256, 384] range when thinking traces are enabled
+    effective_max_new_tokens = (
+        max(int(max_new_tokens), int(thinking_max_new_tokens))
+        if enable_thinking
+        else int(max_new_tokens)
+    )
 
     device = next(model.parameters()).device
     data = load_qasper_dataset()[:num_samples]
@@ -807,7 +1011,13 @@ def evaluate_qasper_comparison(
     try:
         for idx_s in tqdm(range(start_idx, len(data)), initial=start_idx, total=len(data), desc=f"QASPER (n={len(data)})"):
             sample = data[idx_s]
-            ids, trunc = build_qasper_prompt_ids(tokenizer, sample, max_ctx=max_ctx)
+            ids, trunc = build_qasper_prompt_ids(
+                tokenizer,
+                sample,
+                max_ctx=max_ctx,
+                prompt_style=prompt_style,
+                enable_thinking=enable_thinking,
+            )
             n_trunc += int(trunc)
             ids = ids.to(device)
             prompt_len = ids.shape[1]
@@ -818,7 +1028,7 @@ def evaluate_qasper_comparison(
                 gen_kwargs: Dict[str, Any] = dict(
                     input_ids=ids,
                     attention_mask=torch.ones_like(ids),
-                    max_new_tokens=max_new_tokens,
+                    max_new_tokens=effective_max_new_tokens,
                     do_sample=False,
                     temperature=None,
                     top_p=None,
@@ -831,6 +1041,11 @@ def evaluate_qasper_comparison(
                 out = model.generate(**gen_kwargs)
                 decoded = tokenizer.decode(out[0, prompt_len:], skip_special_tokens=True).strip()
                 del out
+                # Optional Wagner Two-Axis Layer-29 linear answerability probe override
+                if answerability_probe is not None and answerability_probe.is_fitted:
+                    h_last = WagnerAnswerabilityProbe.extract_model_hidden(model)
+                    if h_last is not None and bool(answerability_probe.should_abstain(h_last, threshold=abstention_threshold).item()):
+                        decoded = "unanswerable"
                 if hasattr(model, "_surgical_route_cache") and isinstance(model._surgical_route_cache, dict):
                     model._surgical_route_cache.clear()
                 for m in attn_modules(model):
@@ -1002,6 +1217,11 @@ def evaluate_qasper_comparison(
     return {
         "n_samples": len(data),
         "n_truncated": n_trunc,
+        "max_ctx": int(max_ctx),
+        "prompt_style": prompt_style,
+        "enable_thinking": bool(enable_thinking),
+        "effective_max_new_tokens": int(effective_max_new_tokens),
+        "attention_backend": attention_backend,
         "depths": list(depths),
         "mean_layer16_zeno_flux": round(sum(zeno_logs) / len(zeno_logs), 4) if zeno_logs else None,
         "results": results,
