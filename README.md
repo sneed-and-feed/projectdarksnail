@@ -192,8 +192,10 @@ Complete game victories in `v0.3.0` are achieved on **`sb26` (`8/8` levels in `1
 ```text
 darksnail/
 ├── checkpoints/router_sidecars/
-│   ├── gemma4_31b_router_v4.safetensors         # Pre-warmed v0.2.0 Gemma 4 31B router sidecar (85.38 MB / 82 MiB)
-│   └── llama31_8b_router_v3.safetensors         # Pre-warmed Llama 3.1 8B V4 Triad router sidecar (11.56 MB)
+│   ├── SHA256SUMS.txt                           # Pinned SHA-256 checksums for all committed router sidecars
+│   ├── gemma4_31b_router_v5_dec2026.safetensors # Pinned v0.3.0 KV-grouped binary D-LSA Gemma 4 31B sidecar (30.53 MB / 29.11 MiB, sha256:a2dd88bf)
+│   ├── gemma4_31b_router_v4.safetensors         # Pre-warmed v0.2.0 Gemma 4 31B router sidecar (85.38 MB / 81.43 MiB)
+│   └── llama31_8b_router_v3.safetensors         # Pre-warmed Llama 3.1 8B V4 Triad router sidecar (12.12 MB / 11.56 MiB)
 ├── darksnail/
 │   ├── __init__.py                              # Package exports (v0.3.0)
 │   ├── _sparse_native.py                        # Zero-copy ctypes bridge to #![no_std] Rust SparseRouteArena (MAX_S=16384)

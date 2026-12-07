@@ -5,6 +5,8 @@
   "backbone_model": "google/gemma-4-31B-it",
   "quant_regime": "bfloat16",
   "router_sidecar": "checkpoints/router_sidecars/gemma4_31b_router_v5_dec2026.safetensors",
+  "router_sidecar_sha256": "a2dd88bf8e69ef7ba9ba65a2b1a1b72fef4e0465e43bd6af8e37e1be7f2fda25",
+  "router_sidecar_size_bytes": 30527048,
   "modern_10k_noprobe_f0b293d": {
     "n_samples": 200,
     "n_truncated": 7,
