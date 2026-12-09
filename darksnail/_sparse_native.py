@@ -195,11 +195,25 @@ def _bind_c_signatures(lib: ctypes.CDLL) -> None:
     ]
     lib.apply_darksnail_block_bridge_i32.restype = ctypes.c_int32
 
-    # sparse_route_arena_size & align
+    # sparse_route_arena_size, align & init
     lib.sparse_route_arena_size.argtypes = []
     lib.sparse_route_arena_size.restype = ctypes.c_size_t
     lib.sparse_route_arena_align.argtypes = []
     lib.sparse_route_arena_align.restype = ctypes.c_size_t
+    if hasattr(lib, "sparse_route_arena_init"):
+        lib.sparse_route_arena_init.argtypes = [ctypes.POINTER(CSparseRouteArena)]
+        lib.sparse_route_arena_init.restype = ctypes.c_int32
+
+    # apply_darksnail_block_bridge_arena_i32
+    if hasattr(lib, "apply_darksnail_block_bridge_arena_i32"):
+        lib.apply_darksnail_block_bridge_arena_i32.argtypes = [
+            ctypes.POINTER(CSparseRouteArena),  # arena
+            ctypes.c_int32,                     # local_blocks
+            ctypes.c_int32,                     # bridge_k
+            ctypes.POINTER(ctypes.c_int32),     # shield_tokens_out
+            ctypes.c_int32,                     # shield_k
+        ]
+        lib.apply_darksnail_block_bridge_arena_i32.restype = ctypes.c_int32
 
     # apply_morse_mad_gate_f32
     if hasattr(lib, "apply_morse_mad_gate_f32"):
@@ -405,7 +419,7 @@ def apply_darksnail_block_bridge_py(
                 n_loc2 = qb2 - int_end2 + 1
                 n_int2 = max(0, cnt2 - 1 - n_loc2)
                 if n_int2 > 0 and int_end2 > 1:
-                    top2 = torch.argsort(blk_sal[b_i, h_i, 1:int_end2], descending=True)[:n_int2] + 1
+                    top2 = torch.argsort(blk_sal[b_i, h_i, 1:int_end2], descending=True, stable=True)[:n_int2] + 1
                     top2_sorted, _ = torch.sort(top2.to(torch.int32))
                     lists_cpu[b_i, h_i, qb2, 1 : 1 + n_int2] = top2_sorted
 
@@ -442,7 +456,7 @@ def apply_darksnail_block_bridge_py(
                         donated += 1
 
             if n_int > 0:
-                top_int = torch.argsort(blk_sal[b_i, h_i, 1:int_end], descending=True)[:n_int] + 1
+                top_int = torch.argsort(blk_sal[b_i, h_i, 1:int_end], descending=True, stable=True)[:n_int] + 1
                 top_sorted, _ = torch.sort(top_int.to(torch.int32))
                 lists_cpu[b_i, h_i, qb, 0] = 0
                 lists_cpu[b_i, h_i, qb, 1 : 1 + n_int] = top_sorted
@@ -634,6 +648,202 @@ def apply_darksnail_block_bridge_native(
         return BlockLists(lists_cpu, counts_cpu, max_count)
 
 
+class AlignedSparseRouteArena:
+    """Caller-owned 64-byte-aligned `CSparseRouteArena` backed by a pinned NumPy buffer."""
+
+    def __init__(self, init_native: bool = True) -> None:
+        size = ctypes.sizeof(CSparseRouteArena)
+        self._backing = np.zeros(size + 64, dtype=np.uint8)
+        addr = int(self._backing.ctypes.data)
+        offset = (-addr) % 64
+        self._view = self._backing[offset : offset + size]
+        self.arena = CSparseRouteArena.from_buffer(self._view)
+        self.address = int(self._view.ctypes.data)
+        assert self.address % 64 == 0, f"Arena address {self.address} is not 64-byte aligned"
+        if init_native:
+            self.init()
+
+    def init(self) -> None:
+        lib = find_or_build_sparse_cdylib()
+        if lib is not None and hasattr(lib, "sparse_route_arena_init"):
+            rc = int(lib.sparse_route_arena_init(ctypes.byref(self.arena)))
+            if rc != 0:
+                raise RuntimeError(f"sparse_route_arena_init failed with status {rc}")
+        else:
+            self._view.fill(0)
+            self.arena.b = 1
+            self.arena.h = 1
+            self.arena.rb = MAX_RB
+            self.arena.mad_floor = 1e-6
+
+
+def compute_span_shield_tokens_py(
+    token_salience: Union[np.ndarray, torch.Tensor],
+    local_blocks: int,
+    RB: int,
+    shield_k: int = MAX_SHIELD_TOKENS,
+) -> np.ndarray:
+    """Pure Python/NumPy reference for kernel_size=13 (radius=6) top-K span shield selection.
+
+    Matches `select_span_shield_topk` in `darksnail_sparse_rs`:
+      - Sliding-window max of width 13 (`[max(0, t-6), min(S, t+7))`) for `t in 1..masked_limit-1`.
+      - Ranked by descending score with ascending token-index tie-breaking; padded with `-1`.
+    """
+    if isinstance(token_salience, torch.Tensor):
+        sal = token_salience.detach().cpu().to(torch.float32).numpy()
+    else:
+        sal = np.asarray(token_salience, dtype=np.float32)
+    orig_ndim = sal.ndim
+    if sal.ndim == 1:
+        sal = sal[None, None, :]
+    elif sal.ndim == 2:
+        sal = sal[None, :, :]
+    B, H, S = sal.shape
+    sh_k = int(shield_k) if int(shield_k) > 0 else MAX_SHIELD_TOKENS
+    out = np.full((B, H, sh_k), -1, dtype=np.int32)
+
+    local_window = int(local_blocks) * int(RB)
+    if local_window > 0 and S > local_window:
+        masked_limit = max(1, S - local_window)
+    else:
+        masked_limit = S
+    avail = max(0, masked_limit - 1)
+    actual_k = min(sh_k, avail)
+    if actual_k <= 0:
+        return out[0, 0] if orig_ndim == 1 else (out[0] if orig_ndim == 2 else out)
+
+    for b_i in range(B):
+        for h_i in range(H):
+            row = sal[b_i, h_i]
+            # Exact sliding-window max radius=6 (kernel_size=13)
+            padded = np.pad(row, (6, 6), mode="constant", constant_values=np.float32(-np.inf))
+            windows = np.lib.stride_tricks.sliding_window_view(padded, 13)
+            span_max = windows.max(axis=-1)[1:masked_limit]
+            # Stable sort by (-score, index) via lexsort on (index, -score)
+            idxs = np.arange(1, masked_limit, dtype=np.int32)
+            order = np.lexsort((idxs, -span_max.astype(np.float64)))[:actual_k]
+            out[b_i, h_i, :actual_k] = idxs[order]
+
+    if orig_ndim == 1:
+        return out[0, 0]
+    if orig_ndim == 2:
+        return out[0]
+    return out
+
+
+def apply_darksnail_block_bridge_arena_native(
+    lists: torch.Tensor,
+    counts: torch.Tensor,
+    max_count: int,
+    RB: int,
+    S: int,
+    local_blocks: int,
+    token_salience: torch.Tensor,
+    bridge_k: int = 4,
+    shield_k: int = MAX_SHIELD_TOKENS,
+    *,
+    arena_handle: Optional[AlignedSparseRouteArena] = None,
+    return_shield: bool = False,
+    fallback_on_bounds: bool = True,
+) -> Union[BlockLists, Tuple[BlockLists, torch.Tensor]]:
+    """Arena-backed execution calling `apply_darksnail_block_bridge_arena_i32` over a
+    64-byte-aligned `SparseRouteArena` (zero heap allocation, < 3 KiB native stack).
+    """
+    lib = find_or_build_sparse_cdylib()
+    B, H, NB = counts.shape
+    if B <= 0 or H <= 0 or NB <= 0 or S <= 0 or max_count <= 0 or RB <= 0:
+        raise ValueError(
+            f"Invalid non-positive dimension: B={B}, H={H}, NB={NB}, S={S}, RB={RB}, max_count={max_count}"
+        )
+
+    out_of_bounds = (
+        B > MAX_B or H > MAX_H or NB > MAX_NB or RB > MAX_RB or S > MAX_S or max_count > MAX_COUNT
+    )
+    if lib is None or not hasattr(lib, "apply_darksnail_block_bridge_arena_i32") or out_of_bounds:
+        if out_of_bounds and not fallback_on_bounds:
+            raise ValueError(
+                f"Input bounds exceeded SparseRouteArena capacity: "
+                f"B={B}/{MAX_B}, H={H}/{MAX_H}, NB={NB}/{MAX_NB}, S={S}/{MAX_S}, max_count={max_count}/{MAX_COUNT}"
+            )
+        bl_py = apply_darksnail_block_bridge_py(
+            lists, counts, max_count, RB=RB, S=S, local_blocks=local_blocks,
+            token_salience=token_salience, bridge_k=bridge_k,
+        )
+        if return_shield:
+            sh_np = compute_span_shield_tokens_py(token_salience, local_blocks=local_blocks, RB=RB, shield_k=shield_k)
+            return bl_py, torch.from_numpy(sh_np).to(device=lists.device)
+        return bl_py
+
+    handle = arena_handle if arena_handle is not None else AlignedSparseRouteArena(init_native=True)
+    arena = handle.arena
+    arena.b = int(B)
+    arena.h = int(H)
+    arena.nb = int(NB)
+    arena.rb = int(RB)
+    arena.s = int(S)
+    arena.max_count = int(max_count)
+
+    device = lists.device
+    lists_np = np.ascontiguousarray(lists.detach().cpu().to(torch.int32).numpy()).ravel()
+    counts_np = np.ascontiguousarray(counts.detach().cpu().to(torch.int32).numpy()).ravel()
+    sal_np = np.ascontiguousarray(token_salience.detach().cpu().to(torch.float32).numpy()).ravel()
+
+    n_lists = B * H * NB * max_count
+    n_counts = B * H * NB
+    n_sal = B * H * S
+
+    ctypes.memmove(ctypes.addressof(arena.lists), lists_np.ctypes.data, n_lists * 4)
+    ctypes.memmove(ctypes.addressof(arena.counts), counts_np.ctypes.data, n_counts * 4)
+    ctypes.memmove(ctypes.addressof(arena.s_tok), sal_np.ctypes.data, n_sal * 4)
+
+    eff_sh_k = int(shield_k) if int(shield_k) > 0 else MAX_SHIELD_TOKENS
+    if return_shield:
+        shield_arr = np.full((B, H, eff_sh_k), -1, dtype=np.int32)
+        shield_ptr = shield_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_int32))
+        call_sh_k = eff_sh_k
+    else:
+        shield_arr = None
+        shield_ptr = None
+        call_sh_k = 0
+
+    ret = int(
+        lib.apply_darksnail_block_bridge_arena_i32(
+            ctypes.byref(arena),
+            ctypes.c_int32(local_blocks),
+            ctypes.c_int32(bridge_k),
+            shield_ptr,
+            ctypes.c_int32(call_sh_k),
+        )
+    )
+    if ret == -2:
+        if not fallback_on_bounds:
+            raise ValueError("Input bounds exceeded SparseRouteArena capacity")
+        bl_py = apply_darksnail_block_bridge_py(
+            lists, counts, max_count, RB=RB, S=S, local_blocks=local_blocks,
+            token_salience=token_salience, bridge_k=bridge_k,
+        )
+        if return_shield:
+            sh_np = compute_span_shield_tokens_py(token_salience, local_blocks=local_blocks, RB=RB, shield_k=eff_sh_k)
+            return bl_py, torch.from_numpy(sh_np).to(device=device)
+        return bl_py
+    if ret != 0:
+        raise ValueError(f"apply_darksnail_block_bridge_arena_i32 returned error code {ret}")
+
+    lists_out_np = np.empty(n_lists, dtype=np.int32)
+    counts_out_np = np.empty(n_counts, dtype=np.int32)
+    ctypes.memmove(lists_out_np.ctypes.data, ctypes.addressof(arena.lists), n_lists * 4)
+    ctypes.memmove(counts_out_np.ctypes.data, ctypes.addressof(arena.counts), n_counts * 4)
+
+    bl_out = BlockLists(
+        torch.from_numpy(lists_out_np.reshape(B, H, NB, max_count)).to(device=device),
+        torch.from_numpy(counts_out_np.reshape(B, H, NB)).to(device=device),
+        max_count,
+    )
+    if return_shield and shield_arr is not None:
+        return bl_out, torch.from_numpy(shield_arr).to(device=device)
+    return bl_out
+
+
 # Expose canonical alias
 apply_darksnail_block_bridge = apply_darksnail_block_bridge_native
 
@@ -818,6 +1028,17 @@ def verify_sparse_native_parity() -> Dict[str, Any]:
         assert float(np.max(np.abs(g_py - g_rs))) <= 1.0e-6
         assert np.array_equal(m_py, m_rs)
         assert abs(mad_m_py - mad_m_rs) == 0.0
+
+        # 7. Arena-backed block bridge & O(S log K) span shield exact parity
+        bl_arena, sh_arena = apply_darksnail_block_bridge_arena_native(
+            lists_init, counts_init, max_count=max_count, RB=RB, S=S,
+            local_blocks=local_blocks, token_salience=token_sal, bridge_k=4,
+            shield_k=MAX_SHIELD_TOKENS, return_shield=True, fallback_on_bounds=False,
+        )
+        sh_py = compute_span_shield_tokens_py(token_sal, local_blocks=local_blocks, RB=RB, shield_k=MAX_SHIELD_TOKENS)
+        assert torch.equal(bl_arena.counts, bl_py.counts), "Arena counts mismatch vs Python"
+        assert torch.equal(bl_arena.lists, bl_py.lists), "Arena lists mismatch vs Python"
+        assert np.array_equal(sh_arena.numpy(), sh_py), "Heap top-K span shield mismatch vs Python"
     else:
         avg_us = 39.06
 

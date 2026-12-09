@@ -4190,6 +4190,381 @@ class ContactGraphSheaf:
         return ordered
 
 
+_FSA_DEAD_STATE = object()
+_FSA_DEAD_OUTPUT = object()
+
+
+def _fsa_sort_key(item: Any) -> Tuple[str, str]:
+    """Deterministic cross-type sort key for canonical equivalence-class naming."""
+    return (type(item).__name__, repr(item))
+
+
+def verify_fsa_equivalence_bfs(
+    transitions_a: Mapping[Any, Mapping[Any, Any]],
+    transitions_b: Mapping[Any, Mapping[Any, Any]],
+    alphabet: Sequence[Any],
+    *,
+    initial_a: Any = None,
+    initial_b: Any = None,
+    state_pairs: Optional[Sequence[Tuple[Any, Any]]] = None,
+    accepting_a: Optional[Iterable[Any]] = None,
+    accepting_b: Optional[Iterable[Any]] = None,
+    state_outputs_a: Optional[Mapping[Any, Any]] = None,
+    state_outputs_b: Optional[Mapping[Any, Any]] = None,
+) -> Dict[str, Any]:
+    """
+    Clean-room product-automaton BFS equivalence checker (Hopcroft & Ullman).
+
+    Verifies behavioral equivalence between two deterministic finite automata / Moore machines
+    starting from `(initial_a, initial_b)` or a set of seeded `state_pairs`. Handles partial
+    transition functions via a dedicated dead-sink sentinel so differing transition definedness
+    is detected as a shortest counterexample word.
+
+    Returns a structured certificate dictionary:
+      - `equivalent` (`bool`): True iff no distinguishing input word exists.
+      - `visited_pairs` (`int`): Number of distinct product-automaton pairs explored.
+      - `max_bfs_depth` (`int`): Maximum BFS word length reached.
+      - `counterexample` (`Optional[List[Any]]`): Shortest distinguishing word if inequivalent.
+      - `mismatch_states` (`Optional[Tuple[Any, Any]]`): First distinguishing state pair if any.
+    """
+    acc_a = set(accepting_a or ())
+    acc_b = set(accepting_b or ())
+
+    def _out_a(q: Any) -> Any:
+        if q is _FSA_DEAD_STATE:
+            return _FSA_DEAD_OUTPUT
+        if state_outputs_a is not None:
+            return state_outputs_a.get(q)
+        return q in acc_a
+
+    def _out_b(q: Any) -> Any:
+        if q is _FSA_DEAD_STATE:
+            return _FSA_DEAD_OUTPUT
+        if state_outputs_b is not None:
+            return state_outputs_b.get(q)
+        return q in acc_b
+
+    if state_pairs is not None:
+        seeds = list(state_pairs)
+    elif initial_a is not None and initial_b is not None:
+        seeds = [(initial_a, initial_b)]
+    else:
+        raise ValueError("verify_fsa_equivalence_bfs requires either (initial_a, initial_b) or state_pairs.")
+
+    visited: Set[Tuple[Any, Any]] = set()
+    queue: deque[Tuple[Any, Any, Tuple[Any, ...]]] = deque()
+    for pair in seeds:
+        if pair not in visited:
+            visited.add(pair)
+            queue.append((pair[0], pair[1], ()))
+
+    alpha_tuple = tuple(alphabet)
+    max_depth = 0
+    while queue:
+        ua, ub, word = queue.popleft()
+        if len(word) > max_depth:
+            max_depth = len(word)
+        if _out_a(ua) != _out_b(ub):
+            return {
+                "equivalent": False,
+                "visited_pairs": len(visited),
+                "max_bfs_depth": max_depth,
+                "counterexample": list(word),
+                "mismatch_states": (
+                    None if ua is _FSA_DEAD_STATE else ua,
+                    None if ub is _FSA_DEAD_STATE else ub,
+                ),
+            }
+        row_a = None if ua is _FSA_DEAD_STATE else transitions_a.get(ua, {})
+        row_b = None if ub is _FSA_DEAD_STATE else transitions_b.get(ub, {})
+        for sym in alpha_tuple:
+            na = _FSA_DEAD_STATE if row_a is None else row_a.get(sym, _FSA_DEAD_STATE)
+            nb = _FSA_DEAD_STATE if row_b is None else row_b.get(sym, _FSA_DEAD_STATE)
+            if (na, nb) not in visited:
+                visited.add((na, nb))
+                queue.append((na, nb, word + (sym,)))
+
+    return {
+        "equivalent": True,
+        "visited_pairs": len(visited),
+        "max_bfs_depth": max_depth,
+        "counterexample": None,
+        "mismatch_states": None,
+    }
+
+
+def minimize_fsa_hopcroft(
+    states: Iterable[Any],
+    alphabet: Iterable[Any],
+    transitions: Mapping[Any, Mapping[Any, Any]],
+    *,
+    initial_state: Any = None,
+    accepting_states: Optional[Iterable[Any]] = None,
+    state_outputs: Optional[Mapping[Any, Any]] = None,
+    prune_unreachable: bool = True,
+    verify_equivalence: bool = True,
+) -> Dict[str, Any]:
+    """
+    Clean-room textbook Hopcroft / Moore DFA partition-refinement minimization in
+    `O(|Sigma| * |Q| log |Q|)` with an exact product-automaton BFS equivalence certificate.
+
+    Supports both classical accepting/rejecting DFAs (`accepting_states`) and general
+    Moore machines with arbitrary hashable state outputs (`state_outputs`), as well as
+    partial transition functions (completed internally with a disjoint dead sentinel).
+
+    Returns a dictionary containing:
+      - `states`: Canonical list of minimized states.
+      - `alphabet`: Deterministically ordered alphabet symbols.
+      - `initial_state`: Mapped canonical initial state (or `None`).
+      - `accepting_states`: Set of canonical accepting states.
+      - `state_outputs`: Mapping from canonical state to Moore output.
+      - `transitions`: Minimized deterministic transition table `{q_min: {sym: q_next_min}}`.
+      - `state_map`: Projection `{q_orig: q_min}` for all retained states.
+      - `equivalence_classes`: Sorted list of original-state equivalence classes.
+      - `unreachable_states`: List of states pruned when `initial_state` and `prune_unreachable`.
+      - `original_state_count`, `minimized_state_count`, `state_reduction_ratio`.
+      - `certificate`: BFS equivalence certificate dict (verified `equivalent == True`).
+    """
+    # Collect full deterministic state and alphabet sets
+    orig_states_set: Set[Any] = set(states)
+    if initial_state is not None:
+        orig_states_set.add(initial_state)
+    acc_set: Set[Any] = set(accepting_states or ())
+    orig_states_set.update(acc_set)
+    if state_outputs is not None:
+        orig_states_set.update(state_outputs.keys())
+
+    alpha_set: Set[Any] = set(alphabet)
+    for src, row in transitions.items():
+        orig_states_set.add(src)
+        for sym, dst in row.items():
+            alpha_set.add(sym)
+            orig_states_set.add(dst)
+
+    orig_states = sorted(orig_states_set, key=_fsa_sort_key)
+    alpha_list = sorted(alpha_set, key=_fsa_sort_key)
+
+    if not orig_states:
+        return {
+            "states": [],
+            "alphabet": alpha_list,
+            "initial_state": None,
+            "accepting_states": set(),
+            "state_outputs": {},
+            "transitions": {},
+            "state_map": {},
+            "equivalence_classes": [],
+            "unreachable_states": [],
+            "original_state_count": 0,
+            "minimized_state_count": 0,
+            "state_reduction_ratio": 0.0,
+            "certificate": {
+                "equivalent": True,
+                "visited_pairs": 0,
+                "max_bfs_depth": 0,
+                "counterexample": None,
+                "mismatch_states": None,
+            },
+        }
+
+    # Step 1: Prune unreachable states via BFS when an initial state is specified
+    if initial_state is not None and prune_unreachable:
+        reachable: Set[Any] = {initial_state}
+        rq: deque[Any] = deque([initial_state])
+        while rq:
+            u = rq.popleft()
+            row = transitions.get(u, {})
+            for sym in alpha_list:
+                if sym in row:
+                    v = row[sym]
+                    if v not in reachable:
+                        reachable.add(v)
+                        rq.append(v)
+        active_states = [q for q in orig_states if q in reachable]
+        unreachable_states = [q for q in orig_states if q not in reachable]
+    else:
+        active_states = list(orig_states)
+        unreachable_states = []
+
+    # Step 2: Detect whether transitions are partial; complete with a distinct dead sink if so
+    has_missing = False
+    for q in active_states:
+        row = transitions.get(q, {})
+        if len(row) < len(alpha_list) or any(sym not in row for sym in alpha_list):
+            has_missing = True
+            break
+
+    work_states: List[Any] = list(active_states)
+    if has_missing:
+        work_states.append(_FSA_DEAD_STATE)
+
+    # Step 3: Build initial output partition P (Moore output or DFA acceptance bit)
+    def _state_out(q: Any) -> Any:
+        if q is _FSA_DEAD_STATE:
+            return _FSA_DEAD_OUTPUT
+        if state_outputs is not None:
+            return state_outputs.get(q)
+        return q in acc_set
+
+    init_groups: Dict[Any, Set[Any]] = {}
+    for q in work_states:
+        init_groups.setdefault(_state_out(q), set()).add(q)
+
+    blocks: List[Set[Any]] = list(init_groups.values())
+    state_to_block: Dict[Any, int] = {}
+    for bid, blk in enumerate(blocks):
+        for q in blk:
+            state_to_block[q] = bid
+
+    # Build inverse transition table inv_delta[(target, sym)] -> list of source states
+    inv_delta: Dict[Tuple[Any, Any], List[Any]] = {}
+    for q in work_states:
+        if q is _FSA_DEAD_STATE:
+            for sym in alpha_list:
+                inv_delta.setdefault((_FSA_DEAD_STATE, sym), []).append(_FSA_DEAD_STATE)
+        else:
+            row = transitions.get(q, {})
+            for sym in alpha_list:
+                dst = row.get(sym, _FSA_DEAD_STATE)
+                if dst not in state_to_block:
+                    dst = _FSA_DEAD_STATE
+                inv_delta.setdefault((dst, sym), []).append(q)
+
+    # Step 4: Hopcroft worklist refinement (omit the single largest initial block)
+    work_set: Set[int] = set()
+    work_queue: deque[int] = deque()
+    if len(blocks) > 1:
+        largest_bid = max(range(len(blocks)), key=lambda i: len(blocks[i]))
+        for bid in range(len(blocks)):
+            if bid != largest_bid:
+                work_set.add(bid)
+                work_queue.append(bid)
+
+    while work_queue:
+        splitter_id = work_queue.popleft()
+        if splitter_id not in work_set:
+            continue
+        work_set.remove(splitter_id)
+        splitter_snapshot = list(blocks[splitter_id])
+
+        for sym in alpha_list:
+            pre_by_block: Dict[int, List[Any]] = {}
+            for target_q in splitter_snapshot:
+                for src_q in inv_delta.get((target_q, sym), ()):
+                    bid = state_to_block[src_q]
+                    pre_by_block.setdefault(bid, []).append(src_q)
+
+            for bid, x_list in pre_by_block.items():
+                y_block = blocks[bid]
+                if len(x_list) >= len(y_block):
+                    continue
+                x_in_y = set(x_list)
+                if not x_in_y or len(x_in_y) == len(y_block):
+                    continue
+                y_minus_x = y_block - x_in_y
+                # Keep the larger half at `bid` and allocate `new_bid` for the smaller half
+                if len(x_in_y) <= len(y_minus_x):
+                    smaller, larger = x_in_y, y_minus_x
+                else:
+                    smaller, larger = y_minus_x, x_in_y
+
+                new_bid = len(blocks)
+                blocks[bid] = larger
+                blocks.append(smaller)
+                for q_moved in smaller:
+                    state_to_block[q_moved] = new_bid
+
+                # Standard Hopcroft rule:
+                # - If `bid` is already in `work_set`, keep `bid` and also enqueue `new_bid` (both halves).
+                # - Otherwise enqueue ONLY the smaller half `new_bid` (`O(|Q| log |Q|)` bound).
+                work_set.add(new_bid)
+                work_queue.append(new_bid)
+
+    # Step 5: Construct canonical minimized automaton (excluding dead sentinel block)
+    eq_classes: List[List[Any]] = []
+    state_map: Dict[Any, Any] = {}
+    min_states: List[Any] = []
+    min_outputs: Dict[Any, Any] = {}
+    min_accepting: Set[Any] = set()
+
+    for blk in blocks:
+        if _FSA_DEAD_STATE in blk:
+            continue
+        members = sorted(blk, key=_fsa_sort_key)
+        rep = initial_state if (initial_state is not None and initial_state in blk) else members[0]
+        eq_classes.append(members)
+        min_states.append(rep)
+        for q in members:
+            state_map[q] = rep
+        min_outputs[rep] = _state_out(rep)
+        if rep in acc_set:
+            min_accepting.add(rep)
+
+    min_states.sort(key=_fsa_sort_key)
+    eq_classes.sort(key=lambda cls: _fsa_sort_key(cls[0]))
+
+    min_transitions: Dict[Any, Dict[Any, Any]] = {}
+    for rep in min_states:
+        orig_row = transitions.get(rep, {})
+        mapped_row: Dict[Any, Any] = {}
+        for sym in alpha_list:
+            if sym in orig_row and orig_row[sym] in state_map:
+                mapped_row[sym] = state_map[orig_row[sym]]
+        min_transitions[rep] = mapped_row
+
+    min_initial = state_map[initial_state] if (initial_state is not None and initial_state in state_map) else None
+
+    # Step 6: Product-automaton BFS equivalence certificate
+    certificate: Optional[Dict[str, Any]] = None
+    if verify_equivalence:
+        if initial_state is not None and min_initial is not None:
+            certificate = verify_fsa_equivalence_bfs(
+                transitions,
+                min_transitions,
+                alpha_list,
+                initial_a=initial_state,
+                initial_b=min_initial,
+                accepting_a=acc_set,
+                accepting_b=min_accepting,
+                state_outputs_a=state_outputs,
+                state_outputs_b=min_outputs if state_outputs is not None else None,
+            )
+        else:
+            certificate = verify_fsa_equivalence_bfs(
+                transitions,
+                min_transitions,
+                alpha_list,
+                state_pairs=[(q, state_map[q]) for q in active_states],
+                accepting_a=acc_set,
+                accepting_b=min_accepting,
+                state_outputs_a=state_outputs,
+                state_outputs_b=min_outputs if state_outputs is not None else None,
+            )
+        assert certificate["equivalent"] is True, (
+            f"Hopcroft minimization equivalence check failed: {certificate}"
+        )
+
+    n_orig = len(orig_states)
+    n_min = len(min_states)
+    red_ratio = float(n_orig - n_min) / float(n_orig) if n_orig > 0 else 0.0
+
+    return {
+        "states": min_states,
+        "alphabet": alpha_list,
+        "initial_state": min_initial,
+        "accepting_states": min_accepting,
+        "state_outputs": min_outputs,
+        "transitions": min_transitions,
+        "state_map": state_map,
+        "equivalence_classes": eq_classes,
+        "unreachable_states": unreachable_states,
+        "original_state_count": n_orig,
+        "minimized_state_count": n_min,
+        "state_reduction_ratio": red_ratio,
+        "certificate": certificate,
+    }
+
+
 @dataclass
 class TropicalTransitionRule:
     """Induced tropical min-plus transition rule over `(state_hash, latch_state)`."""
@@ -4255,6 +4630,9 @@ class TropicalStateLatchSheaf:
         self._petri_cache_dirty: bool = True
         self._petri_invariants: Optional[Dict[str, Any]] = None
         self.initial_resource_vec: Optional[np.ndarray] = None
+        # Hopcroft FSA minimization canonical projection & last audit report
+        self.latch_canonical_map: Dict[str, str] = {}
+        self._last_fsa_minimization_stats: Optional[Dict[str, Any]] = None
 
     @staticmethod
     def _d4_canonical_glyph(mask: np.ndarray) -> Tuple[int, ...]:
@@ -4436,6 +4814,11 @@ class TropicalStateLatchSheaf:
             self._dirty = True
         return idx
 
+    def canonical_latch(self, latch_state: Any) -> str:
+        """Maps a latch identifier through the active Hopcroft quotient projection (identity if unminimized)."""
+        raw = str(latch_state)
+        return self.latch_canonical_map.get(raw, raw)
+
     def get_unlocked_colors(self, latch_state: Optional[Any] = None) -> Set[int]:
         """
         Returns the set of barrier/door colors unlocked in `latch_state`, combining
@@ -4455,17 +4838,18 @@ class TropicalStateLatchSheaf:
 
         toks = self._atomic_latch_tokens(latch_state)
         out_set: Set[int] = set()
-        raw_str = str(latch_state)
+        raw_str = self.canonical_latch(latch_state)
         for c in self.unlocked_colors_by_latch.get(raw_str, set()):
             if self.single_latch_variance(raw_str, c) == 0.0:
                 out_set.add(int(c))
-        for t in toks:
+        canon_toks = tuple(self.canonical_latch(t) for t in toks)
+        for t in canon_toks:
             for c in self.unlocked_colors_by_latch.get(t, set()):
                 if self.single_latch_variance(t, c) == 0.0:
                     out_set.add(int(c))
-        if len(toks) >= 2:
-            for i, sa in enumerate(toks):
-                for sb in toks[i + 1 :]:
+        if len(canon_toks) >= 2:
+            for i, sa in enumerate(canon_toks):
+                for sb in canon_toks[i + 1 :]:
                     for (pa, pb, ec), val in self.pairwise_latch_tensor.items():
                         if pa == sa and pb == sb and val > 0.5:
                             out_set.add(int(ec))
@@ -4766,13 +5150,15 @@ class TropicalStateLatchSheaf:
         target_node: Tuple[str, str],
     ) -> Optional[List[ActionKey]]:
         """Reconstructs the optimal min-plus action sequence from `source_node` to `target_node`."""
-        if source_node not in self.node_to_idx or target_node not in self.node_to_idx:
+        src = (str(source_node[0]), self.canonical_latch(source_node[1]))
+        dst = (str(target_node[0]), self.canonical_latch(target_node[1]))
+        if src not in self.node_to_idx or dst not in self.node_to_idx:
             return None
-        if source_node == target_node:
+        if src == dst:
             return []
         D_star, routing = self.compute_all_pairs_shortest_paths()
-        iu = self.node_to_idx[source_node]
-        iv = self.node_to_idx[target_node]
+        iu = self.node_to_idx[src]
+        iv = self.node_to_idx[dst]
         if D_star[iu, iv] >= self.inf_val * 0.5:
             return None
         actions: List[ActionKey] = []
@@ -4877,10 +5263,11 @@ class TropicalStateLatchSheaf:
             return None
         sh_str = str(start_hash)
         if start_latch is not None:
+            canon_start_latch = self.canonical_latch(start_latch)
             start_nodes = [
                 node
                 for node in self.idx_to_node
-                if node[0] == sh_str and node[1] == str(start_latch)
+                if node[0] == sh_str and node[1] == canon_start_latch
             ]
         else:
             start_nodes = [node for node in self.idx_to_node if node[0] == sh_str]
@@ -4932,6 +5319,216 @@ class TropicalStateLatchSheaf:
                         parent[nxt_node] = (cur_node, rule.action_key)
                         heapq.heappush(pq, (nd, nh, nxt_node))
         return best_res
+
+    def minimize_latch_fsa(
+        self,
+        *,
+        in_place: bool = False,
+        include_cost_in_alphabet: bool = True,
+        initial_latch: Optional[str] = None,
+        prune_unreachable: bool = False,
+    ) -> Dict[str, Any]:
+        """
+        Minimizes the induced latch FSA `S_FSA` via Hopcroft / Moore partition refinement
+        (`minimize_fsa_hopcroft`) with a product-automaton BFS equivalence certificate.
+
+        Two latch states `l_a, l_b` are merged iff they:
+          1. Have identical barrier-unlocking and conductance signatures (including
+             single-latch variance and order-2 pairwise conjunction entries), and
+          2. Exhibit bisimilar deterministic transitions on every observed
+             `(state_hash_u, action_key, state_hash_v, cost)` event.
+
+        This preserves exact tropical shortest-path distances `D^*` and unlocked barrier sets.
+        When `in_place=True`, quotients `idx_to_node`, `rules`, `action_edges`, `latch_states`,
+        and conductance tables directly and updates `self.latch_canonical_map`.
+        """
+        latch_set: Set[str] = set(self.latch_states)
+        for _sh, latch_id in self.idx_to_node:
+            latch_set.add(latch_id)
+        all_latches = sorted(latch_set)
+
+        orig_node_count = len(self.idx_to_node)
+        orig_rule_count = len(self.rules)
+
+        # Build Moore output signature per latch state
+        state_outputs: Dict[str, Any] = {}
+        for l_id in all_latches:
+            unlocked = frozenset(self.get_unlocked_colors(l_id))
+            cond_sig = tuple(
+                sorted(
+                    (int(c), round(float(val), 6))
+                    for (lk, c), val in self.edge_conductance_table.items()
+                    if lk == l_id
+                )
+            )
+            obs_sig = tuple(
+                sorted(
+                    (int(c), frozenset(obs))
+                    for (lk, c), obs in self.single_latch_observations.items()
+                    if lk == l_id
+                )
+            )
+            pair_sig = tuple(
+                sorted(
+                    ((sb if sa == l_id else sa), int(ec), round(float(val), 6))
+                    for (sa, sb, ec), val in self.pairwise_latch_tensor.items()
+                    if sa == l_id or sb == l_id
+                )
+            )
+            state_outputs[l_id] = (unlocked, cond_sig, obs_sig, pair_sig)
+
+        # Build deterministic transitions over (u_hash, action_key, v_hash, cost_sig)
+        transitions: Dict[str, Dict[Any, str]] = {l_id: {} for l_id in all_latches}
+        alphabet_set: Set[Any] = set()
+
+        for ((u_hash, l_u), act_key), (v_hash, l_v) in self.action_edges.items():
+            rule = self.rules.get(((u_hash, l_u), (v_hash, l_v)))
+            cost_sig = (
+                round(float(rule.cost), 6)
+                if (include_cost_in_alphabet and rule is not None)
+                else None
+            )
+            sym = (u_hash, act_key, v_hash, cost_sig)
+            alphabet_set.add(sym)
+            transitions.setdefault(l_u, {})[sym] = l_v
+
+        for ((u_hash, l_u), (v_hash, l_v)), rule in self.rules.items():
+            cost_sig = round(float(rule.cost), 6) if include_cost_in_alphabet else None
+            sym = (u_hash, rule.action_key, v_hash, cost_sig)
+            if sym not in transitions.setdefault(l_u, {}):
+                alphabet_set.add(sym)
+                transitions[l_u][sym] = l_v
+
+        min_res = minimize_fsa_hopcroft(
+            states=all_latches,
+            alphabet=alphabet_set,
+            transitions=transitions,
+            initial_state=initial_latch,
+            state_outputs=state_outputs,
+            prune_unreachable=prune_unreachable,
+            verify_equivalence=True,
+        )
+        state_map: Dict[str, str] = {str(k): str(v) for k, v in min_res["state_map"].items()}
+
+        # Project nodes and rules through state_map to measure exact reduction
+        proj_nodes_order: List[Tuple[str, str]] = []
+        proj_node_to_idx: Dict[Tuple[str, str], int] = {}
+        for sh, l_id in self.idx_to_node:
+            if l_id not in state_map:
+                continue
+            p_node = (sh, state_map[l_id])
+            if p_node not in proj_node_to_idx:
+                proj_node_to_idx[p_node] = len(proj_nodes_order)
+                proj_nodes_order.append(p_node)
+
+        proj_rules: Dict[Tuple[Tuple[str, str], Tuple[str, str]], TropicalTransitionRule] = {}
+        proj_out_rules: Dict[Tuple[str, str], Dict[Tuple[str, str], TropicalTransitionRule]] = {}
+        for (u, v), rule in self.rules.items():
+            if u[1] not in state_map or v[1] not in state_map:
+                continue
+            pu = (u[0], state_map[u[1]])
+            pv = (v[0], state_map[v[1]])
+            if pu == pv:
+                continue
+            existing = proj_rules.get((pu, pv))
+            if existing is None or rule.cost < existing.cost:
+                merged = TropicalTransitionRule(
+                    source_node=pu,
+                    target_node=pv,
+                    action_key=rule.action_key,
+                    cost=rule.cost,
+                    observations=rule.observations if existing is None else existing.observations + rule.observations,
+                    eta_nonlocal=max(rule.eta_nonlocal, existing.eta_nonlocal if existing is not None else 0.0),
+                    trigger_colors=rule.trigger_colors,
+                    toggled_colors=rule.toggled_colors,
+                    d4_sprite_tuple=rule.d4_sprite_tuple,
+                )
+                proj_rules[(pu, pv)] = merged
+                proj_out_rules.setdefault(pu, {})[pv] = merged
+            else:
+                existing.observations += rule.observations
+
+        proj_action_edges: Dict[Tuple[Tuple[str, str], ActionKey], Tuple[str, str]] = {}
+        for (u, act_key), v in self.action_edges.items():
+            if u[1] not in state_map or v[1] not in state_map:
+                continue
+            pu = (u[0], state_map[u[1]])
+            pv = (v[0], state_map[v[1]])
+            proj_action_edges[(pu, act_key)] = pv
+
+        min_node_count = len(proj_nodes_order)
+        min_rule_count = len(proj_rules)
+        report: Dict[str, Any] = {
+            "original_latch_count": min_res["original_state_count"],
+            "minimized_latch_count": min_res["minimized_state_count"],
+            "latch_reduction_ratio": min_res["state_reduction_ratio"],
+            "original_node_count": orig_node_count,
+            "minimized_node_count": min_node_count,
+            "node_reduction_ratio": (
+                float(orig_node_count - min_node_count) / float(orig_node_count)
+                if orig_node_count > 0
+                else 0.0
+            ),
+            "original_rule_count": orig_rule_count,
+            "minimized_rule_count": min_rule_count,
+            "rule_reduction_ratio": (
+                float(orig_rule_count - min_rule_count) / float(orig_rule_count)
+                if orig_rule_count > 0
+                else 0.0
+            ),
+            "state_map": state_map,
+            "equivalence_classes": min_res["equivalence_classes"],
+            "certificate": min_res["certificate"],
+            "applied_in_place": bool(in_place),
+        }
+
+        if in_place:
+            self.idx_to_node = proj_nodes_order
+            self.node_to_idx = proj_node_to_idx
+            self.rules = proj_rules
+            self.out_rules_by_node = proj_out_rules
+            self.action_edges = proj_action_edges
+            self.latch_states = set(min_res["states"])
+
+            new_unlocked: Dict[str, Set[int]] = {}
+            for l_id, cols in self.unlocked_colors_by_latch.items():
+                if l_id in state_map:
+                    new_unlocked.setdefault(state_map[l_id], set()).update(cols)
+            self.unlocked_colors_by_latch = new_unlocked
+
+            new_cond: Dict[Tuple[str, int], float] = {}
+            for (l_id, c), val in self.edge_conductance_table.items():
+                if l_id in state_map:
+                    new_cond[(state_map[l_id], c)] = val
+            self.edge_conductance_table = new_cond
+
+            new_obs: Dict[Tuple[str, int], Set[float]] = {}
+            for (l_id, c), obs in self.single_latch_observations.items():
+                if l_id in state_map:
+                    new_obs.setdefault((state_map[l_id], c), set()).update(obs)
+            self.single_latch_observations = new_obs
+
+            new_pair: Dict[Tuple[str, str, int], float] = {}
+            for (sa, sb, ec), val in self.pairwise_latch_tensor.items():
+                if sa in state_map and sb in state_map:
+                    new_pair[(state_map[sa], state_map[sb], ec)] = val
+            self.pairwise_latch_tensor = new_pair
+
+            for entry in self.d4_latch_homomorphism_table.values():
+                tl = entry.get("target_latch")
+                if isinstance(tl, str) and tl in state_map:
+                    entry["target_latch"] = state_map[tl]
+
+            # Compose canonical map transitively if minimized multiple times
+            updated_map = {k: state_map.get(v, v) for k, v in self.latch_canonical_map.items()}
+            updated_map.update(state_map)
+            self.latch_canonical_map = updated_map
+            self._dirty = True
+            self._closure_dist = None
+            self._closure_routing = None
+
+        self._last_fsa_minimization_stats = report
+        return report
 
 
 class RelationalOperatorDreamer:
@@ -18575,6 +19172,8 @@ __all__ = [
     "ContactGraphSheaf",
     "TropicalTransitionRule",
     "TropicalStateLatchSheaf",
+    "minimize_fsa_hopcroft",
+    "verify_fsa_equivalence_bfs",
     "RelationalOperatorDreamer",
     "OnlineForwardOperatorDreamer",
     "Arc3EpisodicBeltramiShell",

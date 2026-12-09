@@ -1000,20 +1000,23 @@ def project_simplex_box(
     b = max(d * lo, min(d * hi, b))
 
     # Optional fortchuck fast path (falls back transparently if not installed)
-    try:
-        import numpy as np
-        import fortchuck  # type: ignore[import-not-found]
+    if not v.is_cuda:
+        try:
+            import numpy as np
+            import fortchuck  # type: ignore[import-not-found]
 
-        if hasattr(fortchuck, "project_linear_box"):
-            v_np = np.ascontiguousarray(v_flat.detach().cpu().double().numpy())
-            a_np = np.ones(d, dtype=np.float64)
-            l_np = np.full(d, lo, dtype=np.float64)
-            u_np = np.full(d, hi, dtype=np.float64)
-            z_np = fortchuck.project_linear_box(v_np, a_np, b, l_np, u_np)
-            z_t = torch.from_numpy(np.asarray(z_np, dtype=np.float64)).to(device=orig_device, dtype=orig_dtype)
-            return z_t.view_as(v)
-    except Exception:
-        pass
+            if hasattr(fortchuck, "project_linear_box"):
+                v_np = np.ascontiguousarray(v_flat.detach().cpu().double().numpy())
+                l_np = np.full(d, lo, dtype=np.float64)
+                u_np = np.full(d, hi, dtype=np.float64)
+                a_np = np.ones(d, dtype=np.float64)
+                z_np, _nu = fortchuck.project_linear_box(v_np, l_np, u_np, a_np, b)
+                z_t = torch.from_numpy(np.asarray(z_np, dtype=np.float64)).to(
+                    device=orig_device, dtype=orig_dtype
+                )
+                return z_t.view_as(v)
+        except Exception:
+            pass
 
     v64 = v_flat.detach().to(torch.float64)
     lam_lo = float((v64.min() - hi).item()) - 1.0

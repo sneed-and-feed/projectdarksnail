@@ -21,6 +21,12 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 import torch
 import torch.nn as nn
 
+from .json_strict import (
+    StrictJSONError,
+    strict_json_load,
+    strict_json_loads,
+    verify_source_span_provenance,
+)
 from .shell import BeltramiCallosalShell
 
 
@@ -152,6 +158,26 @@ def score_qasper_f1(pred: str, answers: Sequence[str]) -> float:
     return max(qa_f1(pred_first_line, a) for a in answers)
 
 
+def verify_extractive_answer_provenance(
+    context: str,
+    answer: str,
+    *,
+    start: Optional[int] = None,
+    end: Optional[int] = None,
+    strip_trace: bool = True,
+    case_sensitive: bool = True,
+) -> Dict[str, Any]:
+    """Verifies literal verbatim source-span provenance of an extractive QA answer inside `context`."""
+    span = strip_thinking_trace(answer).lstrip("\n").split("\n")[0].strip() if strip_trace else str(answer)
+    return verify_source_span_provenance(
+        context,
+        span,
+        start=start,
+        end=end,
+        case_sensitive=case_sensitive,
+    )
+
+
 def bootstrap_ci(xs: Sequence[float], n: int = 10000, seed: int = 0) -> List[float]:
     if not xs:
         return [float("nan"), float("nan")]
@@ -242,7 +268,7 @@ def load_qasper_dataset() -> List[Dict[str, Any]]:
         with zipfile.ZipFile(path) as z:
             name = next(n for n in z.namelist() if n.endswith("qasper.jsonl"))
             with z.open(name) as f:
-                return [json.loads(line) for line in f]
+                return [strict_json_loads(line) for line in f]
 
 
 def compute_binary_auroc(scores: Sequence[float] | torch.Tensor, labels: Sequence[int] | torch.Tensor) -> float:
@@ -1103,7 +1129,7 @@ def evaluate_banal_niah_comparison(
         for cp in (cwd_cache, repo_cache):
             if cp.exists():
                 try:
-                    cands.append(json.loads(cp.read_text(encoding="utf-8")))
+                    cands.append(strict_json_loads(cp.read_text(encoding="utf-8")))
                 except Exception:
                     pass
         for cand in cands:
@@ -1467,7 +1493,7 @@ def evaluate_qasper_comparison(
                     line = line.strip()
                     if not line:
                         continue
-                    row = json.loads(line)
+                    row = strict_json_loads(line)
                     row_conds = row.get("conditions", {})
                     if (
                         row.get("idx") == len(resumed_rows)
@@ -1759,9 +1785,9 @@ def load_v4_baseline_references(repo_root: Optional[str | Path] = None) -> Dict[
     out: Dict[str, Any] = {}
     if qasper_path.exists():
         with open(qasper_path, "r", encoding="utf-8") as f:
-            out["qasper_v4_200"] = json.load(f)
+            out["qasper_v4_200"] = strict_json_load(f)
     if niah_path.exists():
         with open(niah_path, "r", encoding="utf-8") as f:
-            out["banal_niah_v4_50"] = json.load(f)
+            out["banal_niah_v4_50"] = strict_json_load(f)
     return out
 

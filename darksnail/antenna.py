@@ -49,12 +49,12 @@ def project_simplex_box(
     """
     Projects a 1D vector `z` onto the box-constrained simplex
     `{w in [lower, upper]^d : sum(w) = target_sum}` using optional `fortchuck.project_linear_box`
-    or a 100% self-contained exact bisection projection fallback.
+    or a 100% self-contained exact float64 bisection projection fallback.
     """
     orig_dtype = z.dtype
     orig_device = z.device
-    z_f = z.detach().float().reshape(-1)
-    d = int(z_f.numel())
+    z_64 = z.detach().to(dtype=torch.float64).reshape(-1)
+    d = int(z_64.numel())
     if d == 0:
         return z.clone()
 
@@ -68,28 +68,30 @@ def project_simplex_box(
 
     if _fortchuck is not None and hasattr(_fortchuck, "project_linear_box") and not z.is_cuda:
         try:
-            z_np = z_f.cpu().numpy().astype(np.float64)
-            a_np = np.ones(d, dtype=np.float64)
+            z_np = np.ascontiguousarray(z_64.cpu().numpy(), dtype=np.float64)
             l_np = np.full(d, lo, dtype=np.float64)
             u_np = np.full(d, hi, dtype=np.float64)
-            proj_np = _fortchuck.project_linear_box(z_np, a_np, b, l_np, u_np)
-            return torch.from_numpy(np.asarray(proj_np, dtype=np.float32)).to(
+            a_np = np.ones(d, dtype=np.float64)
+            proj_np, _nu = _fortchuck.project_linear_box(z_np, l_np, u_np, a_np, b)
+            return torch.from_numpy(np.asarray(proj_np, dtype=np.float64)).to(
                 device=orig_device, dtype=orig_dtype
             )
         except Exception:
             pass
 
-    tau_lo = float((z_f - hi).min().item()) - 1.0
-    tau_hi = float((z_f - lo).max().item()) + 1.0
-    for _ in range(60):
+    tau_lo = float((z_64 - hi).min().item()) - 1.0
+    tau_hi = float((z_64 - lo).max().item()) + 1.0
+    for _ in range(80):
         tau_mid = 0.5 * (tau_lo + tau_hi)
-        s_mid = float(torch.clamp(z_f - tau_mid, min=lo, max=hi).sum().item())
+        s_mid = float(torch.clamp(z_64 - tau_mid, min=lo, max=hi).sum().item())
         if s_mid > b:
             tau_lo = tau_mid
         else:
             tau_hi = tau_mid
+        if (tau_hi - tau_lo) <= 1e-15 * max(1.0, abs(tau_lo), abs(tau_hi)):
+            break
     tau_star = 0.5 * (tau_lo + tau_hi)
-    w = torch.clamp(z_f - tau_star, min=lo, max=hi)
+    w = torch.clamp(z_64 - tau_star, min=lo, max=hi)
     return w.to(device=orig_device, dtype=orig_dtype)
 
 

@@ -38,6 +38,12 @@ from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
 import pytest
 
+from darksnail.json_strict import (
+    StrictJSONError,
+    strict_json_loads,
+    verify_source_span_provenance,
+)
+
 REPO_ROOT = Path(__file__).resolve().parent.parent
 RESULTS_DIR = REPO_ROOT / "results"
 SIDECAR_DIR = REPO_ROOT / "checkpoints" / "router_sidecars"
@@ -189,8 +195,8 @@ def test_zero_local_path_leaks_across_all_results_json() -> None:
     leaks: List[str] = []
     for path in json_files:
         raw = path.read_text(encoding="utf-8")
-        # Must parse as valid JSON
-        json.loads(raw)
+        # Must parse as strict RFC-8259 JSON (no duplicate keys, no NaN/Infinity, bounded depth)
+        strict_json_loads(raw)
         for m in LOCAL_PATH_LEAK_RE.finditer(raw):
             snippet = raw[max(0, m.start() - 25) : min(len(raw), m.end() + 35)].replace("\n", " ")
             leaks.append(f"{path.relative_to(REPO_ROOT)}: matched '{m.group(0)}' in ...{snippet}...")
@@ -212,7 +218,7 @@ def test_wave2_receipt_unified_schema(receipt_name: str) -> None:
 
     raw = receipt_path.read_text(encoding="utf-8")
     assert LOCAL_PATH_LEAK_RE.search(raw) is None, f"Local path leak found in results/{receipt_name}"
-    data = json.loads(raw)
+    data = strict_json_loads(raw)
     assert isinstance(data, dict), f"Receipt results/{receipt_name} root must be a JSON object"
 
     missing = [k for k in UNIFIED_RECEIPT_REQUIRED_KEYS if k not in data]
@@ -240,7 +246,7 @@ def test_optional_arc1_wave2_receipt_schema_if_present() -> None:
         return
     raw = receipt_path.read_text(encoding="utf-8")
     assert LOCAL_PATH_LEAK_RE.search(raw) is None, "Local path leak in arc1_external_baselines_summary.json"
-    data = json.loads(raw)
+    data = strict_json_loads(raw)
     missing = [k for k in UNIFIED_RECEIPT_REQUIRED_KEYS if k not in data]
     assert not missing, f"arc1_external_baselines_summary.json missing unified schema key(s): {missing}"
 
@@ -314,7 +320,7 @@ def test_live_sparse_route_arena_matches_bcm2712_cache_receipt() -> None:
 
     bcm_path = RESULTS_DIR / "bcm2712_cache_receipts.json"
     assert bcm_path.is_file(), "Missing results/bcm2712_cache_receipts.json"
-    bcm = json.loads(bcm_path.read_text(encoding="utf-8"))
+    bcm = strict_json_loads(bcm_path.read_text(encoding="utf-8"))
 
     assert bcm["bcm2712_cache_geometry"]["l3"]["sets"] == EXPECTED_L3_SETS
     ds_arena = bcm["arenas"]["darksnail"]
@@ -337,7 +343,7 @@ def test_live_sparse_route_arena_matches_verified_block_sparse_summary() -> None
 
     summary_path = RESULTS_DIR / "verified_block_sparse_summary.json"
     assert summary_path.is_file(), "Missing results/verified_block_sparse_summary.json"
-    summary = json.loads(summary_path.read_text(encoding="utf-8"))
+    summary = strict_json_loads(summary_path.read_text(encoding="utf-8"))
 
     arena_audit = summary["sparse_route_arena_audit"]
     assert arena_audit["size_bytes"] == live_size == EXPECTED_ARENA_SIZE_BYTES, (
@@ -420,7 +426,7 @@ def test_arc_metadata_version_pinning_and_receipt_alignment() -> None:
     """Verify results/arc3_external_baselines_summary.json pins arc-agi/arcengine via importlib.metadata."""
     arc3_receipt_path = RESULTS_DIR / "arc3_external_baselines_summary.json"
     assert arc3_receipt_path.is_file(), "Missing results/arc3_external_baselines_summary.json"
-    arc3_receipt = json.loads(arc3_receipt_path.read_text(encoding="utf-8"))
+    arc3_receipt = strict_json_loads(arc3_receipt_path.read_text(encoding="utf-8"))
 
     env_block = arc3_receipt.get("environment", {})
     pinned_arc_agi = _find_nested_key(env_block, ("arc-agi", "arc_agi", "arc_agi_version"))
@@ -527,3 +533,78 @@ def test_pinned_external_baselines_doc_gfm_math_and_zero_leaks() -> None:
 
     rc = audit_gfm_math.audit_file(str(PINNED_DOC_PATH))
     assert rc == 0, "docs/PINNED_EXTERNAL_BASELINES.md failed scripts/audit_gfm_math.py compliance check"
+
+
+# ==============================================================================
+# 7. Strict RFC-8259 JSON Loader & Source-Span Provenance Checker Gates
+# ==============================================================================
+
+
+def test_strict_json_loads_rejects_rfc8259_violations() -> None:
+    """Verify strict_json_loads rejects duplicate keys, NaN/Infinity, excess nesting, and BOM."""
+    assert strict_json_loads('{"a": 1, "b": [2, 3], "c": {"d": true}}') == {
+        "a": 1,
+        "b": [2, 3],
+        "c": {"d": True},
+    }
+
+    # Duplicate keys (top-level and nested)
+    with pytest.raises(StrictJSONError, match="Duplicate"):
+        strict_json_loads('{"k": 1, "k": 2}')
+    with pytest.raises(StrictJSONError, match="Duplicate"):
+        strict_json_loads('{"outer": {"dup": true, "dup": false}}')
+
+    # Non-RFC-8259 IEEE constants
+    for bad_const in ('{"x": NaN}', '{"x": Infinity}', '{"x": -Infinity}', '[1, NaN]'):
+        with pytest.raises(StrictJSONError, match="constant"):
+            strict_json_loads(bad_const)
+
+    # Excess nesting depth (including pathological stack-bomb depth without RecursionError)
+    deep_ok = "[" * 8 + "1" + "]" * 8
+    assert strict_json_loads(deep_ok, max_depth=8) is not None
+    with pytest.raises(StrictJSONError, match="nesting depth"):
+        strict_json_loads("[" * 9 + "1" + "]" * 9, max_depth=8)
+    with pytest.raises(StrictJSONError, match="nesting depth"):
+        strict_json_loads("[" * 5000 + "1" + "]" * 5000, max_depth=64)
+
+    # Braces inside string literals must NOT inflate nesting depth
+    quoted_braces = '{"msg": "{{{{[[[[}}}}]]]]"}'
+    assert strict_json_loads(quoted_braces, max_depth=1)["msg"] == "{{{{[[[[}}}}]]]]"
+
+    # Reject raw UTF-8 BOM by default
+    with pytest.raises(StrictJSONError, match="BOM"):
+        strict_json_loads('\ufeff{"ok": true}')
+
+
+def test_verify_source_span_provenance_literal_and_offsets() -> None:
+    """Verify literal verbatim source-span provenance checking (both search and offset modes)."""
+    from darksnail.longbench import verify_extractive_answer_provenance
+
+    doc = (
+        "The primary coordinate system used for the manifold calculation is spherical coordinates. "
+        "The secret operative passcode is 'KRAKEN-7729'."
+    )
+    span = "spherical coordinates"
+    res = verify_source_span_provenance(doc, span)
+    assert res["verified"] is True
+    assert res["occurrences"] == 1
+    assert doc[res["start"] : res["end"]] == span
+    assert len(res["source_sha256"]) == 64 and len(res["span_sha256"]) == 64
+
+    # Explicit offset match and mismatch
+    res_ok = verify_source_span_provenance(doc, span, start=res["start"], end=res["end"])
+    assert res_ok["verified"] is True and res_ok["reason"] == "ok"
+
+    res_bad_off = verify_source_span_provenance(doc, span, start=res["start"] + 1, end=res["end"])
+    assert res_bad_off["verified"] is False and res_bad_off["reason"] == "offset_slice_mismatch"
+
+    # Paraphrased / hallucinated span MUST NOT verify
+    res_halluc = verify_source_span_provenance(doc, "cylindrical coordinates")
+    assert res_halluc["verified"] is False and res_halluc["occurrences"] == 0
+
+    # LongBench helper strips thinking traces before literal provenance check
+    res_lb = verify_extractive_answer_provenance(
+        doc, "<think>checking context...</think>\nspherical coordinates\nextra explanation"
+    )
+    assert res_lb["verified"] is True
+    assert res_lb["actual_slice"] == "spherical coordinates"
