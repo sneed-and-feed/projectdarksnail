@@ -11,7 +11,7 @@ jobs:
   verify:
     name: Test, Stress & Lint Suite (CPU)
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 20
 
     steps:
       - name: Checkout projectdarksnail
@@ -43,7 +43,7 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           pip install torch --index-url https://download.pytorch.org/whl/cpu
-          pip install -e . pytest numpy safetensors pillow
+          pip install -e . pytest numpy scipy networkx safetensors pillow
 
       - name: GFM & KaTeX Math Compliance Audit (22 Rules)
         working-directory: projectdarksnail
@@ -55,7 +55,8 @@ jobs:
             papers/darksnail_gemma4_arc3_preprint.md \
             docs/EXPERIMENT_RESULTS.md \
             docs/DARKSNAIL_GEMMA4_31B_ARCHITECTURE.md \
-            docs/VERIFIED_BLOCK_SPARSE_KERNEL.md
+            docs/VERIFIED_BLOCK_SPARSE_KERNEL.md \
+            docs/PINNED_EXTERNAL_BASELINES.md
 
       - name: Static Lean 4 Formalization Gate (Zero Sorry / Admit)
         working-directory: projectdarksnail
@@ -78,14 +79,45 @@ jobs:
                   sys.exit(1)
           EOF
 
-      - name: Run Rust SIMD Arena Unit Tests
-        working-directory: projectdarksnail/rust/darksnail_sparse_rs
-        run: cargo test
-
-      - name: Run Pytest Unit & Integration Suite
+      - name: Verify Block Bridge Formal Theorems & Numerical Budgets
         working-directory: projectdarksnail
+        run: python scripts/verify_block_bridge_theorems.py
+
+      - name: Run Rust SIMD Arena Unit Tests & Build Release C-ABI Binary
+        working-directory: projectdarksnail/rust/darksnail_sparse_rs
+        run: |
+          cargo test
+          cargo build --release
+
+      - name: Run Wave 2 External Oracle & Baseline Smoke Gates (--no-write --smoke)
+        working-directory: projectdarksnail
+        env:
+          DARKSNAIL_REQUIRE_NATIVE: "1"
+        run: |
+          python scripts/verify_bcm2712_cache.py --spoke darksnail --refs 50000000 --no-write
+          python scripts/benchmark_external_oracles.py --no-write --smoke
+          python scripts/benchmark_sparse_attention_baselines.py --no-write --smoke
+          python scripts/benchmark_block_sparse_gemma4.py --verify-parity --no-write --smoke
+          if [ -d data/arc_agi_3_environments ] && python -c "import arc_agi, arcengine" 2>/dev/null; then
+            python scripts/evaluate_arc3_external_baselines.py --no-write --smoke
+          else
+            echo "Offline ARC-AGI-3 env/SDK (>=3.12) absent on runner; skipping live episode smoke (receipt gate enforced below)."
+          fi
+
+      - name: Run Receipt Integrity, Arena Parity & CI Gate Tests
+        working-directory: projectdarksnail
+        env:
+          DARKSNAIL_REQUIRE_NATIVE: "1"
+        run: pytest -v tests/test_receipt_integrity_and_ci.py
+
+      - name: Run Pytest Unit & Integration Suite (Native Enforced)
+        working-directory: projectdarksnail
+        env:
+          DARKSNAIL_REQUIRE_NATIVE: "1"
         run: pytest -v
 
       - name: Run Adversarial & Numerical Invariant Stress Suite
         working-directory: projectdarksnail
+        env:
+          DARKSNAIL_REQUIRE_NATIVE: "1"
         run: python scripts/stress_adversarial.py

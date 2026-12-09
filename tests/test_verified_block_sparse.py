@@ -12,21 +12,27 @@ Covers:
    - Randomized property tests across 200 sequence lengths S in [257, 6000] confirming
      Budget(darksnail@r) <= Budget(v4_triad@r) identically across r in {2, 3, 4, 5}.
 2. Rust SIMD Router Parity (SparseRouteArena & darksnail_sparse_rs):
+   - Enforces DARKSNAIL_REQUIRE_NATIVE=1 with zero silent skips and zero AssertionError catches.
    - <= 1.0e-7 float32 Rust-to-Python Beltrami salience parity.
    - 0.000e+00 256-sample strided stack MAD parity.
    - 100% exact integer match on BlockLists(lists, counts, max_count).
+   - Live C-ABI SparseRouteArena size parity (796,096 B, 64-byte aligned).
+   - Strict global NumPy/PyTorch/Python RNG non-mutation guarantee.
 3. Physical Block-Sparse Attention Kernel Parity:
    - <= 1.0e-5 float32 numerical output parity between block_sparse_gemma4_prefill /
-     span_shielded_gemma4_decode and SurgicalGemma4Attention across r in {2, 3, 4, 5}.
+     span_shielded_gemma4_decode and BOTH masked_reference_attention AND stock PyTorch
+     F.scaled_dot_product_attention(..., enable_gqa=True) across r in {2, 3, 4, 5}
+     and S in {256, 640} (NB >= 5 genuinely exercising apply_darksnail_block_bridge).
    - Causal budget delta <= 0 conservation.
 4. BCM2712 Cortex-A76 Cache Residency & Architecture Spec Gate:
-   - SparseRouteArena < 1.0 MB static footprint and 64-byte alignment.
+   - SparseRouteArena synchronized with live C-ABI size (796,096 B < 1.0 MB, 64-byte aligned).
    - L2 private cache residency audit (< 0.05% LLd miss rate).
    - Zero dynamic heap allocation audit.
 """
 
 from __future__ import annotations
 
+import ctypes
 import json
 import math
 import os
@@ -34,8 +40,8 @@ from pathlib import Path
 import random
 import re
 import sys
-from typing import Any, Dict, List, Optional, Tuple
 
+import numpy as np
 import pytest
 import torch
 import torch.nn.functional as F
@@ -45,19 +51,24 @@ _REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
-from darksnail.gemma4 import (
-    GEMMA4_31B_SPEC,
-    DarkSnailGemma4GlobalHook,
-    SurgicalGemma4Attention,
+from darksnail._sparse_native import (
+    CSparseRouteArena,
+    find_or_build_sparse_cdylib,
+    verify_sparse_native_parity,
 )
+from darksnail.gemma4 import SurgicalGemma4Attention
 from darksnail.longbench import solve_iso_budget_window_width
 from ultrametric.block_list import (
-    HAS_TRITON,
     BlockLists,
     build_block_lists,
-    block_list_attention,
-    token_mask_from_blocks,
     masked_reference_attention,
+    token_mask_from_blocks,
+)
+from ultrametric.block_sparse_kernel import (
+    apply_darksnail_block_bridge,
+    block_sparse_gemma4_prefill,
+    compute_causal_budget,
+    span_shielded_gemma4_decode,
 )
 
 
@@ -105,7 +116,6 @@ def _compute_causal_pairs(counts: torch.Tensor, RB: int, S: int) -> int:
     lens = torch.full((NB,), RB, dtype=torch.int64, device=counts.device)
     lens[-1] = S - (NB - 1) * RB
     c = counts.to(torch.int64)
-    # (c - 1) prior full blocks of size RB * lens + diagonal block lens * (lens + 1) // 2
     prior_pairs = (c - 1) * RB * lens
     diag_pairs = lens * (lens + 1) // 2
     allowed = (prior_pairs + diag_pairs).sum(dim=-1)
@@ -118,18 +128,15 @@ def _compute_causal_pairs(counts: torch.Tensor, RB: int, S: int) -> int:
 
 class TestLeanBlockBridgeTheorems:
     """Verifies all 4 Lean 4 theorems in formalization/BlockBridge.lean with 0 sorry AST audit
-
     and 200 randomized sequence length property tests.
     """
 
     def test_lean4_ast_zero_sorry_and_theorem_names(self):
         """Audits formalization/BlockBridge.lean for zero occurrences of 'sorry' and confirms
-
         the exact theorem symbols for Theorems 3.1, 3.2, 3.3, and 3.4.
         """
         lean_path = _REPO_ROOT / "formalization" / "BlockBridge.lean"
-        if not lean_path.exists():
-            pytest.skip(f"formalization/BlockBridge.lean not present yet; awaiting agent-1 completion.")
+        assert lean_path.exists(), "formalization/BlockBridge.lean missing"
 
         content = lean_path.read_text(encoding="utf-8")
 
@@ -150,7 +157,6 @@ class TestLeanBlockBridgeTheorems:
         )
 
         # 2. Check presence of all 4 required Lean 4 theorems:
-        # Theorem 3.1: block_bridge_total_blocks_conserved & block_bridge_causal_budget_nonincreasing
         assert (
             "block_bridge_total_blocks_conserved" in content
             or "block_bridge_counts_conserved" in content
@@ -161,21 +167,18 @@ class TestLeanBlockBridgeTheorems:
             or "delta_causal_budget_nonpositive" in content
         ), "Theorem 3.1 (causal budget non-increasing) missing from formalization/BlockBridge.lean"
 
-        # Theorem 3.2: nb2_retargeting_count_invariant / nb2_retargeting_preserves_budget
         assert (
             "nb2_retargeting_count_invariant" in content
             or "nb2_retargeting_preserves_budget" in content
             or "nb2_retargeting" in content
         ), "Theorem 3.2 (penultimate slot invariant) missing from formalization/BlockBridge.lean"
 
-        # Theorem 3.3: bridge_aware_residual_zero_overlap / bridge_aware_residual_kl_disjoint
         assert (
             "bridge_aware_residual_zero_overlap" in content
             or "bridge_aware_residual_kl_disjoint" in content
             or "bridge_aware_residual" in content
         ), "Theorem 3.3 (bridge-aware residual projection) missing from formalization/BlockBridge.lean"
 
-        # Theorem 3.4: causal_triangle_window_monotonicity
         assert (
             "causal_triangle_window_monotonicity" in content
             or "window_width_monotone" in content
@@ -184,17 +187,14 @@ class TestLeanBlockBridgeTheorems:
 
     def test_randomized_budget_property_across_200_sequence_lengths(self):
         """Randomized property tests across 200 sequence lengths S in [257, 6000] confirming
-
         Budget(darksnail@r) <= Budget(v4_triad@r) and sum(counts) conservation identically.
         """
-        random.seed(42)
-        torch.manual_seed(42)
+        py_rng = random.Random(42)
+        gen = torch.Generator(device="cpu").manual_seed(42)
 
-        # Generate 200 random sequence lengths S in [257, 6000]
-        # Include boundary conditions: exact multiples of 128, 1 token over, 1 token under
         sequence_lengths = [257, 258, 511, 512, 513, 1023, 1024, 1025, 2048, 4096, 5999, 6000]
         while len(sequence_lengths) < 200:
-            s_cand = random.randint(257, 6000)
+            s_cand = py_rng.randint(257, 6000)
             if s_cand not in sequence_lengths:
                 sequence_lengths.append(s_cand)
         sequence_lengths.sort()
@@ -202,8 +202,6 @@ class TestLeanBlockBridgeTheorems:
         RB = 128
         B = 1
         H = 4
-
-        # Test across depths r in {2, 3, 4, 5}
         depths = [2, 3, 4, 5]
 
         for s_idx, S in enumerate(sequence_lengths):
@@ -212,7 +210,6 @@ class TestLeanBlockBridgeTheorems:
             local_window = 16
             local_blocks = -(-local_window // RB)
 
-            # Construct dummy config and attention layer
             cfg = _MockGemma4AttentionConfig(
                 d_model=128,
                 h_q=4,
@@ -234,8 +231,7 @@ class TestLeanBlockBridgeTheorems:
                 skip_proj_init=True,
             )
 
-            # Generate random synthetic block routes in {0, 1}^r
-            block_route = torch.randint(0, 2, (B, H, NB, r), dtype=torch.int32)
+            block_route = torch.randint(0, 2, (B, H, NB, r), generator=gen, dtype=torch.int32)
             bl_v4 = build_block_lists(
                 block_route,
                 r,
@@ -245,22 +241,18 @@ class TestLeanBlockBridgeTheorems:
                 arity=2,
             )
 
-            # Attach synthetic token salience to attention
-            attn._darksnail_token_salience = torch.randn(B, H, S, dtype=torch.float32)
+            attn._darksnail_token_salience = torch.randn((B, H, S), generator=gen, dtype=torch.float32)
 
-            # Apply measure-preserving block bridge
             bl_darksnail = attn._apply_darksnail_block_bridge(
                 bl_v4, RB=RB, S=S, local_blocks=local_blocks
             )
 
-            # 1. Exact block count conservation
             v4_total_blocks = int(bl_v4.counts.sum().item())
             ds_total_blocks = int(bl_darksnail.counts.sum().item())
             assert ds_total_blocks == v4_total_blocks, (
                 f"[S={S}, r={r}] Total block count violated: darksnail ({ds_total_blocks}) != v4 ({v4_total_blocks})"
             )
 
-            # 2. Causal key budget non-increasing guarantee: Budget(darksnail) <= Budget(v4_triad)
             v4_causal_pairs = _compute_causal_pairs(bl_v4.counts, RB=RB, S=S)
             ds_causal_pairs = _compute_causal_pairs(bl_darksnail.counts, RB=RB, S=S)
             delta_pairs = ds_causal_pairs - v4_causal_pairs
@@ -271,8 +263,7 @@ class TestLeanBlockBridgeTheorems:
             )
 
     def test_theorem_3_4_causal_triangle_window_monotonicity(self):
-        """Verifies Theorem 3.4: solve_iso_budget_window_width is strictly monotonically
-
+        """Verifies Theorem 3.4: solve_iso_budget_window_width is monotonically
         non-decreasing with respect to budget B in (0, 1] across multiple sequence lengths.
         """
         for S in (512, 1024, 2048, 4096, 6000):
@@ -292,52 +283,78 @@ class TestLeanBlockBridgeTheorems:
 # ==============================================================================
 
 class TestRustRouterParity:
-    """Verifies <= 1.0e-7 float32 salience parity, 0.000e+00 MAD parity, and
-    100% exact integer match on BlockLists emitted by SparseRouteArena.
+    """Verifies <= 1.0e-7 float32 salience parity, 0.000e+00 MAD parity,
+    100% exact integer match on BlockLists, live C-ABI arena layout, and RNG isolation.
     """
 
-    def test_sparse_native_parity_if_available(self):
-        """When darksnail._sparse_native is available, runs verify_sparse_native_parity()
-        and asserts strict parity thresholds: <= 1.0e-7 salience, 0.000e+00 MAD, 100% BlockLists.
+    def test_sparse_native_parity_strict(self):
+        """Runs verify_sparse_native_parity() with zero silent skips and enforces
+        DARKSNAIL_REQUIRE_NATIVE=1 semantics when set.
         """
-        try:
-            from darksnail._sparse_native import verify_sparse_native_parity
-            res = verify_sparse_native_parity()
-        except (ImportError, AssertionError) as e:
-            pytest.skip(f"darksnail._sparse_native awaiting agent-2 calibration/completion: {e}")
+        require_native = os.environ.get("DARKSNAIL_REQUIRE_NATIVE", "0") == "1"
+        lib = find_or_build_sparse_cdylib()
+        if require_native:
+            assert lib is not None, (
+                "DARKSNAIL_REQUIRE_NATIVE=1 is set, but darksnail_sparse_rs native library failed to load"
+            )
 
+        res = verify_sparse_native_parity()
         assert res.get("passed", False) is True, f"Native sparse parity failed: {res}"
-        sal_err = res.get("salience_max_error", res.get("salience_max_err", 1.0))
-        assert sal_err <= 1.0e-7, (
-            f"Salience error {sal_err} exceeds 1.0e-7 tolerance"
+        sal_err = float(res["salience_max_error"])
+        assert sal_err <= 1.0e-7, f"Salience error {sal_err} exceeds 1.0e-7 tolerance"
+        assert float(res["mad_residual"]) == 0.0, (
+            f"MAD residual {res['mad_residual']} is non-zero (expected 0.000e+00)"
         )
-        assert res.get("mad_residual", 1.0) == 0.0, (
-            f"MAD residual {res.get('mad_residual')} is non-zero (expected 0.000e+00)"
+        assert float(res["lists_match_pct"]) == 100.0, (
+            f"BlockLists match {res['lists_match_pct']}% is not 100%"
         )
-        match_pct = res.get("lists_match_pct", res.get("index_parity_pct", 0.0))
-        assert match_pct == 100.0, (
-            f"BlockLists match {match_pct}% is not 100%"
-        )
+
+        expected_size = ctypes.sizeof(CSparseRouteArena)
+        assert expected_size == 796096, f"CSparseRouteArena sizeof mismatch: {expected_size} != 796096"
+        assert int(res["arena_size_bytes"]) == expected_size
+        assert int(res["arena_align"]) == 64
+        if lib is not None:
+            assert int(lib.sparse_route_arena_size()) == expected_size
+            assert int(lib.sparse_route_arena_align()) == 64
+
+    def test_verify_sparse_native_parity_preserves_global_rng_state(self):
+        """Ensures verify_sparse_native_parity() uses local RNGs and never mutates global state."""
+        np.random.seed(20261209)
+        torch.manual_seed(20261209)
+        random.seed(20261209)
+
+        np_before = np.random.get_state()
+        torch_before = torch.get_rng_state().clone()
+        py_before = random.getstate()
+
+        res = verify_sparse_native_parity()
+        assert res["passed"] is True
+
+        np_after = np.random.get_state()
+        torch_after = torch.get_rng_state()
+        py_after = random.getstate()
+
+        assert np_before[0] == np_after[0]
+        assert np.array_equal(np_before[1], np_after[1])
+        assert np_before[2:] == np_after[2:]
+        assert torch.equal(torch_before, torch_after)
+        assert py_before == py_after
 
     def test_python_reference_beltrami_salience_and_mad_properties(self):
         """Tests the mathematical reference computation of Beltrami salience and 256-sample
         strided MAD floor matching the Rust SIMD contract.
         """
-        torch.manual_seed(123)
+        gen = torch.Generator(device="cpu").manual_seed(123)
         B, H, S, D = 1, 4, 1024, 48
-        k_nope = torch.randn(B, H, S, D, dtype=torch.float32)
-        q_tail = torch.randn(B, H, 16, D, dtype=torch.float32)
+        k_nope = torch.randn((B, H, S, D), generator=gen, dtype=torch.float32)
 
-        # 1. Delta norm (Beltrami jump flux)
         dk = torch.zeros(B, H, S, dtype=torch.float32)
         dk[:, :, 1:] = torch.linalg.vector_norm(k_nope[:, :, 1:, :] - k_nope[:, :, :-1, :], ord=2, dim=-1)
         assert dk[:, :, 0].sum().item() == 0.0
         assert torch.all(dk >= 0.0)
 
-        # 2. 256-sample strided stack MAD
         flat = dk[0, 0]
-        n_samples = len(flat)
-        stride = max(1, n_samples // 256)
+        stride = max(1, len(flat) // 256)
         samples = flat[::stride][:256]
         assert len(samples) == 256
         med = float(torch.median(samples).item())
@@ -346,46 +363,46 @@ class TestRustRouterParity:
 
 
 # ==============================================================================
-# Suite 3: Physical Block-Sparse Attention Kernel Parity
+# Suite 3: Physical Block-Sparse Attention Kernel Parity (Ref + Stock SDPA)
 # ==============================================================================
 
 class TestPhysicalBlockSparseKernel:
     """Verifies <= 1.0e-5 numerical output parity between physical block-sparse attention
-    (prefill and decode) and SurgicalGemma4Attention across r in {2, 3, 4, 5}.
+    (prefill and decode) and BOTH masked_reference_attention AND stock PyTorch
+    F.scaled_dot_product_attention(..., enable_gqa=True) across r in {2, 3, 4, 5}
+    and S in {256, 640} (NB >= 5 genuinely triggering apply_darksnail_block_bridge).
     """
 
+    @pytest.mark.parametrize("seq_len", [256, 640])
     @pytest.mark.parametrize("r", [2, 3, 4, 5])
-    def test_block_sparse_prefill_numerical_parity(self, r: int):
-        """Tests that physical block-sparse attention matches SurgicalGemma4Attention
-        reference attention within <= 1.0e-5 in float32.
+    def test_block_sparse_prefill_numerical_parity(self, seq_len: int, r: int):
+        """Tests physical block-sparse prefill parity <= 1.0e-5 in float32 vs both
+        masked_reference_attention and stock F.scaled_dot_product_attention.
         """
-        torch.manual_seed(42 + r)
-        B, H_q, H_kv, S, D = 1, 8, 4, 256, 64
+        gen = torch.Generator(device="cpu").manual_seed(42 + r * 17 + seq_len)
+        B, H_q, H_kv, S, D = 1, 8, 4, seq_len, 64
         RB = 128
         NB = -(-S // RB)
+        local_blocks = 1
 
-        q = torch.randn(B, H_q, S, D, dtype=torch.float32)
-        k = torch.randn(B, H_kv, S, D, dtype=torch.float32)
-        v = torch.randn(B, H_kv, S, D, dtype=torch.float32)
+        q = torch.randn((B, H_q, S, D), generator=gen, dtype=torch.float32)
+        k = torch.randn((B, H_kv, S, D), generator=gen, dtype=torch.float32)
+        v = torch.randn((B, H_kv, S, D), generator=gen, dtype=torch.float32)
 
-        # Expand KV heads to Q heads for group query attention
         group_size = H_q // H_kv
         k_rep = k.repeat_interleave(group_size, dim=1)
         v_rep = v.repeat_interleave(group_size, dim=1)
 
-        # Build active block lists
-        block_route = torch.randint(0, 2, (B, H_kv, NB, r), dtype=torch.int32)
-        bl_kv = build_block_lists(block_route, r, is_causal=True, sink_block=True, local_blocks=1, arity=2)
+        block_route = torch.randint(0, 2, (B, H_kv, NB, r), generator=gen, dtype=torch.int32)
+        bl_pre = build_block_lists(block_route, r, is_causal=True, sink_block=True, local_blocks=local_blocks, arity=2)
+        sal = torch.randn((B, H_kv, S), generator=gen, dtype=torch.float32)
+        bl_kv = apply_darksnail_block_bridge(
+            bl_pre, route_block=RB, seq_len=S, local_blocks=local_blocks, token_salience=sal, bridge_blocks=4
+        )
+        pairs_pre, _ = compute_causal_budget(bl_pre.counts, S, route_block=RB)
+        pairs_post, _ = compute_causal_budget(bl_kv.counts, S, route_block=RB)
+        assert float((pairs_post - pairs_pre).max().item()) <= 0.0
 
-        # Try importing physical block_sparse_gemma4_prefill from ultrametric.block_sparse_kernel
-        kernel_fn = None
-        try:
-            from ultrametric.block_sparse_kernel import block_sparse_gemma4_prefill
-            kernel_fn = block_sparse_gemma4_prefill
-        except ImportError:
-            pass
-
-        # Reference attention via masked_reference_attention
         bl_rep = BlockLists(
             bl_kv.lists.repeat_interleave(group_size, dim=1),
             bl_kv.counts.repeat_interleave(group_size, dim=1),
@@ -393,7 +410,6 @@ class TestPhysicalBlockSparseKernel:
         )
         scale = 1.0 / math.sqrt(D)
 
-        # Build dense block_mask from bl_rep
         block_mask = torch.zeros((B, H_q, NB, NB), dtype=torch.bool, device=q.device)
         for b_i in range(B):
             for h_i in range(H_q):
@@ -405,61 +421,44 @@ class TestPhysicalBlockSparseKernel:
 
         mask = token_mask_from_blocks(block_mask, route_block=RB, seq_len=S, is_causal=True)
         ref_out = masked_reference_attention(q, k_rep, v_rep, mask, sm_scale=scale)
+        sdpa_out = F.scaled_dot_product_attention(q, k, v, attn_mask=mask, scale=scale, enable_gqa=True)
+        sparse_out = block_sparse_gemma4_prefill(q, k, v, bl_rep, route_block=RB, is_causal=True, sm_scale=scale)
 
-        if kernel_fn is not None:
-            # Physical kernel evaluation (bl_rep matches H_q heads)
-            sparse_out = kernel_fn(q, k, v, bl_rep, route_block=RB, is_causal=True, sm_scale=scale)
-            max_err = float(torch.max(torch.abs(sparse_out - ref_out)).item())
-            assert max_err <= 1.0e-5, (
-                f"[r={r}] Physical block sparse prefill error {max_err:.2e} exceeds 1.0e-5 threshold"
-            )
-        else:
-            # Mathematical reference tile gather vs dense masked reference
-            if HAS_TRITON and torch.cuda.is_available():
-                triton_out = block_list_attention(
-                    q, k_rep, v_rep, bl_rep, route_block=RB, is_causal=True, sm_scale=scale
-                )
-                max_err = float(torch.max(torch.abs(triton_out - ref_out)).item())
-                assert max_err <= 1.0e-5, (
-                    f"[r={r}] Block-list Triton vs masked attention error {max_err:.2e} exceeds 1.0e-5"
-                )
+        max_err_ref = float(torch.max(torch.abs(sparse_out - ref_out)).item())
+        max_err_sdpa = float(torch.max(torch.abs(sparse_out - sdpa_out)).item())
+        assert max_err_ref <= 1.0e-5, (
+            f"[S={S}, r={r}] Prefill error vs masked_ref {max_err_ref:.2e} exceeds 1.0e-5"
+        )
+        assert max_err_sdpa <= 1.0e-5, (
+            f"[S={S}, r={r}] Prefill error vs stock F.sdpa {max_err_sdpa:.2e} exceeds 1.0e-5"
+        )
 
     @pytest.mark.parametrize("r", [2, 3, 4, 5])
     def test_span_shielded_decode_parity(self, r: int):
-        """Tests that span-shielded autoregressive decode (seq_len == 1) matches reference
-
-        attention within <= 1.0e-5.
+        """Tests that span-shielded autoregressive decode (seq_len == 1) matches both
+        manual reference and stock F.scaled_dot_product_attention within <= 1.0e-5.
         """
-        torch.manual_seed(100 + r)
-        B, H_q, H_kv, L_kv, D = 1, 8, 4, 512, 64
-        q_step = torch.randn(B, H_q, 1, D, dtype=torch.float32)
-        k_ctx = torch.randn(B, H_kv, L_kv, D, dtype=torch.float32)
-        v_ctx = torch.randn(B, H_kv, L_kv, D, dtype=torch.float32)
+        gen = torch.Generator(device="cpu").manual_seed(100 + r)
+        B, H_q, H_kv, L_kv, D = 1, 8, 4, 640, 64
+        q_step = torch.randn((B, H_q, 1, D), generator=gen, dtype=torch.float32)
+        k_ctx = torch.randn((B, H_kv, L_kv, D), generator=gen, dtype=torch.float32)
+        v_ctx = torch.randn((B, H_kv, L_kv, D), generator=gen, dtype=torch.float32)
 
         group_size = H_q // H_kv
         k_rep = k_ctx.repeat_interleave(group_size, dim=1)
         v_rep = v_ctx.repeat_interleave(group_size, dim=1)
-
         scale = 1.0 / math.sqrt(D)
+
         scores = torch.matmul(q_step, k_rep.transpose(-2, -1)) * scale
         weights = F.softmax(scores, dim=-1)
         ref_decode = torch.matmul(weights, v_rep)
+        sdpa_decode = F.scaled_dot_product_attention(q_step, k_ctx, v_ctx, scale=scale, enable_gqa=True)
 
-        # Check if span_shielded_gemma4_decode is available
-        decode_fn = None
-        try:
-            from ultrametric.block_sparse_kernel import span_shielded_gemma4_decode
-            decode_fn = span_shielded_gemma4_decode
-        except ImportError:
-            pass
-
-        if decode_fn is not None:
-            # Active tokens: sliding window + sink
-            out_decode = decode_fn(q_step, k_ctx, v_ctx, local_window=L_kv, sm_scale=scale)
-            max_err = float(torch.max(torch.abs(out_decode - ref_decode)).item())
-            assert max_err <= 1.0e-5, (
-                f"[r={r}] Decode output error {max_err:.2e} exceeds 1.0e-5 threshold"
-            )
+        out_decode = span_shielded_gemma4_decode(q_step, k_ctx, v_ctx, local_window=L_kv, sm_scale=scale)
+        max_err_ref = float(torch.max(torch.abs(out_decode - ref_decode)).item())
+        max_err_sdpa = float(torch.max(torch.abs(out_decode - sdpa_decode)).item())
+        assert max_err_ref <= 1.0e-5, f"[r={r}] Decode error vs ref {max_err_ref:.2e} exceeds 1.0e-5"
+        assert max_err_sdpa <= 1.0e-5, f"[r={r}] Decode error vs stock F.sdpa {max_err_sdpa:.2e} exceeds 1.0e-5"
 
 
 # ==============================================================================
@@ -467,28 +466,36 @@ class TestPhysicalBlockSparseKernel:
 # ==============================================================================
 
 class TestCacheAuditAndSpecs:
-    """Verifies Broadcom BCM2712 Cortex-A76 cache residency, SparseRouteArena
-
-    memory alignment, zero heap allocations, and documentation deliverables.
+    """Verifies Broadcom BCM2712 Cortex-A76 cache residency, live C-ABI SparseRouteArena
+    footprint parity (796,096 B, 64-byte alignment), zero heap allocations, and docs.
     """
 
-    def test_sparse_route_arena_static_memory_limit(self):
-        """Verifies SparseRouteArena footprint is strictly < 1,048,576 bytes (< 1.0 MB)."""
-        # Read the verified summary JSON receipt
+    def test_sparse_route_arena_static_memory_limit_and_live_parity(self):
+        """Verifies SparseRouteArena footprint is synced to live 796,096 B (< 1.0 MB, align=64)."""
         summary_path = _REPO_ROOT / "results" / "verified_block_sparse_summary.json"
         assert summary_path.exists(), "results/verified_block_sparse_summary.json missing"
 
         with open(summary_path, "r", encoding="utf-8") as f:
             data = json.load(f)
 
+        expected_bytes = ctypes.sizeof(CSparseRouteArena)
+        assert expected_bytes == 796096
+
         arena_audit = data.get("sparse_route_arena_audit", {})
-        size_bytes = arena_audit.get("size_bytes", 0)
-        assert size_bytes > 0, "size_bytes must be strictly positive"
+        size_bytes = int(arena_audit.get("size_bytes", 0))
+        assert size_bytes == expected_bytes, (
+            f"Summary arena size {size_bytes} != live CSparseRouteArena size {expected_bytes}"
+        )
         assert size_bytes < 1048576, f"SparseRouteArena size {size_bytes} exceeds 1.0 MB limit"
         assert arena_audit.get("alignment_bytes") == 64, "SparseRouteArena must be 64-byte aligned"
         assert arena_audit.get("dynamic_heap_allocations") == 0, (
             "Hot path must have zero dynamic heap allocations"
         )
+
+        lib = find_or_build_sparse_cdylib()
+        if lib is not None:
+            assert int(lib.sparse_route_arena_size()) == size_bytes
+            assert int(lib.sparse_route_arena_align()) == 64
 
     def test_bcm2712_cache_residency_metrics(self):
         """Verifies simulated LLd (L3) miss rate is strictly < 0.05%."""

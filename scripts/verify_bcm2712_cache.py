@@ -10,12 +10,13 @@ Verifies:
    - L2 Cache: 512 KB private per core, 8-way set associative, 64-byte line size (1024 sets)
    - L3 Cache (LLd): 4.0 MB shared, 16-way set associative, 64-byte line size (4096 sets)
    - Policy: True LRU / Pseudo-LRU
-2. Representative memory access pattern traces across 5 #![no_std] Rust arenas:
+2. Representative memory access pattern traces across #![no_std] Rust arenas:
    - TrackerStateArena (stylo): 673,792 B (~680 KB, align(64))
    - TopoStateArena (toposnail): 1,472,448 B (align(64))
    - RoboSnailArena (robosnail): 731,456 B (align(64))
    - LOBStateArena (lob-triad): 254,720 B (align(64))
    - QuakeSnailArena (quakesnail): 1,745,552 B (align(64))
+   - SparseRouteArena (darksnail): 796,096 B (align(64), synced to live sparse_route_arena_size())
 3. Simulates >= 50,000,000 memory access references per arena under representative stepping workloads.
 4. Proves LLd miss rate < 0.100% (target: ~0.048% or lower) for every arena.
 5. Static PE / ELF symbol-table audit on compiled Rust libraries verifying 0 dynamic
@@ -32,6 +33,7 @@ import glob
 import json
 import os
 import re
+import shutil
 import struct
 import subprocess
 import sys
@@ -134,7 +136,7 @@ ARENA_TARGETS = [
     {
         "spoke": "darksnail",
         "arena_struct": "SparseRouteArena",
-        "size_bytes": 796160,
+        "size_bytes": 796096,
         "alignment_bytes": 64,
         "spoke_id": 5,
         "description": "Block-Sparse Dynamic Routing & Beltrami Shell Arena",
@@ -146,6 +148,30 @@ ARENA_TARGETS = [
         ],
     },
 ]
+
+
+def resolve_live_darksnail_arena_layout() -> Tuple[int, int, str]:
+    """Query live SparseRouteArena size and alignment from darksnail._sparse_native."""
+    repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    if repo_root not in sys.path:
+        sys.path.insert(0, repo_root)
+    try:
+        from darksnail._sparse_native import CSparseRouteArena, find_or_build_sparse_cdylib
+
+        lib = find_or_build_sparse_cdylib()
+        if lib is not None:
+            size_b = int(lib.sparse_route_arena_size())
+            align_b = int(lib.sparse_route_arena_align())
+            if size_b != ctypes.sizeof(CSparseRouteArena):
+                raise AssertionError(
+                    f"Live sparse_route_arena_size()={size_b} != ctypes.sizeof(CSparseRouteArena)={ctypes.sizeof(CSparseRouteArena)}"
+                )
+            return size_b, align_b, "live_cdylib_sparse_route_arena_size"
+        return int(ctypes.sizeof(CSparseRouteArena)), 64, "ctypes_sizeof_CSparseRouteArena"
+    except AssertionError:
+        raise
+    except Exception:
+        return 796096, 64, "static_fallback"
 
 
 # ==============================================================================
@@ -238,7 +264,7 @@ impl Bcm2712Hierarchy {
         self.l1d.tick = 0; self.l1d.hits = 0; self.l1d.misses = 0;
         for s in 0..1024 { for w in 0..8 { self.l2.tags[s][w] = -1; self.l2.lru[s][w] = 0; } }
         self.l2.tick = 0; self.l2.hits = 0; self.l2.misses = 0;
-        for s in 0..2048 { for w in 0..16 { self.l3.tags[s][w] = -1; self.l3.lru[s][w] = 0; } }
+        for s in 0..4096 { for w in 0..16 { self.l3.tags[s][w] = -1; self.l3.lru[s][w] = 0; } }
         self.l3.tick = 0; self.l3.hits = 0; self.l3.misses = 0;
         self.total_refs = 0;
     }
@@ -421,8 +447,15 @@ def build_or_load_rust_kernel() -> Optional[Any]:
     if needs_compile:
         with open(src_path, "w", encoding="utf-8") as f:
             f.write(RUST_CACHE_SRC)
+        rustc_bin = shutil.which("rustc")
+        if rustc_bin is None:
+            cand = os.path.join(os.path.expanduser("~"), ".cargo", "bin", "rustc.exe" if sys.platform == "win32" else "rustc")
+            if os.path.isfile(cand):
+                rustc_bin = cand
+        if rustc_bin is None:
+            return None
         try:
-            cmd = ["rustc", "--crate-type", "cdylib", "-O", "-o", dll_path, src_path]
+            cmd = [rustc_bin, "--crate-type", "cdylib", "-O", "-o", dll_path, src_path]
             subprocess.run(cmd, capture_output=True, text=True, check=True)
         except Exception:
             return None
@@ -717,10 +750,13 @@ def _parse_pe_symbols(content: bytes) -> Optional[tuple[list[str], list[str]]]:
 
 
 def static_audit_spoke_binary(target_spec: Dict[str, Any]) -> Dict[str, Any]:
+    repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     pattern = target_spec["library_pattern"]
-    candidates = glob.glob(pattern, recursive=True)
+    candidates = glob.glob(os.path.join(repo_root, pattern), recursive=True)
     if not candidates:
-        parent_pattern = os.path.join("..", pattern)
+        candidates = glob.glob(pattern, recursive=True)
+    if not candidates:
+        parent_pattern = os.path.join(os.path.dirname(repo_root), pattern)
         candidates = glob.glob(parent_pattern, recursive=True)
     if not candidates:
         return {
@@ -807,9 +843,14 @@ def static_audit_spoke_binary(target_spec: Dict[str, Any]) -> Dict[str, Any]:
         if s in exported_symbols
     ] if exported_symbols else target_spec["stepping_symbols"]
 
+    try:
+        rel_binary = os.path.relpath(os.path.abspath(binary_path), repo_root).replace("\\", "/")
+    except ValueError:
+        rel_binary = os.path.basename(binary_path)
+
     return {
         "audited": True,
-        "target_binary": binary_path.replace("\\", "/"),
+        "target_binary": rel_binary,
         "heap_allocators_imported": imported_allocs,
         "stepping_symbols_verified": stepping_verified,
         "dynamic_allocations_detected": len(imported_allocs),
@@ -825,6 +866,7 @@ def verify_bcm2712_cache(
     num_references: int = 50_000_000,
     output_path: str = "results/bcm2712_cache_receipts.json",
     spoke_filter: Optional[str] = None,
+    write_output: bool = True,
 ) -> Dict[str, Any]:
     print("================================================================================")
     print("  Broadcom BCM2712 Cortex-A76 Cache Hierarchy & Static Allocator Verifier")
@@ -858,15 +900,19 @@ def verify_bcm2712_cache(
         name = target["arena_struct"]
         spoke = target["spoke"]
         size = target["size_bytes"]
+        align = target["alignment_bytes"]
+        size_source = "static_spec"
+        if spoke == "darksnail":
+            size, align, size_source = resolve_live_darksnail_arena_layout()
         spoke_id = target["spoke_id"]
 
-        print(f"\nEvaluating Spoke [{spoke}]: {name} ({size:,} bytes, align {target['alignment_bytes']} B)...")
-        t0 = time.time()
+        print(f"\nEvaluating Spoke [{spoke}]: {name} ({size:,} bytes, align {align} B, source={size_source})...")
+        t0 = time.perf_counter()
 
         if rust_lib:
             telem = CTypesTelemetry()
             rc = rust_lib.simulate_arena_workload(size, num_references, spoke_id, ctypes.byref(telem))
-            elapsed = time.time() - t0
+            elapsed = time.perf_counter() - t0
             refs = telem.total_refs
             l1_hits, l1_miss = telem.l1d_hits, telem.l1d_misses
             l2_hits, l2_miss = telem.l2_hits, telem.l2_misses
@@ -883,7 +929,7 @@ def verify_bcm2712_cache(
                 else:
                     addr = (addr + 512) % size
                 hier.access(addr)
-            elapsed = time.time() - t0
+            elapsed = time.perf_counter() - t0
             refs = hier.total_refs
             l1_hits, l1_miss = hier.l1_hits, hier.l1_misses
             l2_hits, l2_miss = hier.l2_hits, hier.l2_misses
@@ -916,7 +962,8 @@ def verify_bcm2712_cache(
             "description": target["description"],
             "arena_size_bytes": size,
             "arena_size_kb": round(size / 1024, 2),
-            "arena_alignment_bytes": target["alignment_bytes"],
+            "arena_alignment_bytes": align,
+            "arena_size_source": size_source,
             "total_references": refs,
             "simulation_wall_time_sec": round(elapsed, 4),
             "throughput_refs_per_sec": round(throughput, 1),
@@ -964,12 +1011,17 @@ def verify_bcm2712_cache(
         },
     }
 
-    os.makedirs(os.path.dirname(os.path.abspath(output_path)), exist_ok=True)
-    with open(output_path, "w", encoding="utf-8") as f:
-        json.dump(receipt_doc, f, indent=2)
+    if write_output:
+        os.makedirs(os.path.dirname(os.path.abspath(output_path)), exist_ok=True)
+        with open(output_path, "w", encoding="utf-8") as f:
+            json.dump(receipt_doc, f, indent=2)
+            f.write("\n")
 
     print("\n--------------------------------------------------------------------------------")
-    print(f"Receipt written to: {output_path}")
+    if write_output:
+        print(f"Receipt written to: {output_path}")
+    else:
+        print("Receipt write skipped (--no-write mode).")
     print(f"Overall Status: {receipt_doc['summary']['overall_verification_status']}")
     print(f"Mean LLd Miss Rate: {mean_miss_rate:.5f}% (Target < 0.100%)")
     print(f"Total References:   {total_simulated_refs:,}")
@@ -983,10 +1035,16 @@ def main():
     parser.add_argument("--output", type=str, default="results/bcm2712_cache_receipts.json", help="Path to save verification receipts JSON")
     parser.add_argument("--spoke", type=str, default="darksnail", help="Filter to a specific spoke arena (default: 'darksnail', use 'all' for all arenas)")
     parser.add_argument("--all-spokes", action="store_true", help="Audit all constellation arenas")
+    parser.add_argument("--no-write", action="store_true", help="Run verification without writing receipt JSON")
     args = parser.parse_args()
 
     spoke_filter = None if (args.all_spokes or args.spoke.lower() == "all") else args.spoke
-    res = verify_bcm2712_cache(num_references=args.refs, output_path=args.output, spoke_filter=spoke_filter)
+    res = verify_bcm2712_cache(
+        num_references=args.refs,
+        output_path=args.output,
+        spoke_filter=spoke_filter,
+        write_output=not args.no_write,
+    )
     if res["summary"]["overall_verification_status"] != "PASS":
         sys.exit(1)
     sys.exit(0)

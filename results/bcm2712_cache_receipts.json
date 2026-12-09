@@ -1,7 +1,7 @@
 {
   "schema_version": "1.0.0",
   "verifier": "Broadcom BCM2712 Cortex-A76 Hardware Cache Verifier (scripts/verify_bcm2712_cache.py)",
-  "timestamp_utc": "2026-10-25T18:36:07Z",
+  "timestamp_utc": "2026-12-09T17:47:00Z",
   "hardware_target": "Broadcom BCM2712 (Raspberry Pi 5)",
   "cpu_core": "ARM Cortex-A76 (ARMv8.2-A)",
   "bcm2712_cache_geometry": {
@@ -39,25 +39,26 @@
       "arena_struct": "SparseRouteArena",
       "spoke": "darksnail",
       "description": "Block-Sparse Dynamic Routing & Beltrami Shell Arena",
-      "arena_size_bytes": 796160,
-      "arena_size_kb": 777.5,
+      "arena_size_bytes": 796096,
+      "arena_size_kb": 777.44,
       "arena_alignment_bytes": 64,
+      "arena_size_source": "live_cdylib_sparse_route_arena_size",
       "total_references": 50000000,
-      "simulation_wall_time_sec": 0.8943,
-      "throughput_refs_per_sec": 55911857.1,
+      "simulation_wall_time_sec": 0.9895,
+      "throughput_refs_per_sec": 50530433.1,
       "l1d": {
-        "hits": 42832598,
-        "misses": 7167402,
-        "hit_rate_pct": 85.67
+        "hits": 42839100,
+        "misses": 7160900,
+        "hit_rate_pct": 85.68
       },
       "l2": {
-        "hits": 5800126,
-        "misses": 1367276,
+        "hits": 5794695,
+        "misses": 1366205,
         "hit_rate_pct": 80.92
       },
       "l3": {
-        "hits": 1354836,
-        "misses": 12440,
+        "hits": 1353766,
+        "misses": 12439,
         "hit_rate_pct": 99.09
       },
       "lld_miss_rate_pct": 0.02488,

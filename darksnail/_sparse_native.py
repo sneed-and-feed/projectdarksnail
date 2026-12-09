@@ -664,15 +664,16 @@ def verify_sparse_native_parity() -> Dict[str, Any]:
     assert arena_align == 64, f"Arena alignment {arena_align} is not 64-byte aligned"
     assert arena_size % 64 == 0, f"Arena size {arena_size} is not a multiple of 64"
 
-    # 2. Salience and MAD parity at S = 6000
+    # 2. Salience and MAD parity at S = 6000 (isolated local RNGs; never mutate global RNG state)
     S = 6000
     w_q = 48
-    np.random.seed(20260404)
-    torch.manual_seed(20260404)
+    rng = np.random.default_rng(20260404)
+    torch_gen = torch.Generator(device="cpu")
+    torch_gen.manual_seed(20260404)
 
     # Post-k_norm realistic Gemma 4 subspace vectors (norm ~ 0.5 - 1.0)
-    k_nope = (np.random.randn(S, KNOPE_DIM).astype(np.float32) / np.sqrt(KNOPE_DIM)) * 0.5
-    q_tail = (np.random.randn(w_q, KNOPE_DIM).astype(np.float32) / np.sqrt(KNOPE_DIM)) * 0.5
+    k_nope = (rng.standard_normal((S, KNOPE_DIM)).astype(np.float32) / np.sqrt(KNOPE_DIM)) * 0.5
+    q_tail = (rng.standard_normal((w_q, KNOPE_DIM)).astype(np.float32) / np.sqrt(KNOPE_DIM)) * 0.5
     lambda_qt = 0.35
 
     sal_py, mad_py = compute_knope_beltrami_salience_py(k_nope, q_tail=q_tail, lambda_qt=lambda_qt)
@@ -795,7 +796,7 @@ def verify_sparse_native_parity() -> Dict[str, Any]:
         # Verify apply_darksnail_block_bridge_native falls back gracefully or raises ValueError when fallback_on_bounds=False
         t_counts = torch.full((1, 1, oob_nb), 5, dtype=torch.int32)
         t_lists = torch.zeros((1, 1, oob_nb, 16), dtype=torch.int32)
-        t_sal = torch.randn((1, 1, oob_nb * 128), dtype=torch.float32)
+        t_sal = torch.randn((1, 1, oob_nb * 128), generator=torch_gen, dtype=torch.float32)
         bl_fallback = apply_darksnail_block_bridge_native(
             t_lists, t_counts, max_count=16, RB=128, S=oob_nb * 128, local_blocks=1,
             token_salience=t_sal, fallback_on_bounds=True

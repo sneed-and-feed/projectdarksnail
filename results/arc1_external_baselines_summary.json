@@ -1,0 +1,367 @@
+{
+  "schema_version": "darksnail.external_baseline_receipt.v1",
+  "benchmark_suite": "arc_agi_1_external_baselines_and_coupling_audit",
+  "git_commit": "f8386107dc00b073b85eac282434dbffda7cc1c8",
+  "timestamp_utc": "2026-12-09T17:49:01.849437+00:00",
+  "execution_tier": "cpu_local_deterministic",
+  "environment": {
+    "python_version": "3.12.13",
+    "platform": "Windows-10-10.0.19045-SP0",
+    "cpu_count": 8,
+    "numpy_version": "2.5.4",
+    "scipy_version": "1.18.1",
+    "torch_version": "2.14.1",
+    "submission_sha256": {
+      "submission_darksnail_v2.json": "98790706d04e04fc8b38f748bceb830d1ba5ae6461cfff897855dae83716c79b",
+      "submission_s1_zero_shot.json": "41e52cadc87e3dff1678f6f403594bbea24a90a075252b282331526f9138a0f5",
+      "submission_s2_adapted.json": "1d90e2bf05543ee7fbb4734da8202b1d3e2001daea6aefe95e68d7fc2ebef50f"
+    }
+  },
+  "protocol": {
+    "dataset": "fchollet/ARC-AGI (v1, data/evaluation)",
+    "evaluation_metric": "ARC Prize pass@2 (exact grid match, 2 attempts per test pair, fractional task averaging + strict all-pairs solve)",
+    "smoke_mode": false,
+    "n_tasks": 400,
+    "dataset_manifest_sha256": "e96577b25ab527351a4d185971d246c522f9ba1ec172a8b2a11327bc99a47501",
+    "zero_leakage": true
+  },
+  "results": {
+    "coupling_audit": {
+      "n_tasks_audited": 400,
+      "tasks_modified_by_darksnail_gate": 35,
+      "tasks_falling_back_to_brain_ai_s2": 365,
+      "ground_truth_verified_locally": true,
+      "darksnail_standalone_strict_solved": 23,
+      "brain_ai_s2_only_inherited_strict_solved": 15,
+      "overlap_both_solved_strict": 0,
+      "coupled_total_strict_solved": 38,
+      "darksnail_standalone_strict_task_ids": [
+        "0b17323b",
+        "195ba7dc",
+        "1c0d0a4b",
+        "31d5ba1a",
+        "34b99a2b",
+        "5783df64",
+        "5d2a5c43",
+        "60c09cac",
+        "66e6c45b",
+        "68b67ca3",
+        "6ea4a07e",
+        "84db8fc4",
+        "a59b95c0",
+        "af22c60d",
+        "bc4146bd",
+        "c7d4e6ad",
+        "ccd554ac",
+        "cd3c21df",
+        "ce039d91",
+        "d4b1c2b1",
+        "e345f17b",
+        "e57337a4",
+        "e872b94a"
+      ],
+      "brain_ai_s2_only_inherited_task_ids": [
+        "00576224",
+        "0692e18c",
+        "0c9aba6e",
+        "506d28a5",
+        "5b6cbef5",
+        "66f2d22f",
+        "903d1b4a",
+        "929ab4e9",
+        "a406ac07",
+        "a8610ef7",
+        "bbb1b8b6",
+        "be03b35f",
+        "ca8f78db",
+        "d19f7514",
+        "e133d23d"
+      ]
+    },
+    "evaluated_methods": {
+      "system1_zero_shot": {
+        "description": "Internal baseline (frozen S1 zero-shot)",
+        "source": "pinned_submission",
+        "n_tasks": 400,
+        "fractional_score": 0.5,
+        "fractional_pct": 0.125,
+        "strict_tasks_solved": 0,
+        "strict_pct": 0.0,
+        "wilson_95_ci_pct": [
+          0.01,
+          1.19
+        ],
+        "wall_time_sec": 0.0
+      },
+      "brain_ai_s2_baseline": {
+        "description": "Internal baseline (brain-ai S2 adapted)",
+        "source": "pinned_submission",
+        "n_tasks": 400,
+        "fractional_score": 16.5,
+        "fractional_pct": 4.125,
+        "strict_tasks_solved": 15,
+        "strict_pct": 3.75,
+        "wilson_95_ci_pct": [
+          2.57,
+          6.55
+        ],
+        "wall_time_sec": 0.0
+      },
+      "darksnail_v2_standalone_no_s2": {
+        "description": "DarkSnail V2 standalone TTA (input-copy fallback; ZERO brain-ai S2 coupling)",
+        "source": "pinned_submission",
+        "n_tasks": 400,
+        "fractional_score": 23.0,
+        "fractional_pct": 5.75,
+        "strict_tasks_solved": 23,
+        "strict_pct": 5.75,
+        "wilson_95_ci_pct": [
+          3.86,
+          8.48
+        ],
+        "wall_time_sec": 0.0
+      },
+      "darksnail_v2_coupled_plus_s2": {
+        "description": "DarkSnail V2 coupled with brain-ai S2 fallback (reproduces darksnail_arc_evaluation_summary.json)",
+        "source": "pinned_submission",
+        "n_tasks": 400,
+        "fractional_score": 38.0,
+        "fractional_pct": 9.5,
+        "strict_tasks_solved": 38,
+        "strict_pct": 9.5,
+        "wilson_95_ci_pct": [
+          7.0,
+          12.77
+        ],
+        "wall_time_sec": 0.0
+      },
+      "input_copy_identity": {
+        "description": "Trivial unchanged-input floor (zero pretraining)",
+        "source": "live_cpu_external_baseline",
+        "n_tasks": 400,
+        "fractional_score": 0.0,
+        "fractional_pct": 0.0,
+        "strict_tasks_solved": 0,
+        "strict_pct": 0.0,
+        "wilson_95_ci_pct": [
+          0.0,
+          0.95
+        ],
+        "wall_time_sec": 0.0204,
+        "strict_solved_tasks": []
+      },
+      "d4_dihedral_color_map": {
+        "description": "8-way D4 dihedral symmetry + exact demo color-map search (CPU)",
+        "source": "live_cpu_external_baseline",
+        "n_tasks": 400,
+        "fractional_score": 0.0,
+        "fractional_pct": 0.0,
+        "strict_tasks_solved": 0,
+        "strict_pct": 0.0,
+        "wilson_95_ci_pct": [
+          0.0,
+          0.95
+        ],
+        "wall_time_sec": 0.1944,
+        "strict_solved_tasks": []
+      },
+      "bbox_crop_and_cc_d4": {
+        "description": "Foreground/CC crop (`scipy.ndimage.label`) + D4 + color map (CPU)",
+        "source": "live_cpu_external_baseline",
+        "n_tasks": 400,
+        "fractional_score": 0.0,
+        "fractional_pct": 0.0,
+        "strict_tasks_solved": 0,
+        "strict_pct": 0.0,
+        "wilson_95_ci_pct": [
+          0.0,
+          0.95
+        ],
+        "wall_time_sec": 1.7305,
+        "strict_solved_tasks": []
+      },
+      "hodel_style_cpu_dsl": {
+        "description": "Pure-Python CPU enumerative DSL (D4, crop, scale, tile, mirror, split-bool; exact demo gate)",
+        "source": "live_cpu_external_baseline",
+        "n_tasks": 400,
+        "fractional_score": 13.0,
+        "fractional_pct": 3.25,
+        "strict_tasks_solved": 13,
+        "strict_pct": 3.25,
+        "wilson_95_ci_pct": [
+          1.91,
+          5.48
+        ],
+        "wall_time_sec": 3.8455,
+        "strict_solved_tasks": [
+          "0c9aba6e",
+          "195ba7dc",
+          "31d5ba1a",
+          "34b99a2b",
+          "506d28a5",
+          "5b6cbef5",
+          "5d2a5c43",
+          "60c09cac",
+          "66f2d22f",
+          "68b67ca3",
+          "d19f7514",
+          "e133d23d",
+          "e345f17b"
+        ]
+      }
+    },
+    "published_literature_anchors": [
+      {
+        "method": "Icecuber (Johan Sokrates Wind, 1st Kaggle 2020)",
+        "citation": "github.com/top-quarks/ARC-solution (2020)",
+        "url": "https://github.com/top-quarks/ARC-solution",
+        "category": "cpu_dsl_search",
+        "pretraining": "none (hand-crafted C++ DSL)",
+        "hardware": "CPU (C++)",
+        "public_eval_400_pct": 40.0,
+        "public_eval_notes": "129/419 test pairs (30.8%) at default repo depth; up to 160/400 (40.0%) in literature re-evals; 20.6% on Kaggle 2020 private-100 (pass@3 era)."
+      },
+      {
+        "method": "Michael Hodel arc-dsl & RE-ARC",
+        "citation": "github.com/michaelhodel/arc-dsl (2022\u20132024)",
+        "url": "https://github.com/michaelhodel/arc-dsl",
+        "category": "cpu_dsl_library",
+        "pretraining": "none (~160 pure-Python grid primitives)",
+        "hardware": "CPU (Python)",
+        "public_eval_400_pct": null,
+        "public_eval_notes": "Includes ground-truth solvers.py for the 400 training tasks only (no eval solvers); canonical pure-Python primitive set for CPU enumerative search."
+      },
+      {
+        "method": "ARGA (Abstract Reasoning with Graph Abstractions)",
+        "citation": "Xu, Khalil & Sanner, AAAI 2023 (arXiv:2210.09880)",
+        "url": "https://github.com/khalil-research/ARGA-AAAI23",
+        "category": "cpu_object_graph_search",
+        "pretraining": "none (object-graph DSL + constraint Tabu search)",
+        "hardware": "CPU (Python)",
+        "public_eval_400_pct": null,
+        "public_eval_notes": "Evaluated in AAAI-23 on a curated 160-task object-centric subset rather than full 400 public eval."
+      },
+      {
+        "method": "CompressARC (ARC-AGI Without Pretraining)",
+        "citation": "Liao & Gu, arXiv:2512.06104 (Dec 2025)",
+        "url": "https://github.com/iliao2345/CompressARC",
+        "category": "zero_pretraining_test_time_mdl",
+        "pretraining": "none (76K-param MDL optimization per puzzle)",
+        "hardware": "GPU (~20 min/task on RTX 4070)",
+        "public_eval_400_pct": 20.0,
+        "public_eval_notes": "20.0%\u201321.3% pass@2 on 400 public eval (34.75% train); closest zero-pretraining test-time optimization peer to standalone DarkSnail TTA."
+      },
+      {
+        "method": "HRM (Hierarchical Reasoning Model)",
+        "citation": "Wang et al., arXiv:2506.21734 (Jun 2025)",
+        "url": "https://arxiv.org/abs/2506.21734",
+        "category": "compact_recursive_neural",
+        "pretraining": "ARC-trained (27M params)",
+        "hardware": "GPU",
+        "public_eval_400_pct": 40.3,
+        "public_eval_notes": "Reported ~40.3%\u201341.0% on ARC-AGI-1 public evaluation split (pass@2)."
+      },
+      {
+        "method": "TRM (Tiny Recursive Model)",
+        "citation": "Jolicoeur-Martineau, arXiv:2510.04871 (Oct 2025)",
+        "url": "https://arxiv.org/abs/2510.04871",
+        "category": "compact_recursive_neural",
+        "pretraining": "ARC-trained (7M params, 2-layer recursive + 1000-aug voting)",
+        "hardware": "GPU (<$500 training budget)",
+        "public_eval_400_pct": 45.0,
+        "public_eval_notes": "45.0% paper test accuracy (ARC Prize verification checkpoint ~40.0% with 1000-sample voting)."
+      },
+      {
+        "method": "Akyurek et al. Test-Time Training (TTT)",
+        "citation": "Akyurek et al., arXiv:2411.07279 (Nov 2024)",
+        "url": "https://arxiv.org/abs/2411.07279",
+        "category": "llm_ttt",
+        "pretraining": "8B LLM + synthetic data + per-task LoRA TTT",
+        "hardware": "Multi-GPU",
+        "public_eval_400_pct": 53.0,
+        "public_eval_notes": "~53.0% on 400 public evaluation tasks (pass@2)."
+      },
+      {
+        "method": "BARC (Combining Induction and Transduction)",
+        "citation": "Li et al., ICLR 2025 (arXiv:2411.02272)",
+        "url": "https://github.com/xu3kev/BARC",
+        "category": "synthetic_induction_transduction_ensemble",
+        "pretraining": "400K synthetic ARC-Potpourri tasks (Llama-3.1-8B)",
+        "hardware": "Multi-GPU",
+        "public_eval_400_pct": 56.75,
+        "public_eval_notes": "Induction ~39%, Transduction ~38%, Ensemble 56.75% (54.4% w/ TTT) on 400 public eval (pass@2); average human baseline ~60.2%."
+      }
+    ]
+  },
+  "paired_statistics": {
+    "darksnail_v2_standalone_no_s2_vs_input_copy_identity": {
+      "gained_strict": 23,
+      "lost_strict": 0,
+      "net_strict_diff": 23,
+      "exact_two_sided_mcnemar_p": 2.384185791015625e-07
+    },
+    "darksnail_v2_standalone_no_s2_vs_d4_dihedral_color_map": {
+      "gained_strict": 23,
+      "lost_strict": 0,
+      "net_strict_diff": 23,
+      "exact_two_sided_mcnemar_p": 2.384185791015625e-07
+    },
+    "darksnail_v2_standalone_no_s2_vs_bbox_crop_and_cc_d4": {
+      "gained_strict": 23,
+      "lost_strict": 0,
+      "net_strict_diff": 23,
+      "exact_two_sided_mcnemar_p": 2.384185791015625e-07
+    },
+    "darksnail_v2_standalone_no_s2_vs_hodel_style_cpu_dsl": {
+      "gained_strict": 16,
+      "lost_strict": 6,
+      "net_strict_diff": 10,
+      "exact_two_sided_mcnemar_p": 0.052478790283203125
+    },
+    "darksnail_v2_standalone_no_s2_vs_brain_ai_s2_baseline": {
+      "gained_strict": 23,
+      "lost_strict": 15,
+      "net_strict_diff": 8,
+      "exact_two_sided_mcnemar_p": 0.2558750795433298
+    },
+    "darksnail_v2_coupled_plus_s2_vs_input_copy_identity": {
+      "gained_strict": 38,
+      "lost_strict": 0,
+      "net_strict_diff": 38,
+      "exact_two_sided_mcnemar_p": 7.275957614183426e-12
+    },
+    "darksnail_v2_coupled_plus_s2_vs_d4_dihedral_color_map": {
+      "gained_strict": 38,
+      "lost_strict": 0,
+      "net_strict_diff": 38,
+      "exact_two_sided_mcnemar_p": 7.275957614183426e-12
+    },
+    "darksnail_v2_coupled_plus_s2_vs_bbox_crop_and_cc_d4": {
+      "gained_strict": 38,
+      "lost_strict": 0,
+      "net_strict_diff": 38,
+      "exact_two_sided_mcnemar_p": 7.275957614183426e-12
+    },
+    "darksnail_v2_coupled_plus_s2_vs_hodel_style_cpu_dsl": {
+      "gained_strict": 25,
+      "lost_strict": 0,
+      "net_strict_diff": 25,
+      "exact_two_sided_mcnemar_p": 5.960464477539063e-08
+    },
+    "darksnail_v2_coupled_plus_s2_vs_brain_ai_s2_baseline": {
+      "gained_strict": 23,
+      "lost_strict": 0,
+      "net_strict_diff": 23,
+      "exact_two_sided_mcnemar_p": 2.384185791015625e-07
+    }
+  },
+  "summary": {
+    "n_tasks_evaluated": 400,
+    "ground_truth_verified_locally": true,
+    "darksnail_standalone_strict": 23,
+    "darksnail_coupled_strict": 38,
+    "best_cpu_external_baseline": "hodel_style_cpu_dsl",
+    "best_cpu_external_strict": 13,
+    "total_wall_time_sec": 6.7336
+  }
+}

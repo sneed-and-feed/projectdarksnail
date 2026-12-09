@@ -186,6 +186,10 @@ def simulate_block_bridge_transfer(
     class DummyAttn:
         def __init__(self, sal_tensor: torch.Tensor):
             self._darksnail_token_salience = sal_tensor
+            self._dynamic_bridge_blocks_delta = 0
+            self._cached_k_blk_nope = None
+            self.layer_idx = 5
+            self.patched_layer_idx = 0
             self.config = SimpleNamespace(surgical_darksnail_bridge_blocks=bridge_k)
 
     dummy = DummyAttn(salience)

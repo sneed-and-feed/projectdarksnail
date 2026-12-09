@@ -238,6 +238,19 @@ def test_dec2026_notebook_sections_and_required_features() -> None:
         "symbolic_offline",
         "multimodal",
         "darksnail_dec2026_bundle_",
+        "RUN_FROZEN_KV_TRACE_CAPTURE",
+        "KV_TRACE_LAYERS",
+        "KV_TRACE_NIAH_DEPTHS",
+        "KV_TRACE_NIAH_LEN",
+        "KV_TRACE_NUM_QASPER",
+        "KV_TRACE_QASPER_MAX_CTX",
+        "RUN_LIVE_KV_TRACE_EXTERNAL_BASELINES",
+        "KV_TRACE_OUTPUT_DIR",
+        "CELL 2.4:",
+        "capture_gemma4_live_traces",
+        "sparse_attention_external_baselines_gemma4_live.json",
+        "darksnail_dec2026_kv_traces_",
+        "frozen_kv_trace_safetensors",
     ]
     for marker in required_markers:
         assert marker in full_text, f"Missing required feature marker {marker!r} in {NB_DEC2026.name}"
@@ -262,6 +275,8 @@ def test_dec2026_notebook_api_call_kwargs_match_live_signatures() -> None:
         evaluate_qasper_comparison,
         set_long_context_condition,
     )
+    from scripts.benchmark_sparse_attention_baselines import run_benchmark
+    from scripts.capture_gemma4_kv_trace import capture_gemma4_live_traces
     from scripts.evaluate_darksnail_arc3 import evaluate_condition
     from ultrametric.block_sparse_kernel import (
         block_sparse_gemma4_prefill,
@@ -278,6 +293,8 @@ def test_dec2026_notebook_api_call_kwargs_match_live_signatures() -> None:
         "block_sparse_gemma4_prefill": block_sparse_gemma4_prefill,
         "span_shielded_gemma4_decode": span_shielded_gemma4_decode,
         "evaluate_condition": evaluate_condition,
+        "capture_gemma4_live_traces": capture_gemma4_live_traces,
+        "run_benchmark": run_benchmark,
         "build_measured_guessed_briefing": build_measured_guessed_briefing,
         "render_annotated_blueprint": render_annotated_blueprint,
         "StiefelCallosalAligner": StiefelCallosalAligner,
@@ -316,3 +333,33 @@ def test_dec2026_notebook_api_call_kwargs_match_live_signatures() -> None:
         f"Expected all key APIs to be exercised in {NB_DEC2026.name}; missing: "
         f"{sorted(set(api_map.keys()) - verified_calls)}"
     )
+
+
+def test_dec2026_notebook_cell24_kv_trace_integration_contract() -> None:
+    """Verify Cell 2.4 in-process Frozen-KV-Trace capture placement, no-reload reuse, and Cell 4.1 packaging."""
+    nb = _load_nb(NB_DEC2026)
+    cells = nb["cells"]
+    idx_23 = next(i for i, c in enumerate(cells) if "CELL 2.3:" in "".join(c.get("source", [])))
+    idx_24 = next(i for i, c in enumerate(cells) if "CELL 2.4:" in "".join(c.get("source", [])))
+    idx_sec3 = next(i for i, c in enumerate(cells) if "## Section 3" in "".join(c.get("source", [])))
+    idx_41 = next(i for i, c in enumerate(cells) if "CELL 4.1:" in "".join(c.get("source", [])))
+
+    assert idx_23 < idx_24 < idx_sec3 < idx_41, (
+        f"Expected Cell 2.4 between Cell 2.3 and Section 3 (got 2.3={idx_23}, 2.4={idx_24}, sec3={idx_sec3}, 4.1={idx_41})"
+    )
+
+    c24 = "".join(cells[idx_24]["source"])
+    assert "from_pretrained" not in c24, "Cell 2.4 must reuse already-loaded lh_model without reloading 62 GB weights!"
+    assert "lh_model" in c24 and "tokenizer" in c24
+    assert "RUN_FROZEN_KV_TRACE_CAPTURE" in c24
+    assert "RUN_LIVE_KV_TRACE_EXTERNAL_BASELINES" in c24
+    assert "capture_gemma4_live_traces(" in c24
+    assert "run_benchmark(" in c24
+    assert "DRIVE_OUTPUT_DIR" in c24 and "ENABLE_DRIVE_BACKUP" in c24
+
+    c41 = "".join(cells[idx_41]["source"])
+    assert "LIVE_KV_TRACE_BASELINES_PATH" in c41
+    assert "KV_TRACE_OUTPUT_DIR" in c41
+    assert "PACKAGE_KV_TRACE_SAFETENSORS_ZIP" in c41
+    assert "frozen_kv_trace_safetensors" in c41
+
