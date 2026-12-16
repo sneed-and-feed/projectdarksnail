@@ -501,9 +501,12 @@ class WagnerAnswerabilityProbe:
         chosen_t = t_emp if (rec_conf < 0.50 and (rec_emp - rec_conf) >= 0.25) else t_conf
 
         # High-dim small-N fallback (e.g. d=5376, n=48): when noisy OOF rejects every
-        # positive-recall threshold (`rec_emp == 0.0`), calibrate from `probs_in` subject
-        # to `fa_in <= alpha` so a well-separated probe does not collapse to `0.5 * vals[0]`.
-        if rec_conf <= 0.0 and rec_emp <= 0.0:
+        # positive-recall threshold (`rec_emp == 0.0`) or collapses `chosen_t < 0.01` with
+        # zero in-sample unanswerable capture, calibrate from `probs_in` subject to `fa_in <= alpha`.
+        oof_collapsed = (rec_conf <= 0.0 and rec_emp <= 0.0) or (
+            chosen_t < 0.01 and int(((probs_in < chosen_t) & neg_mask).sum().item()) == 0
+        )
+        if oof_collapsed:
             best_in_t = chosen_t
             best_in_score = -1e9
             for t in cands:
@@ -534,12 +537,12 @@ class WagnerAnswerabilityProbe:
             for v in (probs_cal[pos_mask].tolist() + probs_in[pos_mask].tolist())
             if float(v) >= chosen_t
         ]
-        if cap_neg and kept_pos:
+        if not oof_collapsed and cap_neg and kept_pos:
             u_max = max(cap_neg)
             a_min = min(kept_pos)
             if u_max < a_min:
                 chosen_t = 0.55 * u_max + 0.45 * a_min
-        elif rec_conf <= 0.0 and rec_emp <= 0.0:
+        elif oof_collapsed:
             cap_neg_in = [float(v) for v in probs_in[neg_mask].tolist() if float(v) < chosen_t]
             kept_pos_in = [float(v) for v in probs_in[pos_mask].tolist() if float(v) >= chosen_t]
             if cap_neg_in and kept_pos_in:

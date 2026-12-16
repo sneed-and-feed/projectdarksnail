@@ -3269,7 +3269,9 @@ class SurgicalGemma4Attention(nn.Module):
                     setattr(self.config, _k, _v)
 
         batch_size, seq_len, _ = hidden_states.size()
-        past_key_value = kwargs.get("past_key_value", past_key_values)
+        past_key_value = kwargs.get("cache", None)
+        if past_key_value is None:
+            past_key_value = kwargs.get("past_key_value", past_key_values)
         shared_kv_states = kwargs.get("shared_kv_states", None)
         position_ids = kwargs.get("position_ids", None)
 
@@ -3392,10 +3394,19 @@ class SurgicalGemma4Attention(nn.Module):
         else:
             if past_key_value is not None:
                 if hasattr(past_key_value, "update"):
+                    cache_kwargs = {}
+                    if kwargs.get("cache_position") is not None:
+                        cache_kwargs["cache_position"] = kwargs["cache_position"]
                     try:
-                        k, v = past_key_value.update(k, v, self.layer_idx)
+                        if cache_kwargs:
+                            k, v = past_key_value.update(k, v, self.layer_idx, cache_kwargs)
+                        else:
+                            k, v = past_key_value.update(k, v, self.layer_idx)
                     except TypeError:
-                        k, v = past_key_value.update(k, v, self.layer_idx, {})
+                        try:
+                            k, v = past_key_value.update(k, v, self.layer_idx)
+                        except TypeError:
+                            k, v = past_key_value.update(k, v, self.layer_idx, {})
                 elif isinstance(past_key_value, tuple):
                     k = torch.cat([past_key_value[0], k], dim=-2)
                     v = torch.cat([past_key_value[1], v], dim=-2)
