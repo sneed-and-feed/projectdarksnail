@@ -1878,27 +1878,38 @@ class SurgicalGemma4Attention(nn.Module):
         self.store_full_length_kv = False
         self.is_causal = True
 
-        self.embed_dim = int(getattr(config, "hidden_size", 5376))
+        def _cfg_get(attr_name: str, default_val: Any = None) -> Any:
+            try:
+                val = getattr(config, attr_name, default_val)
+                return default_val if val is None else val
+            except Exception:
+                return default_val
+
+        self.embed_dim = int(_cfg_get("hidden_size", 5376))
         self.num_heads = int(
             num_heads_override
             if num_heads_override is not None
-            else getattr(config, "num_attention_heads", 32)
+            else _cfg_get("num_attention_heads", 32)
         )
-        self.head_dim = int(
-            head_dim_override
-            if head_dim_override is not None
-            else getattr(config, "global_head_dim", getattr(config, "head_dim", 512))
-        )
-        self.num_key_value_heads = int(
-            num_kv_heads_override
-            if num_kv_heads_override is not None
-            else getattr(config, "num_global_key_value_heads", getattr(config, "num_key_value_heads", 4))
-        )
+        if head_dim_override is not None:
+            self.head_dim = int(head_dim_override)
+        else:
+            hd_cfg = _cfg_get("global_head_dim", None)
+            if hd_cfg is None:
+                hd_cfg = _cfg_get("head_dim", 512)
+            self.head_dim = int(hd_cfg)
+        if num_kv_heads_override is not None:
+            self.num_key_value_heads = int(num_kv_heads_override)
+        else:
+            kv_cfg = _cfg_get("num_global_key_value_heads", None)
+            if kv_cfg is None:
+                kv_cfg = _cfg_get("num_key_value_heads", 4)
+            self.num_key_value_heads = int(kv_cfg)
         self.num_key_value_groups = max(1, self.num_heads // max(1, self.num_key_value_heads))
 
-        self.k_eq_v = bool(getattr(config, "attention_k_eq_v", True))
-        self.scale = float(getattr(config, "surgical_attn_scale", 1.0))
-        self.p_rope_ratio = float(getattr(config, "partial_rotary_factor", 0.25))
+        self.k_eq_v = bool(_cfg_get("attention_k_eq_v", True))
+        self.scale = float(_cfg_get("surgical_attn_scale", 1.0))
+        self.p_rope_ratio = float(_cfg_get("partial_rotary_factor", 0.25))
         self.prope_layout = prope_layout
         self.prope_nope_routing = bool(prope_nope_routing)
 

@@ -500,6 +500,29 @@ class WagnerAnswerabilityProbe:
         t_emp, _, rec_emp = _sweep(use_conformal_margin=False)
         chosen_t = t_emp if (rec_conf < 0.50 and (rec_emp - rec_conf) >= 0.25) else t_conf
 
+        # High-dim small-N fallback (e.g. d=5376, n=48): when noisy OOF rejects every
+        # positive-recall threshold (`rec_emp == 0.0`), calibrate from `probs_in` subject
+        # to `fa_in <= alpha` so a well-separated probe does not collapse to `0.5 * vals[0]`.
+        if rec_conf <= 0.0 and rec_emp <= 0.0:
+            best_in_t = chosen_t
+            best_in_score = -1e9
+            for t in cands:
+                fp_in = int(((probs_in < t) & pos_mask).sum().item())
+                fa_in = fp_in / float(n_pos)
+                if fa_in > alpha + 1e-12:
+                    continue
+                tp_in = int(((probs_in < t) & neg_mask).sum().item())
+                fn_in = n_neg - tp_in
+                rec_in = tp_in / float(n_neg)
+                denom_f1 = 2 * tp_in + fp_in + fn_in
+                f1_in = (2.0 * tp_in / float(denom_f1)) if denom_f1 > 0 else 0.0
+                youden_in = rec_in - fa_in
+                score_in = 0.5 * f1_in + 0.5 * youden_in
+                if score_in > best_in_score + 1e-12:
+                    best_in_score = score_in
+                    best_in_t = t
+            chosen_t = best_in_t
+
         # Center inside the maximal class-separating margin `(u_max, a_min)` preserving `(TP, FP)`
         cap_neg = [
             float(v)
@@ -516,6 +539,14 @@ class WagnerAnswerabilityProbe:
             a_min = min(kept_pos)
             if u_max < a_min:
                 chosen_t = 0.55 * u_max + 0.45 * a_min
+        elif rec_conf <= 0.0 and rec_emp <= 0.0:
+            cap_neg_in = [float(v) for v in probs_in[neg_mask].tolist() if float(v) < chosen_t]
+            kept_pos_in = [float(v) for v in probs_in[pos_mask].tolist() if float(v) >= chosen_t]
+            if cap_neg_in and kept_pos_in:
+                u_max = max(cap_neg_in)
+                a_min = min(kept_pos_in)
+                if u_max < a_min:
+                    chosen_t = 0.55 * u_max + 0.45 * a_min
         return float(max(1e-6, min(1.0 - 1e-6, chosen_t)))
 
     def fit(

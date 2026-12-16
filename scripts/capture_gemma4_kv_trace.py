@@ -204,20 +204,37 @@ class NonInvasiveGemma4GlobalTraceHook:
             self._handle = None
 
     @staticmethod
-    def _infer_head_counts(attn: nn.Module, head_dim: int) -> Tuple[int, int]:
-        cfg = getattr(attn, "config", None)
-        h_q = int(getattr(attn, "num_heads", getattr(cfg, "num_attention_heads", 32)))
-        h_kv = int(
-            getattr(
-                attn,
-                "num_key_value_heads",
-                getattr(cfg, "num_global_key_value_heads", getattr(cfg, "num_key_value_heads", 4)),
-            )
-        )
+    def _safe_attr(obj: Any, name: str, default: Any = None) -> Any:
+        if obj is None:
+            return default
+        try:
+            val = getattr(obj, name, default)
+            return default if val is None else val
+        except Exception:
+            return default
+
+    @classmethod
+    def _infer_head_counts(cls, attn: nn.Module, head_dim: int) -> Tuple[int, int]:
+        h_q: Optional[int] = None
+        h_kv: Optional[int] = None
         if hasattr(attn, "q_proj") and hasattr(attn.q_proj, "out_features"):
-            h_q = int(attn.q_proj.out_features) // head_dim
+            h_q = int(attn.q_proj.out_features) // max(1, head_dim)
         if hasattr(attn, "k_proj") and hasattr(attn.k_proj, "out_features"):
-            h_kv = int(attn.k_proj.out_features) // head_dim
+            h_kv = int(attn.k_proj.out_features) // max(1, head_dim)
+
+        cfg = getattr(attn, "config", None)
+        if h_q is None:
+            val_q = cls._safe_attr(attn, "num_heads", None)
+            if val_q is None:
+                val_q = cls._safe_attr(cfg, "num_attention_heads", 32)
+            h_q = int(val_q)
+        if h_kv is None:
+            val_kv = cls._safe_attr(attn, "num_key_value_heads", None)
+            if val_kv is None:
+                val_kv = cls._safe_attr(cfg, "num_global_key_value_heads", None)
+            if val_kv is None:
+                val_kv = cls._safe_attr(cfg, "num_key_value_heads", 4)
+            h_kv = int(val_kv)
         return h_q, h_kv
 
     @staticmethod
@@ -371,20 +388,24 @@ def _resolve_model_device(model: nn.Module) -> torch.device:
 
 
 def _infer_model_attention_params(model: nn.Module, model_id: str) -> Tuple[float, float, float, bool]:
+    _safe = NonInvasiveGemma4GlobalTraceHook._safe_attr
     cfg = getattr(model, "config", None)
     text_cfg = getattr(cfg, "text_config", cfg) if cfg is not None else None
-    mtype = str(getattr(text_cfg, "model_type", "")).lower()
-    k_eq_v = bool(getattr(text_cfg, "attention_k_eq_v", "gemma-4" in model_id.lower()))
+    mtype = str(_safe(text_cfg, "model_type", "")).lower()
+    k_eq_v = bool(_safe(text_cfg, "attention_k_eq_v", "gemma-4" in model_id.lower()))
     if mtype == "gemma4_text" or k_eq_v:
         sm_scale = 1.0
     else:
-        q_scalar = getattr(text_cfg, "query_pre_attn_scalar", None)
-        hd = int(getattr(text_cfg, "global_head_dim", getattr(text_cfg, "head_dim", 128)))
+        q_scalar = _safe(text_cfg, "query_pre_attn_scalar", None)
+        hd_val = _safe(text_cfg, "global_head_dim", None)
+        if hd_val is None:
+            hd_val = _safe(text_cfg, "head_dim", 128)
+        hd = int(hd_val)
         sm_scale = float(q_scalar) ** -0.5 if q_scalar is not None and float(q_scalar) > 1.0 else (1.0 / (hd ** 0.5))
     p_rope = float(
-        getattr(text_cfg, "partial_rotary_factor", 0.25 if ("gemma-4" in model_id.lower() or k_eq_v) else 1.0)
+        _safe(text_cfg, "partial_rotary_factor", 0.25 if ("gemma-4" in model_id.lower() or k_eq_v) else 1.0)
     )
-    rope_theta = float(getattr(text_cfg, "rope_theta", GEMMA4_31B_SPEC.rope_theta_global))
+    rope_theta = float(_safe(text_cfg, "rope_theta", GEMMA4_31B_SPEC.rope_theta_global))
     return sm_scale, p_rope, rope_theta, k_eq_v
 
 
