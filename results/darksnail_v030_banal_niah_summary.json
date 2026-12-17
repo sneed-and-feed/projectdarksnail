@@ -7,6 +7,8 @@
   "attention_backend": "block_sparse",
   "router_calibration": {
     "sidecar_path": "checkpoints/router_sidecars/gemma4_31b_router_v5_dec2026.safetensors",
+    "sidecar_sha256": "a2dd88bf8e69ef7ba9ba65a2b1a1b72fef4e0465e43bd6af8e37e1be7f2fda25",
+    "sidecar_size_bytes": 30527048,
     "sidecar_size_mb": 30.0,
     "v020_v4_sidecar_size_mb": 82.0,
     "compression_ratio_vs_v4": 2.73,

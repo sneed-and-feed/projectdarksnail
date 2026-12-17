@@ -1,0 +1,609 @@
+"""
+Iteration-4 Unit & Integration Tests for Zero-Regression `retrodiction_compiler` System-2 Policy.
+
+Verifies:
+  1. Backward compatibility with `prior_injection` policy & `evaluate_darksnail_arc3.py` `--system2-policy` CLI.
+  2. Zero False-Perturbation Guarantee: noisy/hallucinated VLM logits, false DSL rules, and vacuous
+     tautologies produce exact `action_priors == {}` and zero state/subgoal/precision perturbation.
+  3. Expanded Fixed-DSL (`@fluent`, `@latch_guard`, `@hazard_zone`, `@operator_delta`, `@subgoal_match`)
+     strict 100.0% non-vacuous retrodiction (`support_count >= 1`) and targeted action guidance.
+  4. Empirical `game_over` (state-matched & 5x5 patch-matched) and 2-cycle oscillation vetoes.
+  5. Single-forward-pass (`out_blank` skipped, `forward_calls == 1`) + `max_new_tokens == 48` +
+     early post-DSL stopping criteria (`~2x` VLM call latency reduction).
+
+100% synthetic domain-general CPU tests with zero external environment files or game-specific constants.
+"""
+
+from __future__ import annotations
+
+import importlib.util
+from pathlib import Path
+import re
+from types import SimpleNamespace
+from typing import Any, Dict, List, Optional, Tuple
+
+import numpy as np
+from PIL import Image
+import pytest
+import torch
+import torch.nn as nn
+
+from darksnail.arc3_system2 import (
+    VALID_SYSTEM2_POLICIES,
+    Arc3System2Bridge,
+    ObservedTransition,
+    System2DeliberationResult,
+    _build_dsl_stopping_criteria,
+    _has_closed_dsl_block_for_early_stop,
+    _truncate_after_dsl_block,
+    compile_retrodiction_guidance,
+    parse_dsl_hypotheses,
+    verify_hypothesis_retrodiction,
+    verify_rules_batch,
+)
+
+
+# ---------------------------------------------------------------------------
+# Lightweight Synthetic Multimodal Stubs
+# ---------------------------------------------------------------------------
+
+
+class _SyntheticTokenizer:
+    _TOK_RE = re.compile(r"\[[A-Za-z0-9_]+\]|[A-Za-z0-9_]+|[^\sA-Za-z0-9_]|\n")
+
+    def __init__(self) -> None:
+        self._vocab: Dict[str, int] = {str(i): 10 + i for i in range(10)}
+        self._id_to_tok: Dict[int, str] = {v: k for k, v in self._vocab.items()}
+        self._next_id = 32
+        self.pad_token_id = 0
+        self.eos_token_id = 1
+
+    def _intern(self, tok: str) -> int:
+        if tok not in self._vocab:
+            self._vocab[tok] = self._next_id
+            self._id_to_tok[self._next_id] = tok
+            self._next_id += 1
+        return self._vocab[tok]
+
+    def encode(self, text: str, add_special_tokens: bool = False) -> List[int]:
+        ids = [self._intern(m.group(0)) for m in self._TOK_RE.finditer(text)]
+        return ([2] + ids) if add_special_tokens else ids
+
+    def decode(self, ids: Any, skip_special_tokens: bool = True) -> str:
+        if hasattr(ids, "tolist"):
+            ids = ids.tolist()
+        pieces: List[str] = []
+        for raw_i in ids:
+            tid = int(raw_i)
+            if skip_special_tokens and tid in (0, 1, 2):
+                continue
+            pieces.append(self._id_to_tok.get(tid, ""))
+        # Reconstruct compactly without inserting spaces inside `@rule(...)`
+        out = "".join(
+            (p if p in ("\n", "(", ")", ",", "=", "@") else p + " ") for p in pieces
+        )
+        return out.replace("@ ", "@").replace("( ", "(").replace("= ", "=")
+
+    def __call__(
+        self,
+        text: str,
+        return_tensors: Optional[str] = None,
+        return_offsets_mapping: bool = False,
+        add_special_tokens: bool = True,
+    ) -> Dict[str, Any]:
+        ids: List[int] = [2] if add_special_tokens else []
+        offsets: List[Tuple[int, int]] = [(0, 0)] if add_special_tokens else []
+        for m in self._TOK_RE.finditer(text):
+            if m.group(0) == "\n":
+                continue
+            ids.append(self._intern(m.group(0)))
+            offsets.append((m.start(), m.end()))
+        out: Dict[str, Any] = {
+            "input_ids": torch.tensor([ids], dtype=torch.long) if return_tensors == "pt" else ids
+        }
+        if return_offsets_mapping:
+            out["offset_mapping"] = [offsets]
+        return out
+
+
+class _SyntheticMultimodalProcessor:
+    def __init__(self, tokenizer: _SyntheticTokenizer) -> None:
+        self.tokenizer = tokenizer
+        self.calls = 0
+
+    def __call__(
+        self,
+        text: str,
+        images: Optional[Image.Image] = None,
+        return_tensors: str = "pt",
+    ) -> Dict[str, Any]:
+        self.calls += 1
+        enc = self.tokenizer(text, return_tensors=return_tensors)
+        if images is not None:
+            arr = np.asarray(images.convert("RGB"), dtype=np.float32) / 255.0
+            enc["pixel_values"] = torch.from_numpy(arr).permute(2, 0, 1).unsqueeze(0)
+        return enc
+
+
+class _NoisyVLMStub(nn.Module):
+    """
+    Synthetic VLM stub with extreme skewed next-token digit logits, noisy hidden states,
+    and configurable generated DSL text + call telemetry.
+    """
+
+    def __init__(
+        self,
+        generated_text: str = "",
+        skew_digit: int = 1,
+        hidden_dim: int = 64,
+        vocab_size: int = 256,
+    ) -> None:
+        super().__init__()
+        self.generated_text = generated_text
+        self.skew_digit = skew_digit
+        self.hidden_dim = hidden_dim
+        self.vocab_size = vocab_size
+        self.anchor = nn.Parameter(torch.zeros(1))
+        self.forward_calls = 0
+        self.generate_calls = 0
+        self.last_generate_kwargs: Dict[str, Any] = {}
+
+    def forward(
+        self,
+        input_ids: torch.Tensor,
+        pixel_values: Optional[torch.Tensor] = None,
+        output_hidden_states: bool = True,
+        **kwargs: Any,
+    ) -> SimpleNamespace:
+        self.forward_calls += 1
+        bsz, t_seq = input_ids.shape
+        gen = torch.Generator(device="cpu").manual_seed(101 + self.forward_calls)
+        h = torch.randn(bsz, t_seq, self.hidden_dim, generator=gen) * 3.5
+        hs = tuple(h * (1.0 + 0.1 * i) for i in range(5)) if output_hidden_states else None
+        logits = torch.full((bsz, t_seq, self.vocab_size), -5.0, dtype=torch.float32)
+        # Inject extreme hallucinated confidence (+25 logit) on `skew_digit`
+        logits[:, -1, 10 + self.skew_digit] = 25.0
+        return SimpleNamespace(logits=logits, hidden_states=hs)
+
+    def generate(self, **kwargs: Any) -> str:
+        self.generate_calls += 1
+        self.last_generate_kwargs = dict(kwargs)
+        return self.generated_text
+
+
+def _build_synthetic_frames(seed: int = 7) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Creates three deterministic 64x64 synthetic boards with conserved & moving sprites."""
+    rng = np.random.RandomState(seed)
+    h, w = 64, 64
+    f0 = np.zeros((h, w), dtype=np.int32)
+    c_actor, c_beacon, c_anomaly = 2, 5, 7
+    r_a, c_a = int(rng.randint(12, 20)), int(rng.randint(12, 20))
+    # Actor sprite (2x2) shifts +2 along x on each step; beacon stays conserved; anomaly shrinks
+    f0[r_a : r_a + 2, c_a : c_a + 2] = c_actor
+    f0[36:40, 36:40] = c_beacon
+    f0[48:52, 10:14] = c_anomaly
+
+    f1 = f0.copy()
+    f1[r_a : r_a + 2, c_a : c_a + 2] = 0
+    f1[r_a : r_a + 2, c_a + 2 : c_a + 4] = c_actor
+    f1[48:50, 10:12] = 0  # Anomaly shrinks by 4 pixels
+
+    f2 = f1.copy()
+    f2[r_a : r_a + 2, c_a + 2 : c_a + 4] = 0
+    f2[r_a : r_a + 2, c_a + 4 : c_a + 6] = c_actor
+    f2[48:50, 12:14] = 0  # Anomaly shrinks by 4 pixels again
+    return f0, f1, f2
+
+
+def _load_eval_cli_module():
+    script_path = Path(__file__).resolve().parents[1] / "scripts" / "evaluate_darksnail_arc3.py"
+    spec = importlib.util.spec_from_file_location("eval_darksnail_arc3_r4_cli", script_path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+# ---------------------------------------------------------------------------
+# 1. Policy Configuration, Validation & CLI Default (`retrodiction_compiler`)
+# ---------------------------------------------------------------------------
+
+
+def test_system2_policy_flags_and_cli_defaults():
+    assert VALID_SYSTEM2_POLICIES == ("retrodiction_compiler", "prior_injection")
+
+    # Low-level class default preserves legacy test compatibility (`prior_injection`, 96 tokens)
+    b_legacy = Arc3System2Bridge()
+    assert b_legacy.system2_policy == "prior_injection"
+    assert b_legacy.max_new_tokens == 96
+
+    # Explicit `retrodiction_compiler` tightens default `max_new_tokens` to 48
+    b_retro = Arc3System2Bridge(system2_policy="retrodiction_compiler")
+    assert b_retro.system2_policy == "retrodiction_compiler"
+    assert b_retro.max_new_tokens == 48
+
+    # `enable_prior_injection` alias maps cleanly in both directions
+    b_alias_off = Arc3System2Bridge(enable_prior_injection=False)
+    assert b_alias_off.system2_policy == "retrodiction_compiler"
+    assert b_alias_off.max_new_tokens == 48
+
+    b_alias_on = Arc3System2Bridge(
+        system2_policy="retrodiction_compiler", enable_prior_injection=True
+    )
+    assert b_alias_on.system2_policy == "prior_injection"
+
+    with pytest.raises(ValueError, match="system2_policy"):
+        Arc3System2Bridge(system2_policy="invalid_policy_name")
+
+    # CLI `--system2-policy` defaults to `retrodiction_compiler`
+    mod = _load_eval_cli_module()
+    parser = mod.build_arg_parser()
+    args_default = parser.parse_args([])
+    assert args_default.system2_policy == "retrodiction_compiler"
+
+    args_prior = parser.parse_args(["--system2-policy", "prior_injection"])
+    assert args_prior.system2_policy == "prior_injection"
+
+
+# ---------------------------------------------------------------------------
+# 2. Zero False-Perturbation Guarantee (`action_priors == {}` on Noise/False/Vacuous DSL)
+# ---------------------------------------------------------------------------
+
+
+def test_retrodiction_compiler_zero_perturbation_on_noisy_logits_and_false_or_vacuous_dsl():
+    f0, f1, f2 = _build_synthetic_frames(seed=11)
+    transitions = [
+        ObservedTransition("s0", 4, "s1", prev_frame=f0, next_frame=f1),
+        ObservedTransition("s1", 4, "s2", prev_frame=f1, next_frame=f2),
+    ]
+
+    # Emit a adversarial mix of false claims AND vacuous tautologies:
+    #   - False conservation on changing color 7
+    #   - Vacuous conservation on absent color 13 (0 pixels in every frame)
+    #   - Vacuous count inequality `color=5, op=ge, value=0`
+    #   - Vacuous latch guard `op=ge, value=0`
+    #   - False operator_delta (wrong dx=-2 instead of +2)
+    #   - Vacuous operator_delta (`min_delta_pixels=0`)
+    #   - False hazard_zone on safe transition
+    #   - False subgoal_match (`op=delta_pos` when color 7 strictly decreased)
+    #   - Untouched static-corner `@subgoal` (vacuous spatial support = 0)
+    adversarial_dsl = "\n".join(
+        [
+            "@fluent(color=7, op=conserved)",
+            "@fluent(color=13, op=conserved)",
+            "@fluent(color=5, op=ge, value=0)",
+            "@latch_guard(action=4, require_color=5, op=ge, value=0, effect=change)",
+            "@operator_delta(action=4, dy=0, dx=-2, color=2)",
+            "@operator_delta(action=4, min_delta_pixels=0)",
+            "@hazard_zone(y0=0, x0=0, y1=63, x1=63, action=4)",
+            "@subgoal_match(archetype=3, color=7, op=delta_pos, action=4, weight=2.0)",
+            "@subgoal(x=61, y=61, color=0, weight=2.5)",
+        ]
+    )
+
+    tok = _SyntheticTokenizer()
+    proc = _SyntheticMultimodalProcessor(tok)
+    stub = _NoisyVLMStub(generated_text=adversarial_dsl, skew_digit=1)
+    bridge = Arc3System2Bridge(
+        lh_model=stub,
+        tokenizer=tok,
+        processor=proc,
+        hook_layer=2,
+        d_callosal=64,
+        stiefel_rank=4,
+        enable_vision_ablation=True,
+        enable_dsl_generation=True,
+        system2_mode="multimodal",
+        system2_policy="retrodiction_compiler",
+    )
+
+    cands = [
+        (0.9, 1, None),
+        (0.8, 2, None),
+        (0.7, 4, None),
+        (0.6, (6, 37, 37), {"kind": "cc"}),
+    ]
+    z_H = torch.randn(1, 16, 64, dtype=torch.float32)
+    res = bridge.deliberate(
+        grid_64x64=f2,
+        candidate_actions=cands,
+        state_summary={"level": 0, "step": 8, "state_hash": "s2"},
+        recent_transitions=transitions,
+        z_H_super=z_H.clone(),
+        wake_reason="progress_stall(steps=12)",
+    )
+
+    assert isinstance(res, System2DeliberationResult)
+    assert res.called is True
+    assert res.system2_policy == "retrodiction_compiler"
+    assert res.verified_rules == []
+    assert len(res.rejected_rules) == 9
+
+    # Exact Zero False-Perturbation Guarantee:
+    assert res.action_priors == {}
+    assert res.verified_action_vetoes == {}
+    assert res.verified_action_bonuses == {}
+    assert res.subgoal_weights_verified is False
+    assert np.allclose(res.subgoal_weights, np.full(5, 0.2, dtype=np.float32))
+    assert res.spatial_map_verified is False
+    assert np.allclose(res.spatial_precision_map, np.ones((64, 64), dtype=np.float32))
+    assert res.pathway_a_injected is False
+    assert res.z_H_modulated is not None and torch.equal(res.z_H_modulated, z_H)
+
+    # Even if a passive state fluent (`color=5` conserved) IS 100%-verified, it must NOT
+    # fabricate action priors on unrelated actions:
+    stub_passive = _NoisyVLMStub(generated_text="@fluent(color=5, op=conserved)", skew_digit=0)
+    bridge_passive = Arc3System2Bridge(
+        lh_model=stub_passive,
+        tokenizer=tok,
+        processor=proc,
+        hook_layer=2,
+        d_callosal=64,
+        stiefel_rank=4,
+        system2_mode="multimodal",
+        system2_policy="retrodiction_compiler",
+    )
+    res_passive = bridge_passive.deliberate(
+        grid_64x64=f2,
+        candidate_actions=cands,
+        state_summary={"state_hash": "s2"},
+        recent_transitions=transitions,
+    )
+    assert len(res_passive.verified_rules) == 1
+    assert res_passive.verified_rules[0].kind == "fluent"
+    assert res_passive.verified_rules[0].support_count == 2
+    assert res_passive.action_priors == {}
+
+
+# ---------------------------------------------------------------------------
+# 3. 100%-Consistent Non-Vacuous Expanded DSL Acceptance & Counterexample Gate
+# ---------------------------------------------------------------------------
+
+
+def test_expanded_dsl_100pct_retrodiction_and_targeted_action_guidance():
+    f0, f1, f2 = _build_synthetic_frames(seed=19)
+    # Locate actor sprite in f2 so we can test verified directional progress toward a target
+    r_actor, c_actor = np.nonzero(f2 == 2)
+    target_x = int(round(float(c_actor.mean()))) + 6
+    target_y = int(round(float(r_actor.mean())))
+
+    # Create a lethal click transition at `(28, 28)` and a blocked action=3 transition
+    f_dead = f2.copy()
+    transitions = [
+        ObservedTransition("s0", 4, "s1", prev_frame=f0, next_frame=f1),
+        ObservedTransition("s1", 4, "s2", prev_frame=f1, next_frame=f2),
+        ObservedTransition("s2", 3, "s2", prev_frame=f2, next_frame=f2),
+        ObservedTransition(
+            "s2",
+            (6, 28, 28),
+            "s0",
+            prev_frame=f2,
+            next_frame=f_dead,
+            outcome_tag="game_over",
+            reset_occurred=True,
+        ),
+    ]
+
+    valid_dsl = "\n".join(
+        [
+            "@fluent(color=5, op=conserved)",
+            "@operator_delta(action=4, dy=0, dx=2, color=2)",
+            "@latch_guard(action=3, require_color=5, op=gt, value=0, effect=noop)",
+            "@hazard_zone(x=28, y=28, radius=1)",
+            "@subgoal_match(archetype=3, color=7, op=delta_neg, action=4, weight=1.5)",
+        ]
+    )
+
+    parsed = parse_dsl_hypotheses(valid_dsl)
+    assert [r.kind for r in parsed] == [
+        "fluent",
+        "operator_delta",
+        "latch_guard",
+        "hazard_zone",
+        "subgoal_match",
+    ]
+
+    verified, rejected = verify_rules_batch(parsed, transitions, strict_retrodiction=True)
+    assert len(verified) == 5
+    assert rejected == []
+    assert all(r.support_count >= 1 and r.retrodiction_accuracy == 1.0 for r in verified)
+
+    tok = _SyntheticTokenizer()
+    proc = _SyntheticMultimodalProcessor(tok)
+    stub = _NoisyVLMStub(generated_text=valid_dsl, skew_digit=0)
+    bridge = Arc3System2Bridge(
+        lh_model=stub,
+        tokenizer=tok,
+        processor=proc,
+        hook_layer=2,
+        d_callosal=64,
+        stiefel_rank=4,
+        system2_mode="multimodal",
+        system2_policy="retrodiction_compiler",
+    )
+
+    cands = [
+        (0.9, 1, None),            # Unverified action -> must NOT be perturbed!
+        (0.8, 3, None),            # Verified noop latch + empirical self-loop -> vetoed!
+        (0.7, 4, None),            # Verified operator_delta + subgoal_match -> positive bonus!
+        (0.6, (6, 28, 28), None),  # Verified hazard_zone -> vetoed!
+        (0.5, (6, target_x, target_y), None),  # Unverified click -> untouched!
+    ]
+    res = bridge.deliberate(
+        grid_64x64=f2,
+        candidate_actions=cands,
+        state_summary={"state_hash": "s2"},
+        recent_transitions=transitions,
+    )
+
+    assert len(res.verified_rules) == 5
+    # Action 4 receives positive verified bonus; Action 1 & unverified click remain completely absent from priors
+    assert 4 in res.verified_action_bonuses and res.verified_action_bonuses[4] > 0.6
+    assert res.action_priors[4] == pytest.approx(res.verified_action_bonuses[4])
+    assert 1 not in res.action_priors
+    assert (6, target_x, target_y) not in res.action_priors
+
+    # Action 3 and lethal click (6, 28, 28) are strictly vetoed
+    assert 3 in res.verified_action_vetoes
+    assert res.action_priors[3] < -1.0
+    assert (6, 28, 28) in res.verified_action_vetoes
+    assert res.action_priors[(6, 28, 28)] <= -2.5
+
+    # Verified subgoal_match(archetype=3) activates subgoal_weights_verified & boosts archetype 3
+    assert res.subgoal_weights_verified is True
+    assert int(np.argmax(res.subgoal_weights)) == 3
+    assert res.spatial_map_verified is True
+    assert float(res.spatial_precision_map[28, 28]) < 0.5
+
+    # Single-counterexample strictness check: add ONE transition where action=4 does NOT shift dx=+2
+    f_blocked = f2.copy()
+    transitions_with_counterexample = transitions + [
+        ObservedTransition("s2", 4, "s2", prev_frame=f2, next_frame=f_blocked)
+    ]
+    op_rule = parse_dsl_hypotheses("@operator_delta(action=4, dy=0, dx=2, color=2)")[0]
+    ok_ce, acc_ce, sup_ce = verify_hypothesis_retrodiction(
+        op_rule, transitions_with_counterexample, strict_retrodiction=True
+    )
+    assert ok_ce is False
+    assert sup_ce == 3
+    assert acc_ce == pytest.approx(2.0 / 3.0, abs=1e-6)
+
+
+# ---------------------------------------------------------------------------
+# 4. Empirical `game_over` Hazard (State + 5x5 Patch) & 2-Cycle Loop Vetoes
+# ---------------------------------------------------------------------------
+
+
+def test_empirical_game_over_patch_transfer_and_2cycle_trap_vetoes():
+    f0, f1, _ = _build_synthetic_frames(seed=23)
+    # Place a distinct 3x3 hazard pattern centered at (22, 22)
+    f0[21:24, 21:24] = 9
+    f1[21:24, 21:24] = 9  # Same local 5x5 patch at (22, 22), even though board hash changed!
+
+    transitions = [
+        # Lethal simple action 2 from `h_cur`
+        ObservedTransition(
+            "h_cur", 2, "h_init", prev_frame=f1, next_frame=f0, outcome_tag="game_over", reset_occurred=True
+        ),
+        # Lethal click `(6, 22, 22)` observed earlier on `h_prev` (`f0`), whose 5x5 patch matches `f1`
+        ObservedTransition(
+            "h_prev",
+            (6, 22, 22),
+            "h_init",
+            prev_frame=f0,
+            next_frame=f0,
+            outcome_tag="game_over",
+            reset_occurred=True,
+        ),
+    ]
+    cands = [(0.9, 1, None), (0.8, 2, None), (0.7, (6, 22, 22), None)]
+    compiled = compile_retrodiction_guidance(
+        f1,
+        cands,
+        verified_rules=[],
+        recent_transitions=transitions,
+        cur_hash="h_cur",
+    )
+
+    assert compiled["verified_action_vetoes"][2] == "empirical_game_over"
+    assert compiled["verified_action_vetoes"][(6, 22, 22)] == "empirical_patch_game_over"
+    assert compiled["action_priors"][2] == -3.0
+    assert compiled["action_priors"][(6, 22, 22)] == -3.0
+    assert 1 not in compiled["action_priors"]
+
+    # If the local 5x5 patch around (22, 22) changes on a new board `f_changed`, do NOT falsely veto!
+    f_changed = f1.copy()
+    f_changed[21:24, 21:24] = 11
+    compiled_changed = compile_retrodiction_guidance(
+        f_changed,
+        cands,
+        verified_rules=[],
+        recent_transitions=transitions,
+        cur_hash="h_new_safe",
+    )
+    assert compiled_changed["verified_action_vetoes"] == {}
+    assert compiled_changed["action_priors"] == {}
+
+    # Active 2-cycle trap (`A -1-> B -2-> A`) under `controllable_cycle_p2` wake trigger
+    cyc_transitions = [
+        ObservedTransition("hA", 1, "hB", delta_pixels=8),
+        ObservedTransition("hB", 2, "hA", delta_pixels=8),
+    ]
+    compiled_cyc = compile_retrodiction_guidance(
+        f0,
+        [(0.9, 1, None), (0.8, 3, None)],
+        verified_rules=[],
+        recent_transitions=cyc_transitions,
+        cur_hash="hA",
+        wake_reason="controllable_cycle_p2",
+    )
+    assert compiled_cyc["verified_action_vetoes"][1] == "empirical_2cycle_trap"
+    assert compiled_cyc["action_priors"][1] == -1.5
+    assert 3 not in compiled_cyc["action_priors"]
+
+
+# ---------------------------------------------------------------------------
+# 5. Latency Optimization: Single Forward Pass (Skip `out_blank`), 48 Tokens & Early DSL Stop
+# ---------------------------------------------------------------------------
+
+
+def test_single_forward_pass_skips_blank_ablation_and_early_stops_after_dsl():
+    f0, f1, _ = _build_synthetic_frames(seed=31)
+    transitions = [ObservedTransition("s0", 4, "s1", prev_frame=f0, next_frame=f1)]
+    tok = _SyntheticTokenizer()
+    proc = _SyntheticMultimodalProcessor(tok)
+
+    dsl_with_trailing_prose = (
+        "@fluent(color=5, op=conserved)\n"
+        "@operator_delta(action=4, dy=0, dx=2, color=2)\n\n"
+        "Verbose explanation that should be truncated immediately after the DSL block."
+    )
+    stub = _NoisyVLMStub(generated_text=dsl_with_trailing_prose, skew_digit=2)
+
+    bridge = Arc3System2Bridge(
+        lh_model=stub,
+        tokenizer=tok,
+        processor=proc,
+        hook_layer=2,
+        d_callosal=64,
+        stiefel_rank=4,
+        enable_vision_ablation=True,  # Even when True, retrodiction_compiler MUST skip out_blank!
+        enable_dsl_generation=True,
+        system2_mode="multimodal",
+        system2_policy="retrodiction_compiler",
+    )
+
+    res = bridge.deliberate(
+        grid_64x64=f1,
+        candidate_actions=[(0.8, 1, None), (0.7, 4, None)],
+        state_summary={"state_hash": "s1"},
+        recent_transitions=transitions,
+    )
+
+    # Exactly 1 forward pass + 1 generate call + 1 processor call (vs 2 in `prior_injection` mode!)
+    assert stub.forward_calls == 1
+    assert stub.generate_calls == 1
+    assert proc.calls == 1
+    assert stub.last_generate_kwargs["max_new_tokens"] == 48
+    assert res.diagnostics["skipped_blank_ablation"] is True
+    assert res.diagnostics["effective_max_new_tokens"] == 48
+    assert "Verbose explanation" not in res.raw_generation
+    assert len(res.verified_rules) == 2
+
+    # Direct unit test of `_has_closed_dsl_block_for_early_stop`, `_truncate_after_dsl_block`,
+    # and HuggingFace `StoppingCriteriaList` wrapper
+    assert _has_closed_dsl_block_for_early_stop("@fluent(color=5, op=conserved)") is False
+    assert _has_closed_dsl_block_for_early_stop("@fluent(color=5, op=conserved)\n@operator_delta(") is False
+    assert _has_closed_dsl_block_for_early_stop("@fluent(color=5, op=conserved)\n\n") is True
+    assert _has_closed_dsl_block_for_early_stop("@fluent(color=5, op=conserved)\nNote: done") is True
+    assert _truncate_after_dsl_block(dsl_with_trailing_prose).count("@") == 2
+
+    stop_list = _build_dsl_stopping_criteria(tok, prompt_len=2)
+    if stop_list is not None:
+        prefix = [2, 2]
+        inc_ids = torch.tensor([prefix + tok.encode("@fluent(color=5,op=conserved)")], dtype=torch.long)
+        assert bool(stop_list(inc_ids, torch.zeros(1, 64))) is False
+        done_ids = torch.tensor(
+            [prefix + tok.encode("@fluent(color=5,op=conserved)\n\nExtra")], dtype=torch.long
+        )
+        assert bool(stop_list(done_ids, torch.zeros(1, 64))) is True

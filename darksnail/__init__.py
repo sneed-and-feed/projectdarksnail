@@ -16,6 +16,18 @@ from .antenna import (
     DarkSnailSystem2Adaptor,
     ZenoAmygdalaController,
 )
+from .debias import (
+    AnisotropicConeDebiaser,
+    debias_anisotropic_cone_np,
+    fit_anisotropic_cone_np,
+    transform_anisotropic_cone_np,
+)
+from .json_strict import (
+    StrictJSONError,
+    strict_json_load,
+    strict_json_loads,
+    verify_source_span_provenance,
+)
 from .longbench import (
     attach_layer16_beltrami_hook,
     build_niah_context,
@@ -28,6 +40,7 @@ from .longbench import (
     prepare_darksnail_llama_model,
     score_qasper_f1,
     set_long_context_condition,
+    verify_extractive_answer_provenance,
 )
 from .readout import (
     ContinuousSpectralFieldReadout,
@@ -70,8 +83,10 @@ from .arc3 import (
     compute_marginal_wasserstein1_distance,
     compute_topological_symmetry_potential,
     extract_arc3_beltrami_medoids,
+    minimize_fsa_hopcroft,
     tropical_kleene_closure,
     tropical_min_plus_matmul,
+    verify_fsa_equivalence_bfs,
 )
 
 
@@ -145,6 +160,17 @@ __all__ = [
     "prepare_darksnail_llama_model",
     "score_qasper_f1",
     "set_long_context_condition",
+    "verify_extractive_answer_provenance",
+    # Strict RFC-8259 JSON & Provenance
+    "StrictJSONError",
+    "strict_json_load",
+    "strict_json_loads",
+    "verify_source_span_provenance",
+    # Pure-NumPy Anisotropic Cone Debiasing
+    "AnisotropicConeDebiaser",
+    "debias_anisotropic_cone_np",
+    "fit_anisotropic_cone_np",
+    "transform_anisotropic_cone_np",
     # ARC-AGI-3 Agent & World Model
     "Arc3AffectiveAmygdalaRouter",
     "Arc3EpisodicBeltramiShell",
@@ -168,8 +194,10 @@ __all__ = [
     "compute_marginal_wasserstein1_distance",
     "compute_topological_symmetry_potential",
     "extract_arc3_beltrami_medoids",
+    "minimize_fsa_hopcroft",
     "tropical_kleene_closure",
     "tropical_min_plus_matmul",
+    "verify_fsa_equivalence_bfs",
     # Gemma 4 31B and p-RoPE Symbols
 
     "DarkSnailGemma4GlobalHook",

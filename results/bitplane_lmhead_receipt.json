@@ -1,0 +1,23 @@
+{
+  "ran": true,
+  "timestamp_utc": "20261216_083729",
+  "live_gemma4_lm_head": true,
+  "vocab_size": 262144,
+  "hidden_size": 5376,
+  "softcap": 30.0,
+  "num_hidden_states": 100,
+  "exact_argmax_matches": 100,
+  "exact_argmax_parity_pct": 100.0,
+  "softcap_monotonicity_matches": 100,
+  "mean_prune_rate": 0.281576,
+  "min_prune_rate": 0.000957,
+  "mean_survivors": 188330.62,
+  "mean_dram_reduction_ratio": 0.887,
+  "dense_bf16_p50_ms": 1.915,
+  "dense_bf16_p95_ms": 1.923,
+  "bitplane_q8_p50_ms": 49.076,
+  "bitplane_q8_p95_ms": 54.69,
+  "p50_speedup_vs_bf16": 0.039,
+  "wrap_time_sec": 0.42,
+  "used_triton": true
+}

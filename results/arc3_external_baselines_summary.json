@@ -1,0 +1,4197 @@
+{
+  "schema_version": "darksnail.external_baseline_receipt.v1",
+  "benchmark_suite": "arc_agi_3_external_baselines_offline_25games",
+  "git_commit": "f8386107dc00b073b85eac282434dbffda7cc1c8",
+  "timestamp_utc": "2026-12-09T18:07:59.203604+00:00",
+  "execution_tier": "cpu_local_offline",
+  "environment": {
+    "python_version": "3.12.13",
+    "platform": "Windows-10-10.0.19045-SP0",
+    "cpu_count": 8,
+    "arc_agi_version": "0.9.9",
+    "arcengine_version": "0.9.3",
+    "arc_agi_dist_version": "0.9.9",
+    "arcengine_dist_version": "0.9.3",
+    "arcengine_dunder_version_note": "arcengine.__version__='0.1.0' (stale upstream string vs dist-info '0.9.3')",
+    "numpy_version": "2.5.4",
+    "scipy_version": "1.18.1",
+    "torch_version": "2.14.1",
+    "environments_source": "data/arc_agi_3_environments",
+    "game_manifest": {
+      "num_games": 25,
+      "total_levels": 183,
+      "total_human_baseline_actions": 17135,
+      "games_exceeding_1000_at_1x_human": [
+        "dc22",
+        "lf52",
+        "m0r0",
+        "re86",
+        "sk48",
+        "wa30"
+      ],
+      "manifest_sha256": "453568f40acf1edc10c0364ea4ada3216d1e5d59b30c903f4d8eceb26fb0b0b9",
+      "games": [
+        {
+          "game_id": "ar25-0c556536",
+          "levels": 8,
+          "sum_human_baseline_actions": 748,
+          "exceeds_1000_actions_at_1x_human": false,
+          "tags": [
+            "keyboard_click"
+          ],
+          "default_fps": 6,
+          "py_sha256": "6aed29a43629d8f9537d3d84553cec095b5d0002225db1c407754ffd4343b694",
+          "metadata_sha256": "036bbe3e2fb1491a6312345d30ed8bcb12fee7f2da8bf8c3d3efc613575be240"
+        },
+        {
+          "game_id": "bp35-0a0ad940",
+          "levels": 9,
+          "sum_human_baseline_actions": 651,
+          "exceeds_1000_actions_at_1x_human": false,
+          "tags": [
+            "keyboard_click"
+          ],
+          "default_fps": 20,
+          "py_sha256": "1451627fcc3eacd2d6bfef86bd6de1467180a7d6daed48c5a70c96ec9b9eee41",
+          "metadata_sha256": "5e658cb26d36c8ef9961d3f507bf984e6aad3091456b08faacce1e0d907805ff"
+        },
+        {
+          "game_id": "cd82-fb555c5d",
+          "levels": 6,
+          "sum_human_baseline_actions": 171,
+          "exceeds_1000_actions_at_1x_human": false,
+          "tags": [
+            "keyboard_click"
+          ],
+          "default_fps": 30,
+          "py_sha256": "fd9830c9f5c6e27610445076240c91f4d8def73797e986e9daaaab10b5a6ec16",
+          "metadata_sha256": "ca8205049349e352b2e6ff8ffdca910ed1bc63637b2c11b757050b3f2dc6dfa9"
+        },
+        {
+          "game_id": "cn04-2fe56bfb",
+          "levels": 6,
+          "sum_human_baseline_actions": 789,
+          "exceeds_1000_actions_at_1x_human": false,
+          "tags": [
+            "keyboard_click"
+          ],
+          "default_fps": 5,
+          "py_sha256": "bcd677ed7f60e547e0a91c8c38253bfe1c1e531dd2dfaffe652558397e151f5b",
+          "metadata_sha256": "63f57c668f6c805b3c474d6091f99803938670701dd95074da4b3d3304f88ba4"
+        },
+        {
+          "game_id": "dc22-fdcac232",
+          "levels": 6,
+          "sum_human_baseline_actions": 1228,
+          "exceeds_1000_actions_at_1x_human": true,
+          "tags": [
+            "keyboard_click"
+          ],
+          "default_fps": 15,
+          "py_sha256": "3e872614251a125f403b0341fbb3c9aab9140259cb2eb63048f5f68657fdd998",
+          "metadata_sha256": "d5a04f6b20546375d99aff96281541e0b0b7e1cd29bc73e16f14830b6b54733e"
+        },
+        {
+          "game_id": "ft09-0d8bbf25",
+          "levels": 6,
+          "sum_human_baseline_actions": 208,
+          "exceeds_1000_actions_at_1x_human": false,
+          "tags": [],
+          "default_fps": 8,
+          "py_sha256": "7c89e9bc9e6c7e309ccc255cf8c7eba754d10c6f64d22d02a44d3aed3cb498ea",
+          "metadata_sha256": "66ca29c002cad2e81f31ca60c307abca861228294c2053aa327d7d14b54f6fbb"
+        },
+        {
+          "game_id": "g50t-5849a774",
+          "levels": 7,
+          "sum_human_baseline_actions": 879,
+          "exceeds_1000_actions_at_1x_human": false,
+          "tags": [
+            "keyboard"
+          ],
+          "default_fps": 30,
+          "py_sha256": "94826d99a888aa0a086cbd419dbc8ceea1cff53adfd1a4e4a390335f2997c680",
+          "metadata_sha256": "5f6014dab0dea1cf547fea4ecb21a88b61d1b092e3c726edcb7637d63c2a7502"
+        },
+        {
+          "game_id": "ka59-38d34dbb",
+          "levels": 7,
+          "sum_human_baseline_actions": 730,
+          "exceeds_1000_actions_at_1x_human": false,
+          "tags": [
+            "keyboard_click"
+          ],
+          "default_fps": 10,
+          "py_sha256": "16775e911773a612cd24840904290402dec1ddbecb08fceffff66530c565cadf",
+          "metadata_sha256": "60568ab397a3118af44b82764aa9a9604e7867c29ebc4911abebfce82bc9fd23"
+        },
+        {
+          "game_id": "lf52-271a04aa",
+          "levels": 10,
+          "sum_human_baseline_actions": 1339,
+          "exceeds_1000_actions_at_1x_human": true,
+          "tags": [
+            "click"
+          ],
+          "default_fps": 30,
+          "py_sha256": "00e1ea381f7f002b19d25bec435d26e4b577edba3d7a3fb89ebc5195c9e20f6b",
+          "metadata_sha256": "6bf1299e6b6ebbc56a9c79ea9ed77b63297ed6276423c6430b36e9d9fa627886"
+        },
+        {
+          "game_id": "lp85-305b61c3",
+          "levels": 8,
+          "sum_human_baseline_actions": 388,
+          "exceeds_1000_actions_at_1x_human": false,
+          "tags": [
+            "click"
+          ],
+          "default_fps": 20,
+          "py_sha256": "adc03a05032abc61e73ef8c9342a7b1ac2e05588b99fb2804ef33f720329985b",
+          "metadata_sha256": "1edec06e512bb18263e197abead8afb715b5420187aefa361615ece063682eb7"
+        },
+        {
+          "game_id": "ls20-9607627b",
+          "levels": 7,
+          "sum_human_baseline_actions": 776,
+          "exceeds_1000_actions_at_1x_human": false,
+          "tags": [
+            "keyboard"
+          ],
+          "default_fps": 30,
+          "py_sha256": "67cc85888eeef68f125cbb5f5fb158e9ca455d6bca46b171790f556fcabf934e",
+          "metadata_sha256": "f90fd545d8422e90261ec4aaec8c357ea69a5f31a069cf5d23e91b30bb3c9cbb"
+        },
+        {
+          "game_id": "m0r0-492f87ba",
+          "levels": 6,
+          "sum_human_baseline_actions": 1107,
+          "exceeds_1000_actions_at_1x_human": true,
+          "tags": [
+            "keyboard_click"
+          ],
+          "default_fps": 7,
+          "py_sha256": "1ab99c8efc48bb636b077aac3e37ca8b3791a86f81ff95aaba6d37d56c183da4",
+          "metadata_sha256": "2c6631f294b0c4c49038233645dfba5b4ee54300db6e531444940c95ac9ea9f6"
+        },
+        {
+          "game_id": "r11l-495a7899",
+          "levels": 6,
+          "sum_human_baseline_actions": 233,
+          "exceeds_1000_actions_at_1x_human": false,
+          "tags": [
+            "click"
+          ],
+          "default_fps": 30,
+          "py_sha256": "17fc62b02bc2149dde1636ae96de6dc75afcf83ac349600d9ef2b087bf4c8960",
+          "metadata_sha256": "ed96d7d4d9c49b3758bc6bafa86daf9901e1d64efb4ba37de37f71be014e376a"
+        },
+        {
+          "game_id": "re86-8af5384d",
+          "levels": 8,
+          "sum_human_baseline_actions": 1255,
+          "exceeds_1000_actions_at_1x_human": true,
+          "tags": [
+            "keyboard_click"
+          ],
+          "default_fps": 25,
+          "py_sha256": "06b2c2910ddf29232e91e66f32db2371ecfc8475873541bd3d686f14a69ee0ad",
+          "metadata_sha256": "dad079eb741df1eb9d7fbe147a3b8fbc7e5dd50780f8c2d809da9bd6ff41dd0d"
+        },
+        {
+          "game_id": "s5i5-18d95033",
+          "levels": 8,
+          "sum_human_baseline_actions": 638,
+          "exceeds_1000_actions_at_1x_human": false,
+          "tags": [
+            "click"
+          ],
+          "default_fps": 15,
+          "py_sha256": "c7451a12b6fca1e475ee2359dc81c7e919f7b41789391bda5fc1c85f8bd9c758",
+          "metadata_sha256": "dd029d383899e1eef4fbb1ccf29596bbf317f631648b441a5136ec2f3fcc8182"
+        },
+        {
+          "game_id": "sb26-7fbdac44",
+          "levels": 8,
+          "sum_human_baseline_actions": 213,
+          "exceeds_1000_actions_at_1x_human": false,
+          "tags": [
+            "keyboard_click"
+          ],
+          "default_fps": 30,
+          "py_sha256": "31263aa5da01484a9ef706baee3e5146f97a8e15fab9cb5def94d6435cb5ef15",
+          "metadata_sha256": "ba65c9861ca9204790957ca98618cfd762e9c40ce87b8c4d6cd75bb8fa975eee"
+        },
+        {
+          "game_id": "sc25-635fd71a",
+          "levels": 6,
+          "sum_human_baseline_actions": 350,
+          "exceeds_1000_actions_at_1x_human": false,
+          "tags": [
+            "keyboard_click"
+          ],
+          "default_fps": 20,
+          "py_sha256": "71a8e569a7ec74e32820b4a7b8c643d61c78a9ac8c40e2b484cf886315791526",
+          "metadata_sha256": "e293e007e9d64bc7402e22633e5b8f780c36085a2b8897b6deed98e34e5e57d3"
+        },
+        {
+          "game_id": "sk48-d8078629",
+          "levels": 8,
+          "sum_human_baseline_actions": 1070,
+          "exceeds_1000_actions_at_1x_human": true,
+          "tags": [
+            "keyboard_click"
+          ],
+          "default_fps": 30,
+          "py_sha256": "7fa903eb250d58b7f934c0e802c25a909f20c57f19ec0a6c689423ec38818000",
+          "metadata_sha256": "462544a556ad7ef1340003239931bac46ea09a010de3566018c6890e9cbf25a9"
+        },
+        {
+          "game_id": "sp80-589a99af",
+          "levels": 6,
+          "sum_human_baseline_actions": 518,
+          "exceeds_1000_actions_at_1x_human": false,
+          "tags": [
+            "keyboard_click"
+          ],
+          "default_fps": 10,
+          "py_sha256": "2a2e58bd72f5fff330a7e04765f12f6df77b74269100973769d6cf9cceb35002",
+          "metadata_sha256": "617a00d8266872bc559ab94451c1515b0a0694e57231c166dc77447fa322d5b5"
+        },
+        {
+          "game_id": "su15-1944f8ab",
+          "levels": 9,
+          "sum_human_baseline_actions": 361,
+          "exceeds_1000_actions_at_1x_human": false,
+          "tags": [
+            "click"
+          ],
+          "default_fps": 20,
+          "py_sha256": "c70965166bf866373532f0bcea326936a516a7d01cf2c886f0259cc97e9f9ead",
+          "metadata_sha256": "c12e7b4c083407f6b6e26be5739d6ebbcf90f15186ddb51f52115dbde5a4a97d"
+        },
+        {
+          "game_id": "tn36-ef4dde99",
+          "levels": 7,
+          "sum_human_baseline_actions": 317,
+          "exceeds_1000_actions_at_1x_human": false,
+          "tags": [
+            "click"
+          ],
+          "default_fps": 3,
+          "py_sha256": "0c08bf168c9d9ea29e51633caa3d11553179b5ffecc6ec694846565b09db0968",
+          "metadata_sha256": "23ccae43ae94e453f4c098fca314fe897a6734e0be347f335e79c52f81961f9b"
+        },
+        {
+          "game_id": "tr87-cd924810",
+          "levels": 6,
+          "sum_human_baseline_actions": 414,
+          "exceeds_1000_actions_at_1x_human": false,
+          "tags": [
+            "keyboard"
+          ],
+          "default_fps": 10,
+          "py_sha256": "667edca43cf72b160e5a686a18669eb53a9ef3be2a3c583811920e89bac296a7",
+          "metadata_sha256": "ca430602ef04da613f21ae88315ca395edfc15daab454ac6531da31148159bed"
+        },
+        {
+          "game_id": "tu93-0768757b",
+          "levels": 9,
+          "sum_human_baseline_actions": 462,
+          "exceeds_1000_actions_at_1x_human": false,
+          "tags": [
+            "keyboard_click"
+          ],
+          "default_fps": 30,
+          "py_sha256": "ff37cff6ea9f2c6d221eddc376f03f90e214952f5fe0af7120455ea388159b34",
+          "metadata_sha256": "b617e77c2a9a051b83bedaba8e894b845cb034508dec918f758707a47b149280"
+        },
+        {
+          "game_id": "vc33-5430563c",
+          "levels": 7,
+          "sum_human_baseline_actions": 447,
+          "exceeds_1000_actions_at_1x_human": false,
+          "tags": [
+            "click"
+          ],
+          "default_fps": 20,
+          "py_sha256": "2226ed7e10bb0f37586963c9332842c4cae6d5bc7aeeb41c67a78ea18a9a12eb",
+          "metadata_sha256": "c7453df9e4b585647ab02f00d171d778fdf5d8963882d9c67128b60a0231c4c5"
+        },
+        {
+          "game_id": "wa30-ee6fef47",
+          "levels": 9,
+          "sum_human_baseline_actions": 1843,
+          "exceeds_1000_actions_at_1x_human": true,
+          "tags": [
+            "keyboard"
+          ],
+          "default_fps": 5,
+          "py_sha256": "d2613af683e2ae29b36b0034781d3b36e5c837cbf7c1f9a4ef253fed58ff1235",
+          "metadata_sha256": "0482d6a64c96a3e450ecb2f49791ffcaf306ff799de07bbec5c2589162d9b38d"
+        }
+      ]
+    }
+  },
+  "protocol": {
+    "operation_mode": "OperationMode.OFFLINE",
+    "smoke_mode": false,
+    "max_actions_per_game": 1000,
+    "seed_schedule": "per_game_seed = 0 + game_index",
+    "include_undo_action7": true,
+    "reset_counting_rule": "Every GameAction.RESET (full_reset=False) increments both resets_taken and actions_taken by 1, verified against arc_agi.scorecard.Card; single run per game enforced.",
+    "rhae_formula_installed_sdk": "arc-agi 0.9.9 scorecard.py: per_level = min(115.0, 100*(h_k/a_k)^2), linearly level-weighted w_k=k, env_score = min(weighted_avg, 100*sum_{completed} k / sum_{all} k), unweighted mean across games, no 5x zeroing cutoff.",
+    "zero_leakage_rules": [
+      "Zero imports from darksnail.arc3 solver modules in external baselines",
+      "Zero game-ID branching or metadata.json inspection at runtime",
+      "Zero env._game cloning or simulator lookahead"
+    ]
+  },
+  "results": {
+    "primary_budget_conditions": {
+      "sdk_random": {
+        "condition": "sdk_random",
+        "citation": "ARC Prize Foundation, arcprize/ARC-AGI-3-Agents (agents/templates/random_agent.py, 2026)",
+        "category": "random_baseline",
+        "uses_visual_centroids": false,
+        "max_actions_per_game": 1000,
+        "include_undo": true,
+        "num_games": 25,
+        "total_levels_available": 183,
+        "total_levels_completed": 4,
+        "level_completion_rate_pct": 2.19,
+        "games_with_at_least_1_level_completed": 4,
+        "games_with_at_least_1_level_pct": 16.0,
+        "full_games_won": 0,
+        "official_rhae_scorecard_score_pct": 0.2622,
+        "total_actions_taken": 25000,
+        "total_resets_taken": 314,
+        "mean_ms_per_action": 1.1871,
+        "wall_time_sec": 29.678,
+        "per_game": [
+          {
+            "game_id": "ar25-0c556536",
+            "state": "NOT_FINISHED",
+            "won": false,
+            "levels_completed": 0,
+            "win_levels": 8,
+            "actions_taken": 1000,
+            "resets_taken": 10,
+            "level_completion_steps": [],
+            "wall_time_sec": 0.7131,
+            "ms_per_action": 0.7131,
+            "unique_states_visited": 754,
+            "official_rhae_score": 0.0
+          },
+          {
+            "game_id": "bp35-0a0ad940",
+            "state": "NOT_FINISHED",
+            "won": false,
+            "levels_completed": 0,
+            "win_levels": 9,
+            "actions_taken": 1000,
+            "resets_taken": 20,
+            "level_completion_steps": [],
+            "wall_time_sec": 3.7999,
+            "ms_per_action": 3.7999,
+            "unique_states_visited": 697,
+            "official_rhae_score": 0.0
+          },
+          {
+            "game_id": "cd82-fb555c5d",
+            "state": "NOT_FINISHED",
+            "won": false,
+            "levels_completed": 1,
+            "win_levels": 6,
+            "actions_taken": 1000,
+            "resets_taken": 9,
+            "level_completion_steps": [
+              [
+                1,
+                319
+              ]
+            ],
+            "wall_time_sec": 0.5948,
+            "ms_per_action": 0.5948,
+            "unique_states_visited": 673,
+            "official_rhae_score": 0.141555
+          },
+          {
+            "game_id": "cn04-2fe56bfb",
+            "state": "NOT_FINISHED",
+            "won": false,
+            "levels_completed": 0,
+            "win_levels": 6,
+            "actions_taken": 1000,
+            "resets_taken": 13,
+            "level_completion_steps": [],
+            "wall_time_sec": 0.3848,
+            "ms_per_action": 0.3848,
+            "unique_states_visited": 784,
+            "official_rhae_score": 0.0
+          },
+          {
+            "game_id": "dc22-fdcac232",
+            "state": "NOT_FINISHED",
+            "won": false,
+            "levels_completed": 0,
+            "win_levels": 6,
+            "actions_taken": 1000,
+            "resets_taken": 7,
+            "level_completion_steps": [],
+            "wall_time_sec": 0.7953,
+            "ms_per_action": 0.7953,
+            "unique_states_visited": 607,
+            "official_rhae_score": 0.0
+          },
+          {
+            "game_id": "ft09-0d8bbf25",
+            "state": "NOT_FINISHED",
+            "won": false,
+            "levels_completed": 1,
+            "win_levels": 6,
+            "actions_taken": 1000,
+            "resets_taken": 2,
+            "level_completion_steps": [
+              [
+                1,
+                255
+              ]
+            ],
+            "wall_time_sec": 0.6592,
+            "ms_per_action": 0.6592,
+            "unique_states_visited": 87,
+            "official_rhae_score": 0.135406
+          },
+          {
+            "game_id": "g50t-5849a774",
+            "state": "NOT_FINISHED",
+            "won": false,
+            "levels_completed": 0,
+            "win_levels": 7,
+            "actions_taken": 1000,
+            "resets_taken": 7,
+            "level_completion_steps": [],
+            "wall_time_sec": 1.3346,
+            "ms_per_action": 1.3346,
+            "unique_states_visited": 499,
+            "official_rhae_score": 0.0
+          },
+          {
+            "game_id": "ka59-38d34dbb",
+            "state": "NOT_FINISHED",
+            "won": false,
+            "levels_completed": 0,
+            "win_levels": 7,
+            "actions_taken": 1000,
+            "resets_taken": 9,
+            "level_completion_steps": [],
+            "wall_time_sec": 0.5343,
+            "ms_per_action": 0.5343,
+            "unique_states_visited": 784,
+            "official_rhae_score": 0.0
+          },
+          {
+            "game_id": "lf52-271a04aa",
+            "state": "NOT_FINISHED",
+            "won": false,
+            "levels_completed": 0,
+            "win_levels": 10,
+            "actions_taken": 1000,
+            "resets_taken": 10,
+            "level_completion_steps": [],
+            "wall_time_sec": 1.2382,
+            "ms_per_action": 1.2382,
+            "unique_states_visited": 173,
+            "official_rhae_score": 0.0
+          },
+          {
+            "game_id": "lp85-305b61c3",
+            "state": "NOT_FINISHED",
+            "won": false,
+            "levels_completed": 0,
+            "win_levels": 8,
+            "actions_taken": 1000,
+            "resets_taken": 1,
+            "level_completion_steps": [],
+            "wall_time_sec": 0.5604,
+            "ms_per_action": 0.5604,
+            "unique_states_visited": 19,
+            "official_rhae_score": 0.0
+          },
+          {
+            "game_id": "ls20-9607627b",
+            "state": "NOT_FINISHED",
+            "won": false,
+            "levels_completed": 0,
+            "win_levels": 7,
+            "actions_taken": 1000,
+            "resets_taken": 7,
+            "level_completion_steps": [],
+            "wall_time_sec": 1.7246,
+            "ms_per_action": 1.7246,
+            "unique_states_visited": 843,
+            "official_rhae_score": 0.0
+          },
+          {
+            "game_id": "m0r0-492f87ba",
+            "state": "NOT_FINISHED",
+            "won": false,
+            "levels_completed": 0,
+            "win_levels": 6,
+            "actions_taken": 1000,
+            "resets_taken": 6,
+            "level_completion_steps": [],
+            "wall_time_sec": 0.5856,
+            "ms_per_action": 0.5856,
+            "unique_states_visited": 690,
+            "official_rhae_score": 0.0
+          },
+          {
+            "game_id": "r11l-495a7899",
+            "state": "NOT_FINISHED",
+            "won": false,
+            "levels_completed": 1,
+            "win_levels": 6,
+            "actions_taken": 1000,
+            "resets_taken": 53,
+            "level_completion_steps": [
+              [
+                1,
+                39
+              ]
+            ],
+            "wall_time_sec": 2.5986,
+            "ms_per_action": 2.5986,
+            "unique_states_visited": 834,
+            "official_rhae_score": 1.515294
+          },
+          {
+            "game_id": "re86-8af5384d",
+            "state": "NOT_FINISHED",
+            "won": false,
+            "levels_completed": 0,
+            "win_levels": 8,
+            "actions_taken": 1000,
+            "resets_taken": 9,
+            "level_completion_steps": [],
+            "wall_time_sec": 0.6115,
+            "ms_per_action": 0.6115,
+            "unique_states_visited": 970,
+            "official_rhae_score": 0.0
+          },
+          {
+            "game_id": "s5i5-18d95033",
+            "state": "NOT_FINISHED",
+            "won": false,
+            "levels_completed": 0,
+            "win_levels": 8,
+            "actions_taken": 1000,
+            "resets_taken": 19,
+            "level_completion_steps": [],
+            "wall_time_sec": 0.4456,
+            "ms_per_action": 0.4456,
+            "unique_states_visited": 348,
+            "official_rhae_score": 0.0
+          },
+          {
+            "game_id": "sb26-7fbdac44",
+            "state": "NOT_FINISHED",
+            "won": false,
+            "levels_completed": 0,
+            "win_levels": 8,
+            "actions_taken": 1000,
+            "resets_taken": 5,
+            "level_completion_steps": [],
+            "wall_time_sec": 3.4155,
+            "ms_per_action": 3.4155,
+            "unique_states_visited": 86,
+            "official_rhae_score": 0.0
+          },
+          {
+            "game_id": "sc25-635fd71a",
+            "state": "NOT_FINISHED",
+            "won": false,
+            "levels_completed": 0,
+            "win_levels": 6,
+            "actions_taken": 1000,
+            "resets_taken": 15,
+            "level_completion_steps": [],
+            "wall_time_sec": 1.8249,
+            "ms_per_action": 1.8249,
+            "unique_states_visited": 573,
+            "official_rhae_score": 0.0
+          },
+          {
+            "game_id": "sk48-d8078629",
+            "state": "NOT_FINISHED",
+            "won": false,
+            "levels_completed": 0,
+            "win_levels": 8,
+            "actions_taken": 1000,
+            "resets_taken": 3,
+            "level_completion_steps": [],
+            "wall_time_sec": 0.9052,
+            "ms_per_action": 0.9052,
+            "unique_states_visited": 582,
+            "official_rhae_score": 0.0
+          },
+          {
+            "game_id": "sp80-589a99af",
+            "state": "NOT_FINISHED",
+            "won": false,
+            "levels_completed": 1,
+            "win_levels": 6,
+            "actions_taken": 1000,
+            "resets_taken": 33,
+            "level_completion_steps": [
+              [
+                1,
+                9
+              ]
+            ],
+            "wall_time_sec": 1.688,
+            "ms_per_action": 1.688,
+            "unique_states_visited": 726,
+            "official_rhae_score": 4.761905
+          },
+          {
+            "game_id": "su15-1944f8ab",
+            "state": "NOT_FINISHED",
+            "won": false,
+            "levels_completed": 0,
+            "win_levels": 9,
+            "actions_taken": 1000,
+            "resets_taken": 11,
+            "level_completion_steps": [],
+            "wall_time_sec": 0.594,
+            "ms_per_action": 0.594,
+            "unique_states_visited": 103,
+            "official_rhae_score": 0.0
+          },
+          {
+            "game_id": "tn36-ef4dde99",
+            "state": "NOT_FINISHED",
+            "won": false,
+            "levels_completed": 0,
+            "win_levels": 7,
+            "actions_taken": 1000,
+            "resets_taken": 16,
+            "level_completion_steps": [],
+            "wall_time_sec": 0.4715,
+            "ms_per_action": 0.4715,
+            "unique_states_visited": 641,
+            "official_rhae_score": 0.0
+          },
+          {
+            "game_id": "tr87-cd924810",
+            "state": "NOT_FINISHED",
+            "won": false,
+            "levels_completed": 0,
+            "win_levels": 6,
+            "actions_taken": 1000,
+            "resets_taken": 7,
+            "level_completion_steps": [],
+            "wall_time_sec": 0.9845,
+            "ms_per_action": 0.9845,
+            "unique_states_visited": 974,
+            "official_rhae_score": 0.0
+          },
+          {
+            "game_id": "tu93-0768757b",
+            "state": "NOT_FINISHED",
+            "won": false,
+            "levels_completed": 0,
+            "win_levels": 9,
+            "actions_taken": 1000,
+            "resets_taken": 19,
+            "level_completion_steps": [],
+            "wall_time_sec": 0.448,
+            "ms_per_action": 0.448,
+            "unique_states_visited": 463,
+            "official_rhae_score": 0.0
+          },
+          {
+            "game_id": "vc33-5430563c",
+            "state": "NOT_FINISHED",
+            "won": false,
+            "levels_completed": 0,
+            "win_levels": 7,
+            "actions_taken": 1000,
+            "resets_taken": 19,
+            "level_completion_steps": [],
+            "wall_time_sec": 0.6721,
+            "ms_per_action": 0.6721,
+            "unique_states_visited": 99,
+            "official_rhae_score": 0.0
+          },
+          {
+            "game_id": "wa30-ee6fef47",
+            "state": "NOT_FINISHED",
+            "won": false,
+            "levels_completed": 0,
+            "win_levels": 9,
+            "actions_taken": 1000,
+            "resets_taken": 4,
+            "level_completion_steps": [],
+            "wall_time_sec": 0.2373,
+            "ms_per_action": 0.2373,
+            "unique_states_visited": 822,
+            "official_rhae_score": 0.0
+          }
+        ]
+      },
+      "blind_cyclic_probe": {
+        "condition": "blind_cyclic_probe",
+        "citation": "Liew Keong Han, arXiv:2605.25931 (May 2026) \u2014 blind probing reachability floor",
+        "category": "blind_probing",
+        "uses_visual_centroids": false,
+        "max_actions_per_game": 1000,
+        "include_undo": true,
+        "num_games": 25,
+        "total_levels_available": 183,
+        "total_levels_completed": 1,
+        "level_completion_rate_pct": 0.55,
+        "games_with_at_least_1_level_completed": 1,
+        "games_with_at_least_1_level_pct": 4.0,
+        "full_games_won": 0,
+        "official_rhae_scorecard_score_pct": 0.0004,
+        "total_actions_taken": 25000,
+        "total_resets_taken": 301,
+        "mean_ms_per_action": 1.3666,
+        "wall_time_sec": 34.164,
+        "per_game": [
+          {
+            "game_id": "ar25-0c556536",
+            "state": "NOT_FINISHED",
+            "won": false,
+            "levels_completed": 0,
+            "win_levels": 8,
+            "actions_taken": 1000,
+            "resets_taken": 7,
+            "level_completion_steps": [],
+            "wall_time_sec": 0.7302,
+            "ms_per_action": 0.7302,
+            "unique_states_visited": 0,
+            "official_rhae_score": 0.0
+          },
+          {
+            "game_id": "bp35-0a0ad940",
+            "state": "NOT_FINISHED",
+            "won": false,
+            "levels_completed": 0,
+            "win_levels": 9,
+            "actions_taken": 1000,
+            "resets_taken": 15,
+            "level_completion_steps": [],
+            "wall_time_sec": 3.3957,
+            "ms_per_action": 3.3957,
+            "unique_states_visited": 0,
+            "official_rhae_score": 0.0
+          },
+          {
+            "game_id": "cd82-fb555c5d",
+            "state": "NOT_FINISHED",
+            "won": false,
+            "levels_completed": 0,
+            "win_levels": 6,
+            "actions_taken": 1000,
+            "resets_taken": 9,
+            "level_completion_steps": [],
+            "wall_time_sec": 0.5045,
+            "ms_per_action": 0.5045,
+            "unique_states_visited": 0,
+            "official_rhae_score": 0.0
+          },
+          {
+            "game_id": "cn04-2fe56bfb",
+            "state": "NOT_FINISHED",
+            "won": false,
+            "levels_completed": 0,
+            "win_levels": 6,
+            "actions_taken": 1000,
+            "resets_taken": 13,
+            "level_completion_steps": [],
+            "wall_time_sec": 0.2883,
+            "ms_per_action": 0.2883,
+            "unique_states_visited": 0,
+            "official_rhae_score": 0.0
+          },
+          {
+            "game_id": "dc22-fdcac232",
+            "state": "NOT_FINISHED",
+            "won": false,
+            "levels_completed": 0,
+            "win_levels": 6,
+            "actions_taken": 1000,
+            "resets_taken": 7,
+            "level_completion_steps": [],
+            "wall_time_sec": 0.8166,
+            "ms_per_action": 0.8166,
+            "unique_states_visited": 0,
+            "official_rhae_score": 0.0
+          },
+          {
+            "game_id": "ft09-0d8bbf25",
+            "state": "NOT_FINISHED",
+            "won": false,
+            "levels_completed": 0,
+            "win_levels": 6,
+            "actions_taken": 1000,
+            "resets_taken": 3,
+            "level_completion_steps": [],
+            "wall_time_sec": 1.4269,
+            "ms_per_action": 1.4269,
+            "unique_states_visited": 0,
+            "official_rhae_score": 0.0
+          },
+          {
+            "game_id": "g50t-5849a774",
+            "state": "NOT_FINISHED",
+            "won": false,
+            "levels_completed": 0,
+            "win_levels": 7,
+            "actions_taken": 1000,
+            "resets_taken": 7,
+            "level_completion_steps": [],
+            "wall_time_sec": 1.6396,
+            "ms_per_action": 1.6396,
+            "unique_states_visited": 0,
+            "official_rhae_score": 0.0
+          },
+          {
+            "game_id": "ka59-38d34dbb",
+            "state": "NOT_FINISHED",
+            "won": false,
+            "levels_completed": 0,
+            "win_levels": 7,
+            "actions_taken": 1000,
+            "resets_taken": 9,
+            "level_completion_steps": [],
+            "wall_time_sec": 0.5466,
+            "ms_per_action": 0.5466,
+            "unique_states_visited": 0,
+            "official_rhae_score": 0.0
+          },
+          {
+            "game_id": "lf52-271a04aa",
+            "state": "NOT_FINISHED",
+            "won": false,
+            "levels_completed": 0,
+            "win_levels": 10,
+            "actions_taken": 1000,
+            "resets_taken": 15,
+            "level_completion_steps": [],
+            "wall_time_sec": 4.1619,
+            "ms_per_action": 4.1619,
+            "unique_states_visited": 0,
+            "official_rhae_score": 0.0
+          },
+          {
+            "game_id": "lp85-305b61c3",
+            "state": "NOT_FINISHED",
+            "won": false,
+            "levels_completed": 0,
+            "win_levels": 8,
+            "actions_taken": 1000,
+            "resets_taken": 2,
+            "level_completion_steps": [],
+            "wall_time_sec": 0.6739,
+            "ms_per_action": 0.6739,
+            "unique_states_visited": 0,
+            "official_rhae_score": 0.0
+          },
+          {
+            "game_id": "ls20-9607627b",
+            "state": "NOT_FINISHED",
+            "won": false,
+            "levels_completed": 0,
+            "win_levels": 7,
+            "actions_taken": 1000,
+            "resets_taken": 7,
+            "level_completion_steps": [],
+            "wall_time_sec": 2.7137,
+            "ms_per_action": 2.7137,
+            "unique_states_visited": 0,
+            "official_rhae_score": 0.0
+          },
+          {
+            "game_id": "m0r0-492f87ba",
+            "state": "NOT_FINISHED",
+            "won": false,
+            "levels_completed": 0,
+            "win_levels": 6,
+            "actions_taken": 1000,
+            "resets_taken": 6,
+            "level_completion_steps": [],
+            "wall_time_sec": 0.796,
+            "ms_per_action": 0.796,
+            "unique_states_visited": 0,
+            "official_rhae_score": 0.0
+          },
+          {
+            "game_id": "r11l-495a7899",
+            "state": "NOT_FINISHED",
+            "won": false,
+            "levels_completed": 1,
+            "win_levels": 6,
+            "actions_taken": 1000,
+            "resets_taken": 31,
+            "level_completion_steps": [
+              [
+                1,
+                468
+              ]
+            ],
+            "wall_time_sec": 2.2376,
+            "ms_per_action": 2.2376,
+            "unique_states_visited": 0,
+            "official_rhae_score": 0.010523
+          },
+          {
+            "game_id": "re86-8af5384d",
+            "state": "NOT_FINISHED",
+            "won": false,
+            "levels_completed": 0,
+            "win_levels": 8,
+            "actions_taken": 1000,
+            "resets_taken": 9,
+            "level_completion_steps": [],
+            "wall_time_sec": 0.8124,
+            "ms_per_action": 0.8124,
+            "unique_states_visited": 0,
+            "official_rhae_score": 0.0
+          },
+          {
+            "game_id": "s5i5-18d95033",
+            "state": "NOT_FINISHED",
+            "won": false,
+            "levels_completed": 0,
+            "win_levels": 8,
+            "actions_taken": 1000,
+            "resets_taken": 19,
+            "level_completion_steps": [],
+            "wall_time_sec": 0.3522,
+            "ms_per_action": 0.3522,
+            "unique_states_visited": 0,
+            "official_rhae_score": 0.0
+          },
+          {
+            "game_id": "sb26-7fbdac44",
+            "state": "NOT_FINISHED",
+            "won": false,
+            "levels_completed": 0,
+            "win_levels": 8,
+            "actions_taken": 1000,
+            "resets_taken": 7,
+            "level_completion_steps": [],
+            "wall_time_sec": 4.4998,
+            "ms_per_action": 4.4998,
+            "unique_states_visited": 0,
+            "official_rhae_score": 0.0
+          },
+          {
+            "game_id": "sc25-635fd71a",
+            "state": "NOT_FINISHED",
+            "won": false,
+            "levels_completed": 0,
+            "win_levels": 6,
+            "actions_taken": 1000,
+            "resets_taken": 10,
+            "level_completion_steps": [],
+            "wall_time_sec": 2.3677,
+            "ms_per_action": 2.3677,
+            "unique_states_visited": 0,
+            "official_rhae_score": 0.0
+          },
+          {
+            "game_id": "sk48-d8078629",
+            "state": "NOT_FINISHED",
+            "won": false,
+            "levels_completed": 0,
+            "win_levels": 8,
+            "actions_taken": 1000,
+            "resets_taken": 2,
+            "level_completion_steps": [],
+            "wall_time_sec": 0.7251,
+            "ms_per_action": 0.7251,
+            "unique_states_visited": 0,
+            "official_rhae_score": 0.0
+          },
+          {
+            "game_id": "sp80-589a99af",
+            "state": "NOT_FINISHED",
+            "won": false,
+            "levels_completed": 0,
+            "win_levels": 6,
+            "actions_taken": 1000,
+            "resets_taken": 32,
+            "level_completion_steps": [],
+            "wall_time_sec": 0.9932,
+            "ms_per_action": 0.9932,
+            "unique_states_visited": 0,
+            "official_rhae_score": 0.0
+          },
+          {
+            "game_id": "su15-1944f8ab",
+            "state": "NOT_FINISHED",
+            "won": false,
+            "levels_completed": 0,
+            "win_levels": 9,
+            "actions_taken": 1000,
+            "resets_taken": 26,
+            "level_completion_steps": [],
+            "wall_time_sec": 1.0509,
+            "ms_per_action": 1.0509,
+            "unique_states_visited": 0,
+            "official_rhae_score": 0.0
+          },
+          {
+            "game_id": "tn36-ef4dde99",
+            "state": "NOT_FINISHED",
+            "won": false,
+            "levels_completed": 0,
+            "win_levels": 7,
+            "actions_taken": 1000,
+            "resets_taken": 16,
+            "level_completion_steps": [],
+            "wall_time_sec": 0.5323,
+            "ms_per_action": 0.5323,
+            "unique_states_visited": 0,
+            "official_rhae_score": 0.0
+          },
+          {
+            "game_id": "tr87-cd924810",
+            "state": "NOT_FINISHED",
+            "won": false,
+            "levels_completed": 0,
+            "win_levels": 6,
+            "actions_taken": 1000,
+            "resets_taken": 7,
+            "level_completion_steps": [],
+            "wall_time_sec": 1.0762,
+            "ms_per_action": 1.0762,
+            "unique_states_visited": 0,
+            "official_rhae_score": 0.0
+          },
+          {
+            "game_id": "tu93-0768757b",
+            "state": "NOT_FINISHED",
+            "won": false,
+            "levels_completed": 0,
+            "win_levels": 9,
+            "actions_taken": 1000,
+            "resets_taken": 19,
+            "level_completion_steps": [],
+            "wall_time_sec": 0.5765,
+            "ms_per_action": 0.5765,
+            "unique_states_visited": 0,
+            "official_rhae_score": 0.0
+          },
+          {
+            "game_id": "vc33-5430563c",
+            "state": "NOT_FINISHED",
+            "won": false,
+            "levels_completed": 0,
+            "win_levels": 7,
+            "actions_taken": 1000,
+            "resets_taken": 19,
+            "level_completion_steps": [],
+            "wall_time_sec": 0.5473,
+            "ms_per_action": 0.5473,
+            "unique_states_visited": 0,
+            "official_rhae_score": 0.0
+          },
+          {
+            "game_id": "wa30-ee6fef47",
+            "state": "NOT_FINISHED",
+            "won": false,
+            "levels_completed": 0,
+            "win_levels": 9,
+            "actions_taken": 1000,
+            "resets_taken": 4,
+            "level_completion_steps": [],
+            "wall_time_sec": 0.2,
+            "ms_per_action": 0.2,
+            "unique_states_visited": 0,
+            "official_rhae_score": 0.0
+          }
+        ]
+      },
+      "frontier_bfs_raw": {
+        "condition": "frontier_bfs_raw",
+        "citation": "Standard deterministic state-space frontier BFS + scipy.ndimage.label centroids",
+        "category": "graph_search_raw",
+        "uses_visual_centroids": true,
+        "max_actions_per_game": 1000,
+        "include_undo": true,
+        "num_games": 25,
+        "total_levels_available": 183,
+        "total_levels_completed": 1,
+        "level_completion_rate_pct": 0.55,
+        "games_with_at_least_1_level_completed": 1,
+        "games_with_at_least_1_level_pct": 4.0,
+        "full_games_won": 0,
+        "official_rhae_scorecard_score_pct": 0.0039,
+        "total_actions_taken": 25000,
+        "total_resets_taken": 321,
+        "mean_ms_per_action": 2.9878,
+        "wall_time_sec": 74.695,
+        "per_game": [
+          {
+            "game_id": "ar25-0c556536",
+            "state": "NOT_FINISHED",
+            "won": false,
+            "levels_completed": 0,
+            "win_levels": 8,
+            "actions_taken": 1000,
+            "resets_taken": 13,
+            "level_completion_steps": [],
+            "wall_time_sec": 1.6598,
+            "ms_per_action": 1.6598,
+            "unique_states_visited": 554,
+            "official_rhae_score": 0.0
+          },
+          {
+            "game_id": "bp35-0a0ad940",
+            "state": "NOT_FINISHED",
+            "won": false,
+            "levels_completed": 0,
+            "win_levels": 9,
+            "actions_taken": 1000,
+            "resets_taken": 48,
+            "level_completion_steps": [],
+            "wall_time_sec": 10.1051,
+            "ms_per_action": 10.1051,
+            "unique_states_visited": 574,
+            "official_rhae_score": 0.0
+          },
+          {
+            "game_id": "cd82-fb555c5d",
+            "state": "NOT_FINISHED",
+            "won": false,
+            "levels_completed": 0,
+            "win_levels": 6,
+            "actions_taken": 1000,
+            "resets_taken": 9,
+            "level_completion_steps": [],
+            "wall_time_sec": 2.1263,
+            "ms_per_action": 2.1263,
+            "unique_states_visited": 619,
+            "official_rhae_score": 0.0
+          },
+          {
+            "game_id": "cn04-2fe56bfb",
+            "state": "NOT_FINISHED",
+            "won": false,
+            "levels_completed": 0,
+            "win_levels": 6,
+            "actions_taken": 1000,
+            "resets_taken": 13,
+            "level_completion_steps": [],
+            "wall_time_sec": 1.7597,
+            "ms_per_action": 1.7597,
+            "unique_states_visited": 563,
+            "official_rhae_score": 0.0
+          },
+          {
+            "game_id": "dc22-fdcac232",
+            "state": "NOT_FINISHED",
+            "won": false,
+            "levels_completed": 0,
+            "win_levels": 6,
+            "actions_taken": 1000,
+            "resets_taken": 7,
+            "level_completion_steps": [],
+            "wall_time_sec": 5.083,
+            "ms_per_action": 5.083,
+            "unique_states_visited": 533,
+            "official_rhae_score": 0.0
+          },
+          {
+            "game_id": "ft09-0d8bbf25",
+            "state": "NOT_FINISHED",
+            "won": false,
+            "levels_completed": 0,
+            "win_levels": 6,
+            "actions_taken": 1000,
+            "resets_taken": 1,
+            "level_completion_steps": [],
+            "wall_time_sec": 2.8147,
+            "ms_per_action": 2.8147,
+            "unique_states_visited": 50,
+            "official_rhae_score": 0.0
+          },
+          {
+            "game_id": "g50t-5849a774",
+            "state": "NOT_FINISHED",
+            "won": false,
+            "levels_completed": 0,
+            "win_levels": 7,
+            "actions_taken": 1000,
+            "resets_taken": 7,
+            "level_completion_steps": [],
+            "wall_time_sec": 1.994,
+            "ms_per_action": 1.994,
+            "unique_states_visited": 488,
+            "official_rhae_score": 0.0
+          },
+          {
+            "game_id": "ka59-38d34dbb",
+            "state": "NOT_FINISHED",
+            "won": false,
+            "levels_completed": 0,
+            "win_levels": 7,
+            "actions_taken": 1000,
+            "resets_taken": 9,
+            "level_completion_steps": [],
+            "wall_time_sec": 2.4936,
+            "ms_per_action": 2.4936,
+            "unique_states_visited": 587,
+            "official_rhae_score": 0.0
+          },
+          {
+            "game_id": "lf52-271a04aa",
+            "state": "NOT_FINISHED",
+            "won": false,
+            "levels_completed": 0,
+            "win_levels": 10,
+            "actions_taken": 1000,
+            "resets_taken": 15,
+            "level_completion_steps": [],
+            "wall_time_sec": 6.263,
+            "ms_per_action": 6.263,
+            "unique_states_visited": 64,
+            "official_rhae_score": 0.0
+          },
+          {
+            "game_id": "lp85-305b61c3",
+            "state": "NOT_FINISHED",
+            "won": false,
+            "levels_completed": 1,
+            "win_levels": 8,
+            "actions_taken": 1000,
+            "resets_taken": 1,
+            "level_completion_steps": [
+              [
+                1,
+                91
+              ]
+            ],
+            "wall_time_sec": 2.4942,
+            "ms_per_action": 2.4942,
+            "unique_states_visited": 99,
+            "official_rhae_score": 0.096942
+          },
+          {
+            "game_id": "ls20-9607627b",
+            "state": "NOT_FINISHED",
+            "won": false,
+            "levels_completed": 0,
+            "win_levels": 7,
+            "actions_taken": 1000,
+            "resets_taken": 6,
+            "level_completion_steps": [],
+            "wall_time_sec": 4.4203,
+            "ms_per_action": 4.4203,
+            "unique_states_visited": 698,
+            "official_rhae_score": 0.0
+          },
+          {
+            "game_id": "m0r0-492f87ba",
+            "state": "NOT_FINISHED",
+            "won": false,
+            "levels_completed": 0,
+            "win_levels": 6,
+            "actions_taken": 1000,
+            "resets_taken": 6,
+            "level_completion_steps": [],
+            "wall_time_sec": 2.2245,
+            "ms_per_action": 2.2245,
+            "unique_states_visited": 702,
+            "official_rhae_score": 0.0
+          },
+          {
+            "game_id": "r11l-495a7899",
+            "state": "NOT_FINISHED",
+            "won": false,
+            "levels_completed": 0,
+            "win_levels": 6,
+            "actions_taken": 1000,
+            "resets_taken": 16,
+            "level_completion_steps": [],
+            "wall_time_sec": 4.9401,
+            "ms_per_action": 4.9401,
+            "unique_states_visited": 827,
+            "official_rhae_score": 0.0
+          },
+          {
+            "game_id": "re86-8af5384d",
+            "state": "NOT_FINISHED",
+            "won": false,
+            "levels_completed": 0,
+            "win_levels": 8,
+            "actions_taken": 1000,
+            "resets_taken": 9,
+            "level_completion_steps": [],
+            "wall_time_sec": 0.7691,
+            "ms_per_action": 0.7691,
+            "unique_states_visited": 730,
+            "official_rhae_score": 0.0
+          },
+          {
+            "game_id": "s5i5-18d95033",
+            "state": "NOT_FINISHED",
+            "won": false,
+            "levels_completed": 0,
+            "win_levels": 8,
+            "actions_taken": 1000,
+            "resets_taken": 19,
+            "level_completion_steps": [],
+            "wall_time_sec": 1.6685,
+            "ms_per_action": 1.6685,
+            "unique_states_visited": 197,
+            "official_rhae_score": 0.0
+          },
+          {
+            "game_id": "sb26-7fbdac44",
+            "state": "NOT_FINISHED",
+            "won": false,
+            "levels_completed": 0,
+            "win_levels": 8,
+            "actions_taken": 1000,
+            "resets_taken": 1,
+            "level_completion_steps": [],
+            "wall_time_sec": 2.7804,
+            "ms_per_action": 2.7804,
+            "unique_states_visited": 106,
+            "official_rhae_score": 0.0
+          },
+          {
+            "game_id": "sc25-635fd71a",
+            "state": "NOT_FINISHED",
+            "won": false,
+            "levels_completed": 0,
+            "win_levels": 6,
+            "actions_taken": 1000,
+            "resets_taken": 18,
+            "level_completion_steps": [],
+            "wall_time_sec": 5.4186,
+            "ms_per_action": 5.4186,
+            "unique_states_visited": 665,
+            "official_rhae_score": 0.0
+          },
+          {
+            "game_id": "sk48-d8078629",
+            "state": "NOT_FINISHED",
+            "won": false,
+            "levels_completed": 0,
+            "win_levels": 8,
+            "actions_taken": 1000,
+            "resets_taken": 4,
+            "level_completion_steps": [],
+            "wall_time_sec": 4.2755,
+            "ms_per_action": 4.2755,
+            "unique_states_visited": 463,
+            "official_rhae_score": 0.0
+          },
+          {
+            "game_id": "sp80-589a99af",
+            "state": "NOT_FINISHED",
+            "won": false,
+            "levels_completed": 0,
+            "win_levels": 6,
+            "actions_taken": 1000,
+            "resets_taken": 32,
+            "level_completion_steps": [],
+            "wall_time_sec": 1.8485,
+            "ms_per_action": 1.8485,
+            "unique_states_visited": 434,
+            "official_rhae_score": 0.0
+          },
+          {
+            "game_id": "su15-1944f8ab",
+            "state": "NOT_FINISHED",
+            "won": false,
+            "levels_completed": 0,
+            "win_levels": 9,
+            "actions_taken": 1000,
+            "resets_taken": 22,
+            "level_completion_steps": [],
+            "wall_time_sec": 2.4121,
+            "ms_per_action": 2.4121,
+            "unique_states_visited": 123,
+            "official_rhae_score": 0.0
+          },
+          {
+            "game_id": "tn36-ef4dde99",
+            "state": "NOT_FINISHED",
+            "won": false,
+            "levels_completed": 0,
+            "win_levels": 7,
+            "actions_taken": 1000,
+            "resets_taken": 16,
+            "level_completion_steps": [],
+            "wall_time_sec": 1.2974,
+            "ms_per_action": 1.2974,
+            "unique_states_visited": 61,
+            "official_rhae_score": 0.0
+          },
+          {
+            "game_id": "tr87-cd924810",
+            "state": "NOT_FINISHED",
+            "won": false,
+            "levels_completed": 0,
+            "win_levels": 6,
+            "actions_taken": 1000,
+            "resets_taken": 7,
+            "level_completion_steps": [],
+            "wall_time_sec": 2.199,
+            "ms_per_action": 2.199,
+            "unique_states_visited": 898,
+            "official_rhae_score": 0.0
+          },
+          {
+            "game_id": "tu93-0768757b",
+            "state": "NOT_FINISHED",
+            "won": false,
+            "levels_completed": 0,
+            "win_levels": 9,
+            "actions_taken": 1000,
+            "resets_taken": 19,
+            "level_completion_steps": [],
+            "wall_time_sec": 0.803,
+            "ms_per_action": 0.803,
+            "unique_states_visited": 335,
+            "official_rhae_score": 0.0
+          },
+          {
+            "game_id": "vc33-5430563c",
+            "state": "NOT_FINISHED",
+            "won": false,
+            "levels_completed": 0,
+            "win_levels": 7,
+            "actions_taken": 1000,
+            "resets_taken": 19,
+            "level_completion_steps": [],
+            "wall_time_sec": 1.6045,
+            "ms_per_action": 1.6045,
+            "unique_states_visited": 240,
+            "official_rhae_score": 0.0
+          },
+          {
+            "game_id": "wa30-ee6fef47",
+            "state": "NOT_FINISHED",
+            "won": false,
+            "levels_completed": 0,
+            "win_levels": 9,
+            "actions_taken": 1000,
+            "resets_taken": 4,
+            "level_completion_steps": [],
+            "wall_time_sec": 0.5783,
+            "ms_per_action": 0.5783,
+            "unique_states_visited": 669,
+            "official_rhae_score": 0.0
+          }
+        ]
+      },
+      "rudakov_graph_explore": {
+        "condition": "rudakov_graph_explore",
+        "citation": "Rudakov, Shock & Cowley, arXiv:2512.24156 (Dec 2025) / arc-agi-3-just-explore",
+        "category": "graph_exploration_salience",
+        "uses_visual_centroids": true,
+        "max_actions_per_game": 1000,
+        "include_undo": true,
+        "num_games": 25,
+        "total_levels_available": 183,
+        "total_levels_completed": 8,
+        "level_completion_rate_pct": 4.37,
+        "games_with_at_least_1_level_completed": 8,
+        "games_with_at_least_1_level_pct": 32.0,
+        "full_games_won": 0,
+        "official_rhae_scorecard_score_pct": 0.1206,
+        "total_actions_taken": 25000,
+        "total_resets_taken": 313,
+        "mean_ms_per_action": 3.7129,
+        "wall_time_sec": 92.822,
+        "per_game": [
+          {
+            "game_id": "ar25-0c556536",
+            "state": "NOT_FINISHED",
+            "won": false,
+            "levels_completed": 0,
+            "win_levels": 8,
+            "actions_taken": 1000,
+            "resets_taken": 9,
+            "level_completion_steps": [],
+            "wall_time_sec": 2.712,
+            "ms_per_action": 2.712,
+            "unique_states_visited": 412,
+            "status_mask_pixels": 249,
+            "official_rhae_score": 0.0
+          },
+          {
+            "game_id": "bp35-0a0ad940",
+            "state": "NOT_FINISHED",
+            "won": false,
+            "levels_completed": 0,
+            "win_levels": 9,
+            "actions_taken": 1000,
+            "resets_taken": 25,
+            "level_completion_steps": [],
+            "wall_time_sec": 9.6976,
+            "ms_per_action": 9.6976,
+            "unique_states_visited": 262,
+            "status_mask_pixels": 252,
+            "official_rhae_score": 0.0
+          },
+          {
+            "game_id": "cd82-fb555c5d",
+            "state": "NOT_FINISHED",
+            "won": false,
+            "levels_completed": 0,
+            "win_levels": 6,
+            "actions_taken": 1000,
+            "resets_taken": 9,
+            "level_completion_steps": [],
+            "wall_time_sec": 1.8608,
+            "ms_per_action": 1.8608,
+            "unique_states_visited": 310,
+            "status_mask_pixels": 64,
+            "official_rhae_score": 0.0
+          },
+          {
+            "game_id": "cn04-2fe56bfb",
+            "state": "NOT_FINISHED",
+            "won": false,
+            "levels_completed": 0,
+            "win_levels": 6,
+            "actions_taken": 1000,
+            "resets_taken": 13,
+            "level_completion_steps": [],
+            "wall_time_sec": 2.0879,
+            "ms_per_action": 2.0879,
+            "unique_states_visited": 521,
+            "status_mask_pixels": 166,
+            "official_rhae_score": 0.0
+          },
+          {
+            "game_id": "dc22-fdcac232",
+            "state": "NOT_FINISHED",
+            "won": false,
+            "levels_completed": 0,
+            "win_levels": 6,
+            "actions_taken": 1000,
+            "resets_taken": 8,
+            "level_completion_steps": [],
+            "wall_time_sec": 4.0897,
+            "ms_per_action": 4.0897,
+            "unique_states_visited": 396,
+            "status_mask_pixels": 68,
+            "official_rhae_score": 0.0
+          },
+          {
+            "game_id": "ft09-0d8bbf25",
+            "state": "NOT_FINISHED",
+            "won": false,
+            "levels_completed": 0,
+            "win_levels": 6,
+            "actions_taken": 1000,
+            "resets_taken": 2,
+            "level_completion_steps": [],
+            "wall_time_sec": 3.1757,
+            "ms_per_action": 3.1757,
+            "unique_states_visited": 52,
+            "status_mask_pixels": 0,
+            "official_rhae_score": 0.0
+          },
+          {
+            "game_id": "g50t-5849a774",
+            "state": "NOT_FINISHED",
+            "won": false,
+            "levels_completed": 0,
+            "win_levels": 7,
+            "actions_taken": 1000,
+            "resets_taken": 7,
+            "level_completion_steps": [],
+            "wall_time_sec": 2.5401,
+            "ms_per_action": 2.5401,
+            "unique_states_visited": 402,
+            "status_mask_pixels": 84,
+            "official_rhae_score": 0.0
+          },
+          {
+            "game_id": "ka59-38d34dbb",
+            "state": "NOT_FINISHED",
+            "won": false,
+            "levels_completed": 0,
+            "win_levels": 7,
+            "actions_taken": 1000,
+            "resets_taken": 9,
+            "level_completion_steps": [],
+            "wall_time_sec": 2.8003,
+            "ms_per_action": 2.8003,
+            "unique_states_visited": 519,
+            "status_mask_pixels": 64,
+            "official_rhae_score": 0.0
+          },
+          {
+            "game_id": "lf52-271a04aa",
+            "state": "NOT_FINISHED",
+            "won": false,
+            "levels_completed": 1,
+            "win_levels": 10,
+            "actions_taken": 1000,
+            "resets_taken": 5,
+            "level_completion_steps": [
+              [
+                1,
+                810
+              ]
+            ],
+            "wall_time_sec": 6.1983,
+            "ms_per_action": 6.1983,
+            "unique_states_visited": 335,
+            "status_mask_pixels": 57,
+            "official_rhae_score": 0.002838
+          },
+          {
+            "game_id": "lp85-305b61c3",
+            "state": "NOT_FINISHED",
+            "won": false,
+            "levels_completed": 1,
+            "win_levels": 8,
+            "actions_taken": 1000,
+            "resets_taken": 14,
+            "level_completion_steps": [
+              [
+                1,
+                7
+              ]
+            ],
+            "wall_time_sec": 5.0881,
+            "ms_per_action": 5.0881,
+            "unique_states_visited": 556,
+            "status_mask_pixels": 168,
+            "official_rhae_score": 2.777778
+          },
+          {
+            "game_id": "ls20-9607627b",
+            "state": "NOT_FINISHED",
+            "won": false,
+            "levels_completed": 1,
+            "win_levels": 7,
+            "actions_taken": 1000,
+            "resets_taken": 7,
+            "level_completion_steps": [
+              [
+                1,
+                904
+              ]
+            ],
+            "wall_time_sec": 3.8604,
+            "ms_per_action": 3.8604,
+            "unique_states_visited": 400,
+            "status_mask_pixels": 84,
+            "official_rhae_score": 0.002115
+          },
+          {
+            "game_id": "m0r0-492f87ba",
+            "state": "NOT_FINISHED",
+            "won": false,
+            "levels_completed": 0,
+            "win_levels": 6,
+            "actions_taken": 1000,
+            "resets_taken": 6,
+            "level_completion_steps": [],
+            "wall_time_sec": 2.0342,
+            "ms_per_action": 2.0342,
+            "unique_states_visited": 480,
+            "status_mask_pixels": 128,
+            "official_rhae_score": 0.0
+          },
+          {
+            "game_id": "r11l-495a7899",
+            "state": "GAME_OVER",
+            "won": false,
+            "levels_completed": 1,
+            "win_levels": 6,
+            "actions_taken": 1000,
+            "resets_taken": 32,
+            "level_completion_steps": [
+              [
+                1,
+                282
+              ]
+            ],
+            "wall_time_sec": 6.0059,
+            "ms_per_action": 6.0059,
+            "unique_states_visited": 675,
+            "status_mask_pixels": 64,
+            "official_rhae_score": 0.028982
+          },
+          {
+            "game_id": "re86-8af5384d",
+            "state": "NOT_FINISHED",
+            "won": false,
+            "levels_completed": 0,
+            "win_levels": 8,
+            "actions_taken": 1000,
+            "resets_taken": 9,
+            "level_completion_steps": [],
+            "wall_time_sec": 1.4584,
+            "ms_per_action": 1.4584,
+            "unique_states_visited": 604,
+            "status_mask_pixels": 219,
+            "official_rhae_score": 0.0
+          },
+          {
+            "game_id": "s5i5-18d95033",
+            "state": "NOT_FINISHED",
+            "won": false,
+            "levels_completed": 0,
+            "win_levels": 8,
+            "actions_taken": 1000,
+            "resets_taken": 19,
+            "level_completion_steps": [],
+            "wall_time_sec": 1.59,
+            "ms_per_action": 1.59,
+            "unique_states_visited": 144,
+            "status_mask_pixels": 64,
+            "official_rhae_score": 0.0
+          },
+          {
+            "game_id": "sb26-7fbdac44",
+            "state": "NOT_FINISHED",
+            "won": false,
+            "levels_completed": 0,
+            "win_levels": 8,
+            "actions_taken": 1000,
+            "resets_taken": 3,
+            "level_completion_steps": [],
+            "wall_time_sec": 3.7867,
+            "ms_per_action": 3.7867,
+            "unique_states_visited": 195,
+            "status_mask_pixels": 16,
+            "official_rhae_score": 0.0
+          },
+          {
+            "game_id": "sc25-635fd71a",
+            "state": "NOT_FINISHED",
+            "won": false,
+            "levels_completed": 0,
+            "win_levels": 6,
+            "actions_taken": 1000,
+            "resets_taken": 18,
+            "level_completion_steps": [],
+            "wall_time_sec": 3.9203,
+            "ms_per_action": 3.9203,
+            "unique_states_visited": 445,
+            "status_mask_pixels": 146,
+            "official_rhae_score": 0.0
+          },
+          {
+            "game_id": "sk48-d8078629",
+            "state": "NOT_FINISHED",
+            "won": false,
+            "levels_completed": 0,
+            "win_levels": 8,
+            "actions_taken": 1000,
+            "resets_taken": 4,
+            "level_completion_steps": [],
+            "wall_time_sec": 5.1284,
+            "ms_per_action": 5.1284,
+            "unique_states_visited": 592,
+            "status_mask_pixels": 8,
+            "official_rhae_score": 0.0
+          },
+          {
+            "game_id": "sp80-589a99af",
+            "state": "NOT_FINISHED",
+            "won": false,
+            "levels_completed": 1,
+            "win_levels": 6,
+            "actions_taken": 1000,
+            "resets_taken": 26,
+            "level_completion_steps": [
+              [
+                1,
+                508
+              ]
+            ],
+            "wall_time_sec": 2.2762,
+            "ms_per_action": 2.2762,
+            "unique_states_visited": 436,
+            "status_mask_pixels": 96,
+            "official_rhae_score": 0.028066
+          },
+          {
+            "game_id": "su15-1944f8ab",
+            "state": "NOT_FINISHED",
+            "won": false,
+            "levels_completed": 1,
+            "win_levels": 9,
+            "actions_taken": 1000,
+            "resets_taken": 25,
+            "level_completion_steps": [
+              [
+                1,
+                754
+              ]
+            ],
+            "wall_time_sec": 3.4222,
+            "ms_per_action": 3.4222,
+            "unique_states_visited": 237,
+            "status_mask_pixels": 64,
+            "official_rhae_score": 0.001892
+          },
+          {
+            "game_id": "tn36-ef4dde99",
+            "state": "NOT_FINISHED",
+            "won": false,
+            "levels_completed": 1,
+            "win_levels": 7,
+            "actions_taken": 1000,
+            "resets_taken": 15,
+            "level_completion_steps": [
+              [
+                1,
+                147
+              ]
+            ],
+            "wall_time_sec": 9.4471,
+            "ms_per_action": 9.4471,
+            "unique_states_visited": 434,
+            "status_mask_pixels": 87,
+            "official_rhae_score": 0.169242
+          },
+          {
+            "game_id": "tr87-cd924810",
+            "state": "NOT_FINISHED",
+            "won": false,
+            "levels_completed": 0,
+            "win_levels": 6,
+            "actions_taken": 1000,
+            "resets_taken": 7,
+            "level_completion_steps": [],
+            "wall_time_sec": 2.6362,
+            "ms_per_action": 2.6362,
+            "unique_states_visited": 725,
+            "status_mask_pixels": 92,
+            "official_rhae_score": 0.0
+          },
+          {
+            "game_id": "tu93-0768757b",
+            "state": "NOT_FINISHED",
+            "won": false,
+            "levels_completed": 0,
+            "win_levels": 9,
+            "actions_taken": 1000,
+            "resets_taken": 19,
+            "level_completion_steps": [],
+            "wall_time_sec": 1.854,
+            "ms_per_action": 1.854,
+            "unique_states_visited": 148,
+            "status_mask_pixels": 64,
+            "official_rhae_score": 0.0
+          },
+          {
+            "game_id": "vc33-5430563c",
+            "state": "NOT_FINISHED",
+            "won": false,
+            "levels_completed": 1,
+            "win_levels": 7,
+            "actions_taken": 1000,
+            "resets_taken": 18,
+            "level_completion_steps": [
+              [
+                1,
+                247
+              ]
+            ],
+            "wall_time_sec": 3.3362,
+            "ms_per_action": 3.3362,
+            "unique_states_visited": 350,
+            "status_mask_pixels": 256,
+            "official_rhae_score": 0.002868
+          },
+          {
+            "game_id": "wa30-ee6fef47",
+            "state": "NOT_FINISHED",
+            "won": false,
+            "levels_completed": 0,
+            "win_levels": 9,
+            "actions_taken": 1000,
+            "resets_taken": 4,
+            "level_completion_steps": [],
+            "wall_time_sec": 1.002,
+            "ms_per_action": 1.002,
+            "unique_states_visited": 519,
+            "status_mask_pixels": 256,
+            "official_rhae_score": 0.0
+          }
+        ]
+      },
+      "tabular_ucb_exploration": {
+        "condition": "tabular_ucb_exploration",
+        "citation": "Strehl & Littman (JCSS 2008, MBIE-EB) / Bellemare et al. (NeurIPS 2016, count-based exploration)",
+        "category": "count_based_rl",
+        "uses_visual_centroids": true,
+        "max_actions_per_game": 1000,
+        "include_undo": true,
+        "num_games": 25,
+        "total_levels_available": 183,
+        "total_levels_completed": 4,
+        "level_completion_rate_pct": 2.19,
+        "games_with_at_least_1_level_completed": 4,
+        "games_with_at_least_1_level_pct": 16.0,
+        "full_games_won": 0,
+        "official_rhae_scorecard_score_pct": 0.2762,
+        "total_actions_taken": 25000,
+        "total_resets_taken": 302,
+        "mean_ms_per_action": 3.7885,
+        "wall_time_sec": 94.712,
+        "per_game": [
+          {
+            "game_id": "ar25-0c556536",
+            "state": "NOT_FINISHED",
+            "won": false,
+            "levels_completed": 0,
+            "win_levels": 8,
+            "actions_taken": 1000,
+            "resets_taken": 4,
+            "level_completion_steps": [],
+            "wall_time_sec": 2.5882,
+            "ms_per_action": 2.5882,
+            "unique_states_visited": 340,
+            "official_rhae_score": 0.0
+          },
+          {
+            "game_id": "bp35-0a0ad940",
+            "state": "NOT_FINISHED",
+            "won": false,
+            "levels_completed": 0,
+            "win_levels": 9,
+            "actions_taken": 1000,
+            "resets_taken": 15,
+            "level_completion_steps": [],
+            "wall_time_sec": 19.7271,
+            "ms_per_action": 19.7271,
+            "unique_states_visited": 733,
+            "official_rhae_score": 0.0
+          },
+          {
+            "game_id": "cd82-fb555c5d",
+            "state": "NOT_FINISHED",
+            "won": false,
+            "levels_completed": 1,
+            "win_levels": 6,
+            "actions_taken": 1000,
+            "resets_taken": 9,
+            "level_completion_steps": [
+              [
+                1,
+                942
+              ]
+            ],
+            "wall_time_sec": 3.3005,
+            "ms_per_action": 3.3005,
+            "unique_states_visited": 654,
+            "official_rhae_score": 0.016233
+          },
+          {
+            "game_id": "cn04-2fe56bfb",
+            "state": "NOT_FINISHED",
+            "won": false,
+            "levels_completed": 0,
+            "win_levels": 6,
+            "actions_taken": 1000,
+            "resets_taken": 13,
+            "level_completion_steps": [],
+            "wall_time_sec": 2.2939,
+            "ms_per_action": 2.2939,
+            "unique_states_visited": 733,
+            "official_rhae_score": 0.0
+          },
+          {
+            "game_id": "dc22-fdcac232",
+            "state": "NOT_FINISHED",
+            "won": false,
+            "levels_completed": 0,
+            "win_levels": 6,
+            "actions_taken": 1000,
+            "resets_taken": 8,
+            "level_completion_steps": [],
+            "wall_time_sec": 4.2904,
+            "ms_per_action": 4.2904,
+            "unique_states_visited": 472,
+            "official_rhae_score": 0.0
+          },
+          {
+            "game_id": "ft09-0d8bbf25",
+            "state": "NOT_FINISHED",
+            "won": false,
+            "levels_completed": 1,
+            "win_levels": 6,
+            "actions_taken": 1000,
+            "resets_taken": 12,
+            "level_completion_steps": [
+              [
+                1,
+                153
+              ]
+            ],
+            "wall_time_sec": 2.7857,
+            "ms_per_action": 2.7857,
+            "unique_states_visited": 387,
+            "official_rhae_score": 0.376127
+          },
+          {
+            "game_id": "g50t-5849a774",
+            "state": "NOT_FINISHED",
+            "won": false,
+            "levels_completed": 0,
+            "win_levels": 7,
+            "actions_taken": 1000,
+            "resets_taken": 7,
+            "level_completion_steps": [],
+            "wall_time_sec": 2.9318,
+            "ms_per_action": 2.9318,
+            "unique_states_visited": 525,
+            "official_rhae_score": 0.0
+          },
+          {
+            "game_id": "ka59-38d34dbb",
+            "state": "NOT_FINISHED",
+            "won": false,
+            "levels_completed": 0,
+            "win_levels": 7,
+            "actions_taken": 1000,
+            "resets_taken": 9,
+            "level_completion_steps": [],
+            "wall_time_sec": 2.9023,
+            "ms_per_action": 2.9023,
+            "unique_states_visited": 645,
+            "official_rhae_score": 0.0
+          },
+          {
+            "game_id": "lf52-271a04aa",
+            "state": "NOT_FINISHED",
+            "won": false,
+            "levels_completed": 0,
+            "win_levels": 10,
+            "actions_taken": 1000,
+            "resets_taken": 14,
+            "level_completion_steps": [],
+            "wall_time_sec": 7.3653,
+            "ms_per_action": 7.3653,
+            "unique_states_visited": 74,
+            "official_rhae_score": 0.0
+          },
+          {
+            "game_id": "lp85-305b61c3",
+            "state": "NOT_FINISHED",
+            "won": false,
+            "levels_completed": 0,
+            "win_levels": 8,
+            "actions_taken": 1000,
+            "resets_taken": 8,
+            "level_completion_steps": [],
+            "wall_time_sec": 1.3923,
+            "ms_per_action": 1.3923,
+            "unique_states_visited": 42,
+            "official_rhae_score": 0.0
+          },
+          {
+            "game_id": "ls20-9607627b",
+            "state": "NOT_FINISHED",
+            "won": false,
+            "levels_completed": 0,
+            "win_levels": 7,
+            "actions_taken": 1000,
+            "resets_taken": 7,
+            "level_completion_steps": [],
+            "wall_time_sec": 3.3424,
+            "ms_per_action": 3.3424,
+            "unique_states_visited": 845,
+            "official_rhae_score": 0.0
+          },
+          {
+            "game_id": "m0r0-492f87ba",
+            "state": "NOT_FINISHED",
+            "won": false,
+            "levels_completed": 0,
+            "win_levels": 6,
+            "actions_taken": 1000,
+            "resets_taken": 6,
+            "level_completion_steps": [],
+            "wall_time_sec": 2.1136,
+            "ms_per_action": 2.1136,
+            "unique_states_visited": 560,
+            "official_rhae_score": 0.0
+          },
+          {
+            "game_id": "r11l-495a7899",
+            "state": "NOT_FINISHED",
+            "won": false,
+            "levels_completed": 1,
+            "win_levels": 6,
+            "actions_taken": 1000,
+            "resets_taken": 25,
+            "level_completion_steps": [
+              [
+                1,
+                6
+              ]
+            ],
+            "wall_time_sec": 9.1055,
+            "ms_per_action": 9.1055,
+            "unique_states_visited": 917,
+            "official_rhae_score": 4.761905
+          },
+          {
+            "game_id": "re86-8af5384d",
+            "state": "NOT_FINISHED",
+            "won": false,
+            "levels_completed": 0,
+            "win_levels": 8,
+            "actions_taken": 1000,
+            "resets_taken": 9,
+            "level_completion_steps": [],
+            "wall_time_sec": 1.2189,
+            "ms_per_action": 1.2189,
+            "unique_states_visited": 972,
+            "official_rhae_score": 0.0
+          },
+          {
+            "game_id": "s5i5-18d95033",
+            "state": "NOT_FINISHED",
+            "won": false,
+            "levels_completed": 0,
+            "win_levels": 8,
+            "actions_taken": 1000,
+            "resets_taken": 19,
+            "level_completion_steps": [],
+            "wall_time_sec": 2.6762,
+            "ms_per_action": 2.6762,
+            "unique_states_visited": 432,
+            "official_rhae_score": 0.0
+          },
+          {
+            "game_id": "sb26-7fbdac44",
+            "state": "NOT_FINISHED",
+            "won": false,
+            "levels_completed": 0,
+            "win_levels": 8,
+            "actions_taken": 1000,
+            "resets_taken": 1,
+            "level_completion_steps": [],
+            "wall_time_sec": 3.2307,
+            "ms_per_action": 3.2307,
+            "unique_states_visited": 280,
+            "official_rhae_score": 0.0
+          },
+          {
+            "game_id": "sc25-635fd71a",
+            "state": "NOT_FINISHED",
+            "won": false,
+            "levels_completed": 0,
+            "win_levels": 6,
+            "actions_taken": 1000,
+            "resets_taken": 10,
+            "level_completion_steps": [],
+            "wall_time_sec": 6.859,
+            "ms_per_action": 6.859,
+            "unique_states_visited": 511,
+            "official_rhae_score": 0.0
+          },
+          {
+            "game_id": "sk48-d8078629",
+            "state": "NOT_FINISHED",
+            "won": false,
+            "levels_completed": 0,
+            "win_levels": 8,
+            "actions_taken": 1000,
+            "resets_taken": 0,
+            "level_completion_steps": [],
+            "wall_time_sec": 1.919,
+            "ms_per_action": 1.919,
+            "unique_states_visited": 122,
+            "official_rhae_score": 0.0
+          },
+          {
+            "game_id": "sp80-589a99af",
+            "state": "NOT_FINISHED",
+            "won": false,
+            "levels_completed": 0,
+            "win_levels": 6,
+            "actions_taken": 1000,
+            "resets_taken": 33,
+            "level_completion_steps": [],
+            "wall_time_sec": 1.8328,
+            "ms_per_action": 1.8328,
+            "unique_states_visited": 297,
+            "official_rhae_score": 0.0
+          },
+          {
+            "game_id": "su15-1944f8ab",
+            "state": "NOT_FINISHED",
+            "won": false,
+            "levels_completed": 0,
+            "win_levels": 9,
+            "actions_taken": 1000,
+            "resets_taken": 28,
+            "level_completion_steps": [],
+            "wall_time_sec": 3.0248,
+            "ms_per_action": 3.0248,
+            "unique_states_visited": 135,
+            "official_rhae_score": 0.0
+          },
+          {
+            "game_id": "tn36-ef4dde99",
+            "state": "NOT_FINISHED",
+            "won": false,
+            "levels_completed": 0,
+            "win_levels": 7,
+            "actions_taken": 1000,
+            "resets_taken": 16,
+            "level_completion_steps": [],
+            "wall_time_sec": 1.8072,
+            "ms_per_action": 1.8072,
+            "unique_states_visited": 89,
+            "official_rhae_score": 0.0
+          },
+          {
+            "game_id": "tr87-cd924810",
+            "state": "NOT_FINISHED",
+            "won": false,
+            "levels_completed": 0,
+            "win_levels": 6,
+            "actions_taken": 1000,
+            "resets_taken": 7,
+            "level_completion_steps": [],
+            "wall_time_sec": 1.9967,
+            "ms_per_action": 1.9967,
+            "unique_states_visited": 980,
+            "official_rhae_score": 0.0
+          },
+          {
+            "game_id": "tu93-0768757b",
+            "state": "NOT_FINISHED",
+            "won": false,
+            "levels_completed": 0,
+            "win_levels": 9,
+            "actions_taken": 1000,
+            "resets_taken": 19,
+            "level_completion_steps": [],
+            "wall_time_sec": 0.9963,
+            "ms_per_action": 0.9963,
+            "unique_states_visited": 392,
+            "official_rhae_score": 0.0
+          },
+          {
+            "game_id": "vc33-5430563c",
+            "state": "NOT_FINISHED",
+            "won": false,
+            "levels_completed": 1,
+            "win_levels": 7,
+            "actions_taken": 1000,
+            "resets_taken": 19,
+            "level_completion_steps": [
+              [
+                1,
+                10
+              ]
+            ],
+            "wall_time_sec": 3.7177,
+            "ms_per_action": 3.7177,
+            "unique_states_visited": 377,
+            "official_rhae_score": 1.75
+          },
+          {
+            "game_id": "wa30-ee6fef47",
+            "state": "NOT_FINISHED",
+            "won": false,
+            "levels_completed": 0,
+            "win_levels": 9,
+            "actions_taken": 1000,
+            "resets_taken": 4,
+            "level_completion_steps": [],
+            "wall_time_sec": 0.6203,
+            "ms_per_action": 0.6203,
+            "unique_states_visited": 833,
+            "official_rhae_score": 0.0
+          }
+        ]
+      },
+      "empirical_dyna_uct": {
+        "condition": "empirical_dyna_uct",
+        "citation": "Kocsis & Szepesvari (ECML 2006, UCT) + Sutton (1991, Dyna empirical model)",
+        "category": "learned_model_mcts",
+        "uses_visual_centroids": true,
+        "max_actions_per_game": 1000,
+        "include_undo": true,
+        "num_games": 25,
+        "total_levels_available": 183,
+        "total_levels_completed": 3,
+        "level_completion_rate_pct": 1.64,
+        "games_with_at_least_1_level_completed": 3,
+        "games_with_at_least_1_level_pct": 12.0,
+        "full_games_won": 0,
+        "official_rhae_scorecard_score_pct": 0.0011,
+        "total_actions_taken": 25000,
+        "total_resets_taken": 282,
+        "mean_ms_per_action": 3.1237,
+        "wall_time_sec": 78.093,
+        "per_game": [
+          {
+            "game_id": "ar25-0c556536",
+            "state": "NOT_FINISHED",
+            "won": false,
+            "levels_completed": 0,
+            "win_levels": 8,
+            "actions_taken": 1000,
+            "resets_taken": 5,
+            "level_completion_steps": [],
+            "wall_time_sec": 4.3143,
+            "ms_per_action": 4.3143,
+            "unique_states_visited": 377,
+            "official_rhae_score": 0.0
+          },
+          {
+            "game_id": "bp35-0a0ad940",
+            "state": "NOT_FINISHED",
+            "won": false,
+            "levels_completed": 0,
+            "win_levels": 9,
+            "actions_taken": 1000,
+            "resets_taken": 15,
+            "level_completion_steps": [],
+            "wall_time_sec": 10.2512,
+            "ms_per_action": 10.2512,
+            "unique_states_visited": 588,
+            "official_rhae_score": 0.0
+          },
+          {
+            "game_id": "cd82-fb555c5d",
+            "state": "NOT_FINISHED",
+            "won": false,
+            "levels_completed": 0,
+            "win_levels": 6,
+            "actions_taken": 1000,
+            "resets_taken": 9,
+            "level_completion_steps": [],
+            "wall_time_sec": 2.1732,
+            "ms_per_action": 2.1732,
+            "unique_states_visited": 704,
+            "official_rhae_score": 0.0
+          },
+          {
+            "game_id": "cn04-2fe56bfb",
+            "state": "NOT_FINISHED",
+            "won": false,
+            "levels_completed": 0,
+            "win_levels": 6,
+            "actions_taken": 1000,
+            "resets_taken": 13,
+            "level_completion_steps": [],
+            "wall_time_sec": 1.6831,
+            "ms_per_action": 1.6831,
+            "unique_states_visited": 690,
+            "official_rhae_score": 0.0
+          },
+          {
+            "game_id": "dc22-fdcac232",
+            "state": "NOT_FINISHED",
+            "won": false,
+            "levels_completed": 0,
+            "win_levels": 6,
+            "actions_taken": 1000,
+            "resets_taken": 8,
+            "level_completion_steps": [],
+            "wall_time_sec": 3.449,
+            "ms_per_action": 3.449,
+            "unique_states_visited": 489,
+            "official_rhae_score": 0.0
+          },
+          {
+            "game_id": "ft09-0d8bbf25",
+            "state": "NOT_FINISHED",
+            "won": false,
+            "levels_completed": 0,
+            "win_levels": 6,
+            "actions_taken": 1000,
+            "resets_taken": 3,
+            "level_completion_steps": [],
+            "wall_time_sec": 2.6897,
+            "ms_per_action": 2.6897,
+            "unique_states_visited": 97,
+            "official_rhae_score": 0.0
+          },
+          {
+            "game_id": "g50t-5849a774",
+            "state": "NOT_FINISHED",
+            "won": false,
+            "levels_completed": 0,
+            "win_levels": 7,
+            "actions_taken": 1000,
+            "resets_taken": 7,
+            "level_completion_steps": [],
+            "wall_time_sec": 1.5441,
+            "ms_per_action": 1.5441,
+            "unique_states_visited": 636,
+            "official_rhae_score": 0.0
+          },
+          {
+            "game_id": "ka59-38d34dbb",
+            "state": "NOT_FINISHED",
+            "won": false,
+            "levels_completed": 0,
+            "win_levels": 7,
+            "actions_taken": 1000,
+            "resets_taken": 9,
+            "level_completion_steps": [],
+            "wall_time_sec": 2.0945,
+            "ms_per_action": 2.0945,
+            "unique_states_visited": 693,
+            "official_rhae_score": 0.0
+          },
+          {
+            "game_id": "lf52-271a04aa",
+            "state": "NOT_FINISHED",
+            "won": false,
+            "levels_completed": 0,
+            "win_levels": 10,
+            "actions_taken": 1000,
+            "resets_taken": 15,
+            "level_completion_steps": [],
+            "wall_time_sec": 4.946,
+            "ms_per_action": 4.946,
+            "unique_states_visited": 64,
+            "official_rhae_score": 0.0
+          },
+          {
+            "game_id": "lp85-305b61c3",
+            "state": "NOT_FINISHED",
+            "won": false,
+            "levels_completed": 1,
+            "win_levels": 8,
+            "actions_taken": 1000,
+            "resets_taken": 4,
+            "level_completion_steps": [
+              [
+                1,
+                621
+              ]
+            ],
+            "wall_time_sec": 2.1427,
+            "ms_per_action": 2.1427,
+            "unique_states_visited": 97,
+            "official_rhae_score": 0.002082
+          },
+          {
+            "game_id": "ls20-9607627b",
+            "state": "NOT_FINISHED",
+            "won": false,
+            "levels_completed": 0,
+            "win_levels": 7,
+            "actions_taken": 1000,
+            "resets_taken": 7,
+            "level_completion_steps": [],
+            "wall_time_sec": 1.9983,
+            "ms_per_action": 1.9983,
+            "unique_states_visited": 847,
+            "official_rhae_score": 0.0
+          },
+          {
+            "game_id": "m0r0-492f87ba",
+            "state": "NOT_FINISHED",
+            "won": false,
+            "levels_completed": 0,
+            "win_levels": 6,
+            "actions_taken": 1000,
+            "resets_taken": 6,
+            "level_completion_steps": [],
+            "wall_time_sec": 1.9995,
+            "ms_per_action": 1.9995,
+            "unique_states_visited": 776,
+            "official_rhae_score": 0.0
+          },
+          {
+            "game_id": "r11l-495a7899",
+            "state": "NOT_FINISHED",
+            "won": false,
+            "levels_completed": 0,
+            "win_levels": 6,
+            "actions_taken": 1000,
+            "resets_taken": 16,
+            "level_completion_steps": [],
+            "wall_time_sec": 4.5565,
+            "ms_per_action": 4.5565,
+            "unique_states_visited": 719,
+            "official_rhae_score": 0.0
+          },
+          {
+            "game_id": "re86-8af5384d",
+            "state": "NOT_FINISHED",
+            "won": false,
+            "levels_completed": 0,
+            "win_levels": 8,
+            "actions_taken": 1000,
+            "resets_taken": 9,
+            "level_completion_steps": [],
+            "wall_time_sec": 1.0449,
+            "ms_per_action": 1.0449,
+            "unique_states_visited": 807,
+            "official_rhae_score": 0.0
+          },
+          {
+            "game_id": "s5i5-18d95033",
+            "state": "NOT_FINISHED",
+            "won": false,
+            "levels_completed": 0,
+            "win_levels": 8,
+            "actions_taken": 1000,
+            "resets_taken": 19,
+            "level_completion_steps": [],
+            "wall_time_sec": 4.0588,
+            "ms_per_action": 4.0588,
+            "unique_states_visited": 589,
+            "official_rhae_score": 0.0
+          },
+          {
+            "game_id": "sb26-7fbdac44",
+            "state": "NOT_FINISHED",
+            "won": false,
+            "levels_completed": 0,
+            "win_levels": 8,
+            "actions_taken": 1000,
+            "resets_taken": 2,
+            "level_completion_steps": [],
+            "wall_time_sec": 3.8481,
+            "ms_per_action": 3.8481,
+            "unique_states_visited": 255,
+            "official_rhae_score": 0.0
+          },
+          {
+            "game_id": "sc25-635fd71a",
+            "state": "NOT_FINISHED",
+            "won": false,
+            "levels_completed": 0,
+            "win_levels": 6,
+            "actions_taken": 1000,
+            "resets_taken": 9,
+            "level_completion_steps": [],
+            "wall_time_sec": 5.9711,
+            "ms_per_action": 5.9711,
+            "unique_states_visited": 438,
+            "official_rhae_score": 0.0
+          },
+          {
+            "game_id": "sk48-d8078629",
+            "state": "NOT_FINISHED",
+            "won": false,
+            "levels_completed": 1,
+            "win_levels": 8,
+            "actions_taken": 1000,
+            "resets_taken": 1,
+            "level_completion_steps": [
+              [
+                1,
+                739
+              ]
+            ],
+            "wall_time_sec": 4.1767,
+            "ms_per_action": 4.1767,
+            "unique_states_visited": 297,
+            "official_rhae_score": 0.018926
+          },
+          {
+            "game_id": "sp80-589a99af",
+            "state": "NOT_FINISHED",
+            "won": false,
+            "levels_completed": 1,
+            "win_levels": 6,
+            "actions_taken": 1000,
+            "resets_taken": 32,
+            "level_completion_steps": [
+              [
+                1,
+                978
+              ]
+            ],
+            "wall_time_sec": 2.8036,
+            "ms_per_action": 2.8036,
+            "unique_states_visited": 539,
+            "official_rhae_score": 0.007572
+          },
+          {
+            "game_id": "su15-1944f8ab",
+            "state": "NOT_FINISHED",
+            "won": false,
+            "levels_completed": 0,
+            "win_levels": 9,
+            "actions_taken": 1000,
+            "resets_taken": 28,
+            "level_completion_steps": [],
+            "wall_time_sec": 3.1204,
+            "ms_per_action": 3.1204,
+            "unique_states_visited": 355,
+            "official_rhae_score": 0.0
+          },
+          {
+            "game_id": "tn36-ef4dde99",
+            "state": "NOT_FINISHED",
+            "won": false,
+            "levels_completed": 0,
+            "win_levels": 7,
+            "actions_taken": 1000,
+            "resets_taken": 16,
+            "level_completion_steps": [],
+            "wall_time_sec": 2.1838,
+            "ms_per_action": 2.1838,
+            "unique_states_visited": 99,
+            "official_rhae_score": 0.0
+          },
+          {
+            "game_id": "tr87-cd924810",
+            "state": "NOT_FINISHED",
+            "won": false,
+            "levels_completed": 0,
+            "win_levels": 6,
+            "actions_taken": 1000,
+            "resets_taken": 7,
+            "level_completion_steps": [],
+            "wall_time_sec": 1.6595,
+            "ms_per_action": 1.6595,
+            "unique_states_visited": 980,
+            "official_rhae_score": 0.0
+          },
+          {
+            "game_id": "tu93-0768757b",
+            "state": "NOT_FINISHED",
+            "won": false,
+            "levels_completed": 0,
+            "win_levels": 9,
+            "actions_taken": 1000,
+            "resets_taken": 19,
+            "level_completion_steps": [],
+            "wall_time_sec": 1.346,
+            "ms_per_action": 1.346,
+            "unique_states_visited": 549,
+            "official_rhae_score": 0.0
+          },
+          {
+            "game_id": "vc33-5430563c",
+            "state": "NOT_FINISHED",
+            "won": false,
+            "levels_completed": 0,
+            "win_levels": 7,
+            "actions_taken": 1000,
+            "resets_taken": 19,
+            "level_completion_steps": [],
+            "wall_time_sec": 2.2732,
+            "ms_per_action": 2.2732,
+            "unique_states_visited": 208,
+            "official_rhae_score": 0.0
+          },
+          {
+            "game_id": "wa30-ee6fef47",
+            "state": "NOT_FINISHED",
+            "won": false,
+            "levels_completed": 0,
+            "win_levels": 9,
+            "actions_taken": 1000,
+            "resets_taken": 4,
+            "level_completion_steps": [],
+            "wall_time_sec": 1.3248,
+            "ms_per_action": 1.3248,
+            "unique_states_visited": 787,
+            "official_rhae_score": 0.0
+          }
+        ]
+      }
+    },
+    "darksnail_live_verification": null,
+    "darksnail_pinned_references": {
+      "darksnail_r4_v4_cpu": {
+        "source_receipt": "darksnail_r4_arc3_cpu_v4_summary.json",
+        "source_receipt_sha256": "c157d6a879a263e8fac354672b3e16ce4a7a9e88ca87d394302be6badadcf30b",
+        "max_actions_per_game": 1000,
+        "num_games": 25,
+        "total_levels_available": 183,
+        "total_levels_completed": 69,
+        "level_completion_rate_pct": 37.7,
+        "games_with_at_least_1_level_completed": 25,
+        "full_games_won": 5,
+        "official_rhae_scorecard_score_pct": 22.744,
+        "wall_time_sec": 569.27,
+        "per_game_aligned": [
+          {
+            "game_id": "ar25-0c556536",
+            "levels_completed": 1,
+            "win_levels": 8,
+            "won": false,
+            "actions_taken": 1000,
+            "official_rhae_score": 0.096148
+          },
+          {
+            "game_id": "bp35-0a0ad940",
+            "levels_completed": 1,
+            "win_levels": 9,
+            "won": false,
+            "actions_taken": 1000,
+            "official_rhae_score": 0.025773
+          },
+          {
+            "game_id": "cd82-fb555c5d",
+            "levels_completed": 2,
+            "win_levels": 6,
+            "won": false,
+            "actions_taken": 1000,
+            "official_rhae_score": 0.438297
+          },
+          {
+            "game_id": "cn04-2fe56bfb",
+            "levels_completed": 6,
+            "win_levels": 6,
+            "won": true,
+            "actions_taken": 186,
+            "official_rhae_score": 100.0
+          },
+          {
+            "game_id": "dc22-fdcac232",
+            "levels_completed": 1,
+            "win_levels": 6,
+            "won": false,
+            "actions_taken": 1000,
+            "official_rhae_score": 0.042031
+          },
+          {
+            "game_id": "ft09-0d8bbf25",
+            "levels_completed": 1,
+            "win_levels": 6,
+            "won": false,
+            "actions_taken": 1000,
+            "official_rhae_score": 0.022979
+          },
+          {
+            "game_id": "g50t-5849a774",
+            "levels_completed": 1,
+            "win_levels": 7,
+            "won": false,
+            "actions_taken": 1000,
+            "official_rhae_score": 0.027742
+          },
+          {
+            "game_id": "ka59-38d34dbb",
+            "levels_completed": 5,
+            "win_levels": 7,
+            "won": false,
+            "actions_taken": 1000,
+            "official_rhae_score": 20.50113
+          },
+          {
+            "game_id": "lf52-271a04aa",
+            "levels_completed": 1,
+            "win_levels": 10,
+            "won": false,
+            "actions_taken": 1000,
+            "official_rhae_score": 0.251733
+          },
+          {
+            "game_id": "lp85-305b61c3",
+            "levels_completed": 1,
+            "win_levels": 8,
+            "won": false,
+            "actions_taken": 1000,
+            "official_rhae_score": 2.777778
+          },
+          {
+            "game_id": "ls20-9607627b",
+            "levels_completed": 1,
+            "win_levels": 7,
+            "won": false,
+            "actions_taken": 1000,
+            "official_rhae_score": 0.040734
+          },
+          {
+            "game_id": "m0r0-492f87ba",
+            "levels_completed": 1,
+            "win_levels": 6,
+            "won": false,
+            "actions_taken": 1000,
+            "official_rhae_score": 1.416765
+          },
+          {
+            "game_id": "r11l-495a7899",
+            "levels_completed": 1,
+            "win_levels": 6,
+            "won": false,
+            "actions_taken": 1000,
+            "official_rhae_score": 0.103813
+          },
+          {
+            "game_id": "re86-8af5384d",
+            "levels_completed": 8,
+            "win_levels": 8,
+            "won": true,
+            "actions_taken": 611,
+            "official_rhae_score": 100.0
+          },
+          {
+            "game_id": "s5i5-18d95033",
+            "levels_completed": 1,
+            "win_levels": 8,
+            "won": false,
+            "actions_taken": 1000,
+            "official_rhae_score": 0.002242
+          },
+          {
+            "game_id": "sb26-7fbdac44",
+            "levels_completed": 8,
+            "win_levels": 8,
+            "won": true,
+            "actions_taken": 124,
+            "official_rhae_score": 100.0
+          },
+          {
+            "game_id": "sc25-635fd71a",
+            "levels_completed": 2,
+            "win_levels": 6,
+            "won": false,
+            "actions_taken": 1000,
+            "official_rhae_score": 0.312844
+          },
+          {
+            "game_id": "sk48-d8078629",
+            "levels_completed": 8,
+            "win_levels": 8,
+            "won": true,
+            "actions_taken": 498,
+            "official_rhae_score": 100.0
+          },
+          {
+            "game_id": "sp80-589a99af",
+            "levels_completed": 1,
+            "win_levels": 6,
+            "won": false,
+            "actions_taken": 1000,
+            "official_rhae_score": 3.917175
+          },
+          {
+            "game_id": "su15-1944f8ab",
+            "levels_completed": 1,
+            "win_levels": 9,
+            "won": false,
+            "actions_taken": 1000,
+            "official_rhae_score": 2.222222
+          },
+          {
+            "game_id": "tn36-ef4dde99",
+            "levels_completed": 1,
+            "win_levels": 7,
+            "won": false,
+            "actions_taken": 1000,
+            "official_rhae_score": 3.571429
+          },
+          {
+            "game_id": "tr87-cd924810",
+            "levels_completed": 6,
+            "win_levels": 6,
+            "won": true,
+            "actions_taken": 216,
+            "official_rhae_score": 100.0
+          },
+          {
+            "game_id": "tu93-0768757b",
+            "levels_completed": 3,
+            "win_levels": 9,
+            "won": false,
+            "actions_taken": 1000,
+            "official_rhae_score": 0.895268
+          },
+          {
+            "game_id": "vc33-5430563c",
+            "levels_completed": 2,
+            "win_levels": 7,
+            "won": false,
+            "actions_taken": 1000,
+            "official_rhae_score": 4.18914
+          },
+          {
+            "game_id": "wa30-ee6fef47",
+            "levels_completed": 5,
+            "win_levels": 9,
+            "won": false,
+            "actions_taken": 1000,
+            "official_rhae_score": 27.745098
+          }
+        ]
+      },
+      "darksnail_v030_cpu": {
+        "source_receipt": "darksnail_v030_arc3_cpu_summary.json",
+        "source_receipt_sha256": "6a47e6d6aa92e70599c9334cfab0a982cddc7d1abeba42909b1b2239ab46286d",
+        "max_actions_per_game": 1000,
+        "num_games": 25,
+        "total_levels_available": 183,
+        "total_levels_completed": 67,
+        "level_completion_rate_pct": 36.61,
+        "games_with_at_least_1_level_completed": 25,
+        "full_games_won": 5,
+        "official_rhae_scorecard_score_pct": 22.5867,
+        "wall_time_sec": 740.1,
+        "per_game_aligned": [
+          {
+            "game_id": "ar25-0c556536",
+            "levels_completed": 1,
+            "win_levels": 8,
+            "won": false,
+            "actions_taken": 1000,
+            "official_rhae_score": 0.096148
+          },
+          {
+            "game_id": "bp35-0a0ad940",
+            "levels_completed": 1,
+            "win_levels": 9,
+            "won": false,
+            "actions_taken": 1000,
+            "official_rhae_score": 0.025773
+          },
+          {
+            "game_id": "cd82-fb555c5d",
+            "levels_completed": 2,
+            "win_levels": 6,
+            "won": false,
+            "actions_taken": 1000,
+            "official_rhae_score": 0.438297
+          },
+          {
+            "game_id": "cn04-2fe56bfb",
+            "levels_completed": 6,
+            "win_levels": 6,
+            "won": true,
+            "actions_taken": 186,
+            "official_rhae_score": 100.0
+          },
+          {
+            "game_id": "dc22-fdcac232",
+            "levels_completed": 1,
+            "win_levels": 6,
+            "won": false,
+            "actions_taken": 1000,
+            "official_rhae_score": 0.042031
+          },
+          {
+            "game_id": "ft09-0d8bbf25",
+            "levels_completed": 1,
+            "win_levels": 6,
+            "won": false,
+            "actions_taken": 1000,
+            "official_rhae_score": 0.022979
+          },
+          {
+            "game_id": "g50t-5849a774",
+            "levels_completed": 1,
+            "win_levels": 7,
+            "won": false,
+            "actions_taken": 1000,
+            "official_rhae_score": 0.027742
+          },
+          {
+            "game_id": "ka59-38d34dbb",
+            "levels_completed": 3,
+            "win_levels": 7,
+            "won": false,
+            "actions_taken": 1000,
+            "official_rhae_score": 16.56893
+          },
+          {
+            "game_id": "lf52-271a04aa",
+            "levels_completed": 1,
+            "win_levels": 10,
+            "won": false,
+            "actions_taken": 1000,
+            "official_rhae_score": 0.251733
+          },
+          {
+            "game_id": "lp85-305b61c3",
+            "levels_completed": 1,
+            "win_levels": 8,
+            "won": false,
+            "actions_taken": 1000,
+            "official_rhae_score": 2.777778
+          },
+          {
+            "game_id": "ls20-9607627b",
+            "levels_completed": 1,
+            "win_levels": 7,
+            "won": false,
+            "actions_taken": 1000,
+            "official_rhae_score": 0.040734
+          },
+          {
+            "game_id": "m0r0-492f87ba",
+            "levels_completed": 1,
+            "win_levels": 6,
+            "won": false,
+            "actions_taken": 1000,
+            "official_rhae_score": 1.416765
+          },
+          {
+            "game_id": "r11l-495a7899",
+            "levels_completed": 1,
+            "win_levels": 6,
+            "won": false,
+            "actions_taken": 1000,
+            "official_rhae_score": 0.103813
+          },
+          {
+            "game_id": "re86-8af5384d",
+            "levels_completed": 8,
+            "win_levels": 8,
+            "won": true,
+            "actions_taken": 611,
+            "official_rhae_score": 100.0
+          },
+          {
+            "game_id": "s5i5-18d95033",
+            "levels_completed": 1,
+            "win_levels": 8,
+            "won": false,
+            "actions_taken": 1000,
+            "official_rhae_score": 0.002242
+          },
+          {
+            "game_id": "sb26-7fbdac44",
+            "levels_completed": 8,
+            "win_levels": 8,
+            "won": true,
+            "actions_taken": 124,
+            "official_rhae_score": 100.0
+          },
+          {
+            "game_id": "sc25-635fd71a",
+            "levels_completed": 2,
+            "win_levels": 6,
+            "won": false,
+            "actions_taken": 1000,
+            "official_rhae_score": 0.312844
+          },
+          {
+            "game_id": "sk48-d8078629",
+            "levels_completed": 8,
+            "win_levels": 8,
+            "won": true,
+            "actions_taken": 498,
+            "official_rhae_score": 100.0
+          },
+          {
+            "game_id": "sp80-589a99af",
+            "levels_completed": 1,
+            "win_levels": 6,
+            "won": false,
+            "actions_taken": 1000,
+            "official_rhae_score": 3.917175
+          },
+          {
+            "game_id": "su15-1944f8ab",
+            "levels_completed": 1,
+            "win_levels": 9,
+            "won": false,
+            "actions_taken": 1000,
+            "official_rhae_score": 2.222222
+          },
+          {
+            "game_id": "tn36-ef4dde99",
+            "levels_completed": 1,
+            "win_levels": 7,
+            "won": false,
+            "actions_taken": 1000,
+            "official_rhae_score": 3.571429
+          },
+          {
+            "game_id": "tr87-cd924810",
+            "levels_completed": 6,
+            "win_levels": 6,
+            "won": true,
+            "actions_taken": 216,
+            "official_rhae_score": 100.0
+          },
+          {
+            "game_id": "tu93-0768757b",
+            "levels_completed": 3,
+            "win_levels": 9,
+            "won": false,
+            "actions_taken": 1000,
+            "official_rhae_score": 0.895268
+          },
+          {
+            "game_id": "vc33-5430563c",
+            "levels_completed": 2,
+            "win_levels": 7,
+            "won": false,
+            "actions_taken": 1000,
+            "official_rhae_score": 4.18914
+          },
+          {
+            "game_id": "wa30-ee6fef47",
+            "levels_completed": 5,
+            "win_levels": 9,
+            "won": false,
+            "actions_taken": 1000,
+            "official_rhae_score": 27.745098
+          }
+        ]
+      }
+    },
+    "dual_budget_human_feasible_6games": {
+      "game_ids": [
+        "dc22",
+        "lf52",
+        "m0r0",
+        "re86",
+        "sk48",
+        "wa30"
+      ],
+      "max_actions_per_game": 2500,
+      "rationale": "Six public games have 1x human baseline action sums strictly > 1,000 (dc22=1228, lf52=1339, m0r0=1107, re86=1255, sk48=1070, wa30=1843); max_actions=2500 verifies human-feasible regime without reading metadata.json.",
+      "conditions": {
+        "sdk_random": {
+          "condition": "sdk_random",
+          "citation": "ARC Prize Foundation, arcprize/ARC-AGI-3-Agents (agents/templates/random_agent.py, 2026)",
+          "category": "random_baseline",
+          "uses_visual_centroids": false,
+          "max_actions_per_game": 2500,
+          "include_undo": true,
+          "num_games": 6,
+          "total_levels_available": 47,
+          "total_levels_completed": 0,
+          "level_completion_rate_pct": 0.0,
+          "games_with_at_least_1_level_completed": 0,
+          "games_with_at_least_1_level_pct": 0.0,
+          "full_games_won": 0,
+          "official_rhae_scorecard_score_pct": 0.0,
+          "total_actions_taken": 15000,
+          "total_resets_taken": 104,
+          "mean_ms_per_action": 1.0308,
+          "wall_time_sec": 15.461,
+          "per_game": [
+            {
+              "game_id": "dc22-fdcac232",
+              "state": "NOT_FINISHED",
+              "won": false,
+              "levels_completed": 0,
+              "win_levels": 6,
+              "actions_taken": 2500,
+              "resets_taken": 19,
+              "level_completion_steps": [],
+              "wall_time_sec": 3.6683,
+              "ms_per_action": 1.4673,
+              "unique_states_visited": 943,
+              "official_rhae_score": 0.0
+            },
+            {
+              "game_id": "lf52-271a04aa",
+              "state": "NOT_FINISHED",
+              "won": false,
+              "levels_completed": 0,
+              "win_levels": 10,
+              "actions_taken": 2500,
+              "resets_taken": 25,
+              "level_completion_steps": [],
+              "wall_time_sec": 5.3963,
+              "ms_per_action": 2.1585,
+              "unique_states_visited": 257,
+              "official_rhae_score": 0.0
+            },
+            {
+              "game_id": "m0r0-492f87ba",
+              "state": "NOT_FINISHED",
+              "won": false,
+              "levels_completed": 0,
+              "win_levels": 6,
+              "actions_taken": 2500,
+              "resets_taken": 16,
+              "level_completion_steps": [],
+              "wall_time_sec": 1.9205,
+              "ms_per_action": 0.7682,
+              "unique_states_visited": 1454,
+              "official_rhae_score": 0.0
+            },
+            {
+              "game_id": "re86-8af5384d",
+              "state": "NOT_FINISHED",
+              "won": false,
+              "levels_completed": 0,
+              "win_levels": 8,
+              "actions_taken": 2500,
+              "resets_taken": 24,
+              "level_completion_steps": [],
+              "wall_time_sec": 1.5372,
+              "ms_per_action": 0.6149,
+              "unique_states_visited": 2383,
+              "official_rhae_score": 0.0
+            },
+            {
+              "game_id": "sk48-d8078629",
+              "state": "NOT_FINISHED",
+              "won": false,
+              "levels_completed": 0,
+              "win_levels": 8,
+              "actions_taken": 2500,
+              "resets_taken": 8,
+              "level_completion_steps": [],
+              "wall_time_sec": 1.995,
+              "ms_per_action": 0.798,
+              "unique_states_visited": 1278,
+              "official_rhae_score": 0.0
+            },
+            {
+              "game_id": "wa30-ee6fef47",
+              "state": "NOT_FINISHED",
+              "won": false,
+              "levels_completed": 0,
+              "win_levels": 9,
+              "actions_taken": 2500,
+              "resets_taken": 12,
+              "level_completion_steps": [],
+              "wall_time_sec": 0.8591,
+              "ms_per_action": 0.3436,
+              "unique_states_visited": 2014,
+              "official_rhae_score": 0.0
+            }
+          ]
+        },
+        "blind_cyclic_probe": {
+          "condition": "blind_cyclic_probe",
+          "citation": "Liew Keong Han, arXiv:2605.25931 (May 2026) \u2014 blind probing reachability floor",
+          "category": "blind_probing",
+          "uses_visual_centroids": false,
+          "max_actions_per_game": 2500,
+          "include_undo": true,
+          "num_games": 6,
+          "total_levels_available": 47,
+          "total_levels_completed": 0,
+          "level_completion_rate_pct": 0.0,
+          "games_with_at_least_1_level_completed": 0,
+          "games_with_at_least_1_level_pct": 0.0,
+          "full_games_won": 0,
+          "official_rhae_scorecard_score_pct": 0.0,
+          "total_actions_taken": 15000,
+          "total_resets_taken": 115,
+          "mean_ms_per_action": 0.8788,
+          "wall_time_sec": 13.182,
+          "per_game": [
+            {
+              "game_id": "dc22-fdcac232",
+              "state": "NOT_FINISHED",
+              "won": false,
+              "levels_completed": 0,
+              "win_levels": 6,
+              "actions_taken": 2500,
+              "resets_taken": 19,
+              "level_completion_steps": [],
+              "wall_time_sec": 2.1682,
+              "ms_per_action": 0.8673,
+              "unique_states_visited": 0,
+              "official_rhae_score": 0.0
+            },
+            {
+              "game_id": "lf52-271a04aa",
+              "state": "NOT_FINISHED",
+              "won": false,
+              "levels_completed": 0,
+              "win_levels": 10,
+              "actions_taken": 2500,
+              "resets_taken": 38,
+              "level_completion_steps": [],
+              "wall_time_sec": 6.3871,
+              "ms_per_action": 2.5548,
+              "unique_states_visited": 0,
+              "official_rhae_score": 0.0
+            },
+            {
+              "game_id": "m0r0-492f87ba",
+              "state": "NOT_FINISHED",
+              "won": false,
+              "levels_completed": 0,
+              "win_levels": 6,
+              "actions_taken": 2500,
+              "resets_taken": 16,
+              "level_completion_steps": [],
+              "wall_time_sec": 1.1944,
+              "ms_per_action": 0.4778,
+              "unique_states_visited": 0,
+              "official_rhae_score": 0.0
+            },
+            {
+              "game_id": "re86-8af5384d",
+              "state": "NOT_FINISHED",
+              "won": false,
+              "levels_completed": 0,
+              "win_levels": 8,
+              "actions_taken": 2500,
+              "resets_taken": 24,
+              "level_completion_steps": [],
+              "wall_time_sec": 1.1998,
+              "ms_per_action": 0.4799,
+              "unique_states_visited": 0,
+              "official_rhae_score": 0.0
+            },
+            {
+              "game_id": "sk48-d8078629",
+              "state": "NOT_FINISHED",
+              "won": false,
+              "levels_completed": 0,
+              "win_levels": 8,
+              "actions_taken": 2500,
+              "resets_taken": 6,
+              "level_completion_steps": [],
+              "wall_time_sec": 1.527,
+              "ms_per_action": 0.6108,
+              "unique_states_visited": 0,
+              "official_rhae_score": 0.0
+            },
+            {
+              "game_id": "wa30-ee6fef47",
+              "state": "NOT_FINISHED",
+              "won": false,
+              "levels_completed": 0,
+              "win_levels": 9,
+              "actions_taken": 2500,
+              "resets_taken": 12,
+              "level_completion_steps": [],
+              "wall_time_sec": 0.6383,
+              "ms_per_action": 0.2553,
+              "unique_states_visited": 0,
+              "official_rhae_score": 0.0
+            }
+          ]
+        },
+        "frontier_bfs_raw": {
+          "condition": "frontier_bfs_raw",
+          "citation": "Standard deterministic state-space frontier BFS + scipy.ndimage.label centroids",
+          "category": "graph_search_raw",
+          "uses_visual_centroids": true,
+          "max_actions_per_game": 2500,
+          "include_undo": true,
+          "num_games": 6,
+          "total_levels_available": 47,
+          "total_levels_completed": 0,
+          "level_completion_rate_pct": 0.0,
+          "games_with_at_least_1_level_completed": 0,
+          "games_with_at_least_1_level_pct": 0.0,
+          "full_games_won": 0,
+          "official_rhae_scorecard_score_pct": 0.0,
+          "total_actions_taken": 15000,
+          "total_resets_taken": 118,
+          "mean_ms_per_action": 1.6042,
+          "wall_time_sec": 24.063,
+          "per_game": [
+            {
+              "game_id": "dc22-fdcac232",
+              "state": "NOT_FINISHED",
+              "won": false,
+              "levels_completed": 0,
+              "win_levels": 6,
+              "actions_taken": 2500,
+              "resets_taken": 19,
+              "level_completion_steps": [],
+              "wall_time_sec": 5.3054,
+              "ms_per_action": 2.1222,
+              "unique_states_visited": 1039,
+              "official_rhae_score": 0.0
+            },
+            {
+              "game_id": "lf52-271a04aa",
+              "state": "NOT_FINISHED",
+              "won": false,
+              "levels_completed": 0,
+              "win_levels": 10,
+              "actions_taken": 2500,
+              "resets_taken": 37,
+              "level_completion_steps": [],
+              "wall_time_sec": 8.9714,
+              "ms_per_action": 3.5886,
+              "unique_states_visited": 128,
+              "official_rhae_score": 0.0
+            },
+            {
+              "game_id": "m0r0-492f87ba",
+              "state": "NOT_FINISHED",
+              "won": false,
+              "levels_completed": 0,
+              "win_levels": 6,
+              "actions_taken": 2500,
+              "resets_taken": 16,
+              "level_completion_steps": [],
+              "wall_time_sec": 3.054,
+              "ms_per_action": 1.2216,
+              "unique_states_visited": 1645,
+              "official_rhae_score": 0.0
+            },
+            {
+              "game_id": "re86-8af5384d",
+              "state": "NOT_FINISHED",
+              "won": false,
+              "levels_completed": 0,
+              "win_levels": 8,
+              "actions_taken": 2500,
+              "resets_taken": 24,
+              "level_completion_steps": [],
+              "wall_time_sec": 1.1405,
+              "ms_per_action": 0.4562,
+              "unique_states_visited": 1777,
+              "official_rhae_score": 0.0
+            },
+            {
+              "game_id": "sk48-d8078629",
+              "state": "NOT_FINISHED",
+              "won": false,
+              "levels_completed": 0,
+              "win_levels": 8,
+              "actions_taken": 2500,
+              "resets_taken": 10,
+              "level_completion_steps": [],
+              "wall_time_sec": 4.7941,
+              "ms_per_action": 1.9176,
+              "unique_states_visited": 965,
+              "official_rhae_score": 0.0
+            },
+            {
+              "game_id": "wa30-ee6fef47",
+              "state": "NOT_FINISHED",
+              "won": false,
+              "levels_completed": 0,
+              "win_levels": 9,
+              "actions_taken": 2500,
+              "resets_taken": 12,
+              "level_completion_steps": [],
+              "wall_time_sec": 0.7276,
+              "ms_per_action": 0.2911,
+              "unique_states_visited": 1467,
+              "official_rhae_score": 0.0
+            }
+          ]
+        },
+        "rudakov_graph_explore": {
+          "condition": "rudakov_graph_explore",
+          "citation": "Rudakov, Shock & Cowley, arXiv:2512.24156 (Dec 2025) / arc-agi-3-just-explore",
+          "category": "graph_exploration_salience",
+          "uses_visual_centroids": true,
+          "max_actions_per_game": 2500,
+          "include_undo": true,
+          "num_games": 6,
+          "total_levels_available": 47,
+          "total_levels_completed": 2,
+          "level_completion_rate_pct": 4.26,
+          "games_with_at_least_1_level_completed": 2,
+          "games_with_at_least_1_level_pct": 33.33,
+          "full_games_won": 0,
+          "official_rhae_scorecard_score_pct": 0.0008,
+          "total_actions_taken": 15000,
+          "total_resets_taken": 86,
+          "mean_ms_per_action": 3.1494,
+          "wall_time_sec": 47.241,
+          "per_game": [
+            {
+              "game_id": "dc22-fdcac232",
+              "state": "NOT_FINISHED",
+              "won": false,
+              "levels_completed": 0,
+              "win_levels": 6,
+              "actions_taken": 2500,
+              "resets_taken": 21,
+              "level_completion_steps": [],
+              "wall_time_sec": 4.4744,
+              "ms_per_action": 1.7898,
+              "unique_states_visited": 416,
+              "status_mask_pixels": 68,
+              "official_rhae_score": 0.0
+            },
+            {
+              "game_id": "lf52-271a04aa",
+              "state": "NOT_FINISHED",
+              "won": false,
+              "levels_completed": 1,
+              "win_levels": 10,
+              "actions_taken": 2500,
+              "resets_taken": 5,
+              "level_completion_steps": [
+                [
+                  1,
+                  810
+                ]
+              ],
+              "wall_time_sec": 9.1583,
+              "ms_per_action": 3.6633,
+              "unique_states_visited": 440,
+              "status_mask_pixels": 109,
+              "official_rhae_score": 0.002838
+            },
+            {
+              "game_id": "m0r0-492f87ba",
+              "state": "NOT_FINISHED",
+              "won": false,
+              "levels_completed": 1,
+              "win_levels": 6,
+              "actions_taken": 2500,
+              "resets_taken": 15,
+              "level_completion_steps": [
+                [
+                  1,
+                  1476
+                ]
+              ],
+              "wall_time_sec": 13.3121,
+              "ms_per_action": 5.3248,
+              "unique_states_visited": 888,
+              "status_mask_pixels": 128,
+              "official_rhae_score": 0.001967
+            },
+            {
+              "game_id": "re86-8af5384d",
+              "state": "NOT_FINISHED",
+              "won": false,
+              "levels_completed": 0,
+              "win_levels": 8,
+              "actions_taken": 2500,
+              "resets_taken": 24,
+              "level_completion_steps": [],
+              "wall_time_sec": 4.1947,
+              "ms_per_action": 1.6779,
+              "unique_states_visited": 1330,
+              "status_mask_pixels": 255,
+              "official_rhae_score": 0.0
+            },
+            {
+              "game_id": "sk48-d8078629",
+              "state": "NOT_FINISHED",
+              "won": false,
+              "levels_completed": 0,
+              "win_levels": 8,
+              "actions_taken": 2500,
+              "resets_taken": 9,
+              "level_completion_steps": [],
+              "wall_time_sec": 13.04,
+              "ms_per_action": 5.216,
+              "unique_states_visited": 1031,
+              "status_mask_pixels": 8,
+              "official_rhae_score": 0.0
+            },
+            {
+              "game_id": "wa30-ee6fef47",
+              "state": "NOT_FINISHED",
+              "won": false,
+              "levels_completed": 0,
+              "win_levels": 9,
+              "actions_taken": 2500,
+              "resets_taken": 12,
+              "level_completion_steps": [],
+              "wall_time_sec": 2.9199,
+              "ms_per_action": 1.168,
+              "unique_states_visited": 1043,
+              "status_mask_pixels": 256,
+              "official_rhae_score": 0.0
+            }
+          ]
+        },
+        "tabular_ucb_exploration": {
+          "condition": "tabular_ucb_exploration",
+          "citation": "Strehl & Littman (JCSS 2008, MBIE-EB) / Bellemare et al. (NeurIPS 2016, count-based exploration)",
+          "category": "count_based_rl",
+          "uses_visual_centroids": true,
+          "max_actions_per_game": 2500,
+          "include_undo": true,
+          "num_games": 6,
+          "total_levels_available": 47,
+          "total_levels_completed": 0,
+          "level_completion_rate_pct": 0.0,
+          "games_with_at_least_1_level_completed": 0,
+          "games_with_at_least_1_level_pct": 0.0,
+          "full_games_won": 0,
+          "official_rhae_scorecard_score_pct": 0.0,
+          "total_actions_taken": 15000,
+          "total_resets_taken": 108,
+          "mean_ms_per_action": 3.1378,
+          "wall_time_sec": 47.068,
+          "per_game": [
+            {
+              "game_id": "dc22-fdcac232",
+              "state": "NOT_FINISHED",
+              "won": false,
+              "levels_completed": 0,
+              "win_levels": 6,
+              "actions_taken": 2500,
+              "resets_taken": 20,
+              "level_completion_steps": [],
+              "wall_time_sec": 10.8281,
+              "ms_per_action": 4.3312,
+              "unique_states_visited": 957,
+              "official_rhae_score": 0.0
+            },
+            {
+              "game_id": "lf52-271a04aa",
+              "state": "NOT_FINISHED",
+              "won": false,
+              "levels_completed": 0,
+              "win_levels": 10,
+              "actions_taken": 2500,
+              "resets_taken": 35,
+              "level_completion_steps": [],
+              "wall_time_sec": 22.5437,
+              "ms_per_action": 9.0175,
+              "unique_states_visited": 86,
+              "official_rhae_score": 0.0
+            },
+            {
+              "game_id": "m0r0-492f87ba",
+              "state": "NOT_FINISHED",
+              "won": false,
+              "levels_completed": 0,
+              "win_levels": 6,
+              "actions_taken": 2500,
+              "resets_taken": 16,
+              "level_completion_steps": [],
+              "wall_time_sec": 4.7466,
+              "ms_per_action": 1.8986,
+              "unique_states_visited": 1029,
+              "official_rhae_score": 0.0
+            },
+            {
+              "game_id": "re86-8af5384d",
+              "state": "NOT_FINISHED",
+              "won": false,
+              "levels_completed": 0,
+              "win_levels": 8,
+              "actions_taken": 2500,
+              "resets_taken": 24,
+              "level_completion_steps": [],
+              "wall_time_sec": 2.5225,
+              "ms_per_action": 1.009,
+              "unique_states_visited": 2370,
+              "official_rhae_score": 0.0
+            },
+            {
+              "game_id": "sk48-d8078629",
+              "state": "NOT_FINISHED",
+              "won": false,
+              "levels_completed": 0,
+              "win_levels": 8,
+              "actions_taken": 2500,
+              "resets_taken": 1,
+              "level_completion_steps": [],
+              "wall_time_sec": 4.6814,
+              "ms_per_action": 1.8725,
+              "unique_states_visited": 284,
+              "official_rhae_score": 0.0
+            },
+            {
+              "game_id": "wa30-ee6fef47",
+              "state": "NOT_FINISHED",
+              "won": false,
+              "levels_completed": 0,
+              "win_levels": 9,
+              "actions_taken": 2500,
+              "resets_taken": 12,
+              "level_completion_steps": [],
+              "wall_time_sec": 1.61,
+              "ms_per_action": 0.644,
+              "unique_states_visited": 2059,
+              "official_rhae_score": 0.0
+            }
+          ]
+        },
+        "empirical_dyna_uct": {
+          "condition": "empirical_dyna_uct",
+          "citation": "Kocsis & Szepesvari (ECML 2006, UCT) + Sutton (1991, Dyna empirical model)",
+          "category": "learned_model_mcts",
+          "uses_visual_centroids": true,
+          "max_actions_per_game": 2500,
+          "include_undo": true,
+          "num_games": 6,
+          "total_levels_available": 47,
+          "total_levels_completed": 1,
+          "level_completion_rate_pct": 2.13,
+          "games_with_at_least_1_level_completed": 1,
+          "games_with_at_least_1_level_pct": 16.67,
+          "full_games_won": 0,
+          "official_rhae_scorecard_score_pct": 0.001,
+          "total_actions_taken": 15000,
+          "total_resets_taken": 113,
+          "mean_ms_per_action": 5.7371,
+          "wall_time_sec": 86.056,
+          "per_game": [
+            {
+              "game_id": "dc22-fdcac232",
+              "state": "NOT_FINISHED",
+              "won": false,
+              "levels_completed": 0,
+              "win_levels": 6,
+              "actions_taken": 2500,
+              "resets_taken": 21,
+              "level_completion_steps": [],
+              "wall_time_sec": 14.2695,
+              "ms_per_action": 5.7078,
+              "unique_states_visited": 883,
+              "official_rhae_score": 0.0
+            },
+            {
+              "game_id": "lf52-271a04aa",
+              "state": "NOT_FINISHED",
+              "won": false,
+              "levels_completed": 0,
+              "win_levels": 10,
+              "actions_taken": 2500,
+              "resets_taken": 37,
+              "level_completion_steps": [],
+              "wall_time_sec": 25.101,
+              "ms_per_action": 10.0404,
+              "unique_states_visited": 76,
+              "official_rhae_score": 0.0
+            },
+            {
+              "game_id": "m0r0-492f87ba",
+              "state": "NOT_FINISHED",
+              "won": false,
+              "levels_completed": 1,
+              "win_levels": 6,
+              "actions_taken": 2500,
+              "resets_taken": 15,
+              "level_completion_steps": [
+                [
+                  1,
+                  839
+                ]
+              ],
+              "wall_time_sec": 23.865,
+              "ms_per_action": 9.546,
+              "unique_states_visited": 1297,
+              "official_rhae_score": 0.006088
+            },
+            {
+              "game_id": "re86-8af5384d",
+              "state": "NOT_FINISHED",
+              "won": false,
+              "levels_completed": 0,
+              "win_levels": 8,
+              "actions_taken": 2500,
+              "resets_taken": 24,
+              "level_completion_steps": [],
+              "wall_time_sec": 3.8092,
+              "ms_per_action": 1.5237,
+              "unique_states_visited": 2047,
+              "official_rhae_score": 0.0
+            },
+            {
+              "game_id": "sk48-d8078629",
+              "state": "NOT_FINISHED",
+              "won": false,
+              "levels_completed": 0,
+              "win_levels": 8,
+              "actions_taken": 2500,
+              "resets_taken": 4,
+              "level_completion_steps": [],
+              "wall_time_sec": 15.4563,
+              "ms_per_action": 6.1825,
+              "unique_states_visited": 649,
+              "official_rhae_score": 0.0
+            },
+            {
+              "game_id": "wa30-ee6fef47",
+              "state": "NOT_FINISHED",
+              "won": false,
+              "levels_completed": 0,
+              "win_levels": 9,
+              "actions_taken": 2500,
+              "resets_taken": 12,
+              "level_completion_steps": [],
+              "wall_time_sec": 3.4096,
+              "ms_per_action": 1.3638,
+              "unique_states_visited": 1828,
+              "official_rhae_score": 0.0
+            }
+          ]
+        }
+      }
+    },
+    "published_literature_anchors": [
+      {
+        "method": "Human Baseline (First-Time Upper Median)",
+        "date": "2026-03",
+        "citation": "Chollet et al. / ARC Prize Foundation, arXiv:2603.24621",
+        "url": "https://arxiv.org/abs/2603.24621",
+        "split": "All ARC-AGI-3 splits (25 public / 55 semi-private / 110 Kaggle private)",
+        "rhae_pct": 100.0,
+        "caveats": "Defines the 100% RHAE reference via upper-median first-time human action counts per level."
+      },
+      {
+        "method": "Launch Frontier LLMs (Standard Zero-Shot Harness: Gemini 3.1 Pro, Claude Opus 4.6, GPT-5.4 High, Grok 4.20)",
+        "date": "2026-03",
+        "citation": "ARC Prize Foundation Launch Leaderboard / arXiv:2603.24621",
+        "url": "https://arcprize.org",
+        "split": "Semi-Private / Public Launch",
+        "rhae_pct": 0.51,
+        "caveats": "All launch frontier models scored <1% RHAE (0.00%\u20130.51%) under standard zero-shot harnesses without coding/world-model scaffolds."
+      },
+      {
+        "method": "Graph-Based Exploration (`arc-agi-3-just-explore`, Training-Free CPU)",
+        "date": "2025-12",
+        "citation": "Rudakov, Shock & Cowley, arXiv:2512.24156",
+        "url": "https://github.com/dolphin-in-a-coma/arc-agi-3-just-explore",
+        "split": "6-game ARC-AGI-3 Preview Challenge (52 levels)",
+        "rhae_pct": null,
+        "caveats": "Solved median 30/52 levels (3rd place private LB) on the pre-March-2026 6-game preview split (reported in levels solved rather than 25-game RHAE)."
+      },
+      {
+        "method": "AERA (Qwen2.5-0.5B Epistemic EXPLORE/VERIFY/PLAN Agent)",
+        "date": "2026-05",
+        "citation": "Liew Keong Han, arXiv:2605.25931",
+        "url": "https://arxiv.org/abs/2605.25931",
+        "split": "25 Public Games (and 55 Private Eval)",
+        "rhae_pct": 21.16,
+        "caveats": "21.16% RHAE (4/25 games won) on 25 public games; 30.0% RHAE on 55-game private eval; random & no-explore baselines scored 0.00%. Paper notes all 25 public games have levels reachable by blind/BFS probing."
+      },
+      {
+        "method": "Executable World Models (Coding Agents + Replay Verification)",
+        "date": "2026-05",
+        "citation": "Sergey Rodionov, arXiv:2605.05138 & arXiv:2607.15439",
+        "url": "https://github.com/astroseger/arc-3-agents-baseline1",
+        "split": "25 Public Games",
+        "rhae_pct": 58.12,
+        "caveats": "32.58%\u201358.12% mean per-game RHAE (up to 15/25 games won) using frontier coding LLMs with persistent Python simulator synthesis; high API/compute budget."
+      },
+      {
+        "method": "Late-2026 Frontier Leaderboard (Claude Opus 5 / Sonnet 5.5 / Fable 5.2, Gemini 3.8 / 4 Carbon, GPT-6 / 6.2 Astra)",
+        "date": "2026-11",
+        "citation": "ARC Prize 2026 Verified Leaderboard (Jul\u2013Nov 2026)",
+        "url": "https://arcprize.org",
+        "split": "Semi-Private / Provider Harnesses",
+        "rhae_pct": 100.0,
+        "caveats": "Scores range 30.2%\u2013100.0% depending on model generation and Standard vs Provider coding-agent harness (persistent code execution + memory); not compute-matched to zero-LLM CPU agents."
+      }
+    ]
+  },
+  "paired_statistics": {
+    "darksnail_r4_v4_vs_sdk_random": {
+      "levels_completed": {
+        "n_pairs": 25,
+        "mean_diff": 2.6,
+        "median_diff": 1.0,
+        "iqr_diff": [
+          1.0,
+          5.0
+        ],
+        "sum_diff": 65.0,
+        "wins": 22,
+        "losses": 0,
+        "ties": 3,
+        "sign_test_p_value": 4.76837158203125e-07,
+        "wilcoxon_two_sided_p": 2.8074673474461975e-05,
+        "wilcoxon_one_sided_greater_p": 1.4037336737230988e-05,
+        "bootstrap_95_ci": [
+          1.64,
+          3.72
+        ],
+        "directional_verdict": "target_significantly_better"
+      },
+      "official_rhae_score": {
+        "n_pairs": 25,
+        "mean_diff": 22.481847,
+        "median_diff": 0.895268,
+        "iqr_diff": [
+          0.040734,
+          20.50113
+        ],
+        "sum_diff": 562.046181,
+        "wins": 22,
+        "losses": 3,
+        "ties": 0,
+        "sign_test_p_value": 0.00015652179718017578,
+        "wilcoxon_two_sided_p": 0.00039791120221881334,
+        "wilcoxon_one_sided_greater_p": 0.00019895560110940667,
+        "bootstrap_95_ci": [
+          8.68369,
+          38.573503
+        ],
+        "directional_verdict": "target_significantly_better"
+      }
+    },
+    "darksnail_r4_v4_vs_blind_cyclic_probe": {
+      "levels_completed": {
+        "n_pairs": 25,
+        "mean_diff": 2.72,
+        "median_diff": 1.0,
+        "iqr_diff": [
+          1.0,
+          5.0
+        ],
+        "sum_diff": 68.0,
+        "wins": 24,
+        "losses": 0,
+        "ties": 1,
+        "sign_test_p_value": 1.1920928955078125e-07,
+        "wilcoxon_two_sided_p": 1.2429751333612403e-05,
+        "wilcoxon_one_sided_greater_p": 6.214875666806202e-06,
+        "bootstrap_95_ci": [
+          1.8,
+          3.8
+        ],
+        "directional_verdict": "target_significantly_better"
+      },
+      "official_rhae_score": {
+        "n_pairs": 25,
+        "mean_diff": 22.743593,
+        "median_diff": 1.416765,
+        "iqr_diff": [
+          0.09329,
+          20.50113
+        ],
+        "sum_diff": 568.589818,
+        "wins": 25,
+        "losses": 0,
+        "ties": 0,
+        "sign_test_p_value": 5.960464477539063e-08,
+        "wilcoxon_two_sided_p": 1.206912327092812e-05,
+        "wilcoxon_one_sided_greater_p": 6.03456163546406e-06,
+        "bootstrap_95_ci": [
+          8.962149,
+          38.78767
+        ],
+        "directional_verdict": "target_significantly_better"
+      }
+    },
+    "darksnail_r4_v4_vs_frontier_bfs_raw": {
+      "levels_completed": {
+        "n_pairs": 25,
+        "mean_diff": 2.72,
+        "median_diff": 1.0,
+        "iqr_diff": [
+          1.0,
+          5.0
+        ],
+        "sum_diff": 68.0,
+        "wins": 24,
+        "losses": 0,
+        "ties": 1,
+        "sign_test_p_value": 1.1920928955078125e-07,
+        "wilcoxon_two_sided_p": 1.2429751333612403e-05,
+        "wilcoxon_one_sided_greater_p": 6.214875666806202e-06,
+        "bootstrap_95_ci": [
+          1.76,
+          3.76
+        ],
+        "directional_verdict": "target_significantly_better"
+      },
+      "official_rhae_score": {
+        "n_pairs": 25,
+        "mean_diff": 22.740136,
+        "median_diff": 1.416765,
+        "iqr_diff": [
+          0.096148,
+          20.50113
+        ],
+        "sum_diff": 568.503399,
+        "wins": 25,
+        "losses": 0,
+        "ties": 0,
+        "sign_test_p_value": 5.960464477539063e-08,
+        "wilcoxon_two_sided_p": 1.206912327092812e-05,
+        "wilcoxon_one_sided_greater_p": 6.03456163546406e-06,
+        "bootstrap_95_ci": [
+          8.962581,
+          38.784198
+        ],
+        "directional_verdict": "target_significantly_better"
+      }
+    },
+    "darksnail_r4_v4_vs_rudakov_graph_explore": {
+      "levels_completed": {
+        "n_pairs": 25,
+        "mean_diff": 2.44,
+        "median_diff": 1.0,
+        "iqr_diff": [
+          0.0,
+          5.0
+        ],
+        "sum_diff": 61.0,
+        "wins": 18,
+        "losses": 0,
+        "ties": 7,
+        "sign_test_p_value": 7.62939453125e-06,
+        "wilcoxon_two_sided_p": 0.0001669604109346867,
+        "wilcoxon_one_sided_greater_p": 8.348020546734336e-05,
+        "bootstrap_95_ci": [
+          1.4,
+          3.6
+        ],
+        "directional_verdict": "target_significantly_better"
+      },
+      "official_rhae_score": {
+        "n_pairs": 25,
+        "mean_diff": 22.623462,
+        "median_diff": 0.895268,
+        "iqr_diff": [
+          0.042031,
+          20.50113
+        ],
+        "sum_diff": 565.58656,
+        "wins": 24,
+        "losses": 0,
+        "ties": 1,
+        "sign_test_p_value": 1.1920928955078125e-07,
+        "wilcoxon_two_sided_p": 1.785973723933819e-05,
+        "wilcoxon_one_sided_greater_p": 8.929868619669095e-06,
+        "bootstrap_95_ci": [
+          8.793519,
+          38.674746
+        ],
+        "directional_verdict": "target_significantly_better"
+      }
+    },
+    "darksnail_r4_v4_vs_tabular_ucb_exploration": {
+      "levels_completed": {
+        "n_pairs": 25,
+        "mean_diff": 2.6,
+        "median_diff": 1.0,
+        "iqr_diff": [
+          1.0,
+          5.0
+        ],
+        "sum_diff": 65.0,
+        "wins": 23,
+        "losses": 0,
+        "ties": 2,
+        "sign_test_p_value": 2.384185791015625e-07,
+        "wilcoxon_two_sided_p": 1.604600211051417e-05,
+        "wilcoxon_one_sided_greater_p": 8.023001055257086e-06,
+        "bootstrap_95_ci": [
+          1.64,
+          3.68
+        ],
+        "directional_verdict": "target_significantly_better"
+      },
+      "official_rhae_score": {
+        "n_pairs": 25,
+        "mean_diff": 22.467843,
+        "median_diff": 1.416765,
+        "iqr_diff": [
+          0.042031,
+          20.50113
+        ],
+        "sum_diff": 561.696076,
+        "wins": 23,
+        "losses": 2,
+        "ties": 0,
+        "sign_test_p_value": 1.9431114196777344e-05,
+        "wilcoxon_two_sided_p": 0.0002630680003599677,
+        "wilcoxon_one_sided_greater_p": 0.00013153400017998384,
+        "bootstrap_95_ci": [
+          8.59127,
+          38.615088
+        ],
+        "directional_verdict": "target_significantly_better"
+      }
+    },
+    "darksnail_r4_v4_vs_empirical_dyna_uct": {
+      "levels_completed": {
+        "n_pairs": 25,
+        "mean_diff": 2.64,
+        "median_diff": 1.0,
+        "iqr_diff": [
+          1.0,
+          5.0
+        ],
+        "sum_diff": 66.0,
+        "wins": 23,
+        "losses": 0,
+        "ties": 2,
+        "sign_test_p_value": 2.384185791015625e-07,
+        "wilcoxon_two_sided_p": 1.952750567204958e-05,
+        "wilcoxon_one_sided_greater_p": 9.76375283602479e-06,
+        "bootstrap_95_ci": [
+          1.72,
+          3.68
+        ],
+        "directional_verdict": "target_significantly_better"
+      },
+      "official_rhae_score": {
+        "n_pairs": 25,
+        "mean_diff": 22.74287,
+        "median_diff": 1.416765,
+        "iqr_diff": [
+          0.096148,
+          20.50113
+        ],
+        "sum_diff": 568.571761,
+        "wins": 25,
+        "losses": 0,
+        "ties": 0,
+        "sign_test_p_value": 5.960464477539063e-08,
+        "wilcoxon_two_sided_p": 1.2179318639780734e-05,
+        "wilcoxon_one_sided_greater_p": 6.089659319890367e-06,
+        "bootstrap_95_ci": [
+          8.962286,
+          38.786202
+        ],
+        "directional_verdict": "target_significantly_better"
+      }
+    },
+    "darksnail_v030_vs_best_external_tabular_ucb_exploration": {
+      "levels_completed": {
+        "n_pairs": 25,
+        "mean_diff": 2.52,
+        "median_diff": 1.0,
+        "iqr_diff": [
+          1.0,
+          3.0
+        ],
+        "sum_diff": 63.0,
+        "wins": 23,
+        "losses": 0,
+        "ties": 2,
+        "sign_test_p_value": 2.384185791015625e-07,
+        "wilcoxon_two_sided_p": 1.604600211051417e-05,
+        "wilcoxon_one_sided_greater_p": 8.023001055257086e-06,
+        "bootstrap_95_ci": [
+          1.6,
+          3.6
+        ],
+        "directional_verdict": "target_significantly_better"
+      },
+      "official_rhae_score": {
+        "n_pairs": 25,
+        "mean_diff": 22.310555,
+        "median_diff": 1.416765,
+        "iqr_diff": [
+          0.042031,
+          16.56893
+        ],
+        "sum_diff": 557.763876,
+        "wins": 23,
+        "losses": 2,
+        "ties": 0,
+        "sign_test_p_value": 1.9431114196777344e-05,
+        "wilcoxon_two_sided_p": 0.0002630680003599677,
+        "wilcoxon_one_sided_greater_p": 0.00013153400017998384,
+        "bootstrap_95_ci": [
+          8.512964,
+          38.468799
+        ],
+        "directional_verdict": "target_significantly_better"
+      }
+    }
+  },
+  "summary": {
+    "num_games": 25,
+    "total_levels": 183,
+    "max_actions_per_game": 1000,
+    "best_external_baseline": "tabular_ucb_exploration",
+    "best_external_levels_completed": 4,
+    "best_external_level_completion_pct": 2.19,
+    "best_external_rhae_pct": 0.2762,
+    "darksnail_r4_v4_levels_completed": 69,
+    "darksnail_r4_v4_rhae_pct": 22.744,
+    "total_wall_time_sec": 637.903
+  }
+}

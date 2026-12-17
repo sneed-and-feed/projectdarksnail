@@ -6,9 +6,9 @@
 
 ---
 
-## 1. Machine-Checked Lean 4 Formal Verification & PyTorch `float32` Validation (`91` Theorems, `0 sorry`)
+## 1. Machine-Checked Lean 4 Formal Verification & PyTorch `float32` Validation (`136` Theorems, `0 sorry`)
 
-All core mathematical invariants of the DarkSnail synthesis, its Multi-Step Continuous Dynamical System (CDS) Extension, $\mathrm{SO}(6)$ Kelvin-Mandel stiffness rotors / caliper Morse shielding, 3D Ideal MHD / Stellarator symmetry-breaking isomorphism, Relaxed-Flow MRxMHD Bernoulli jump conservation, Kuramoto-Sakaguchi `K = V` frustration shifts, Petri-net P/T-invariant orthogonality, `FPRM` Banach contraction Cauchy halting, and `CVSA`/`CertKV`/needle-dilution/`LARK` block-sparse attention bounds are machine-checked in Lean 4 with **0 `sorry` and 0 compiler warnings** across **`91` `theorem` declarations** (`64` headline domain theorems + `27` rational-order/Cauchy-Schwarz support `theorem` declarations, plus `23` `lemma` declarations) in [`formalization/OcclusionTriad.lean`](../formalization/OcclusionTriad.lean) (`1,384` LOC, `32` `theorem` + `23` `lemma` declarations) and [`formalization/BlockBridge.lean`](../formalization/BlockBridge.lean) (`864` LOC, `59` `theorem` declarations: `32` domain/bridge theorems + `27` rational support theorems):
+All core mathematical invariants of the DarkSnail synthesis, its Multi-Step Continuous Dynamical System (CDS) Extension, $\mathrm{SO}(6)$ Kelvin-Mandel stiffness rotors / caliper Morse shielding, 3D Ideal MHD / Stellarator symmetry-breaking isomorphism, Relaxed-Flow MRxMHD Bernoulli jump conservation, Kuramoto-Sakaguchi `K = V` frustration shifts, Petri-net P/T-invariant orthogonality, `FPRM` Banach contraction Cauchy halting, `CVSA`/`CertKV`/needle-dilution/`LARK` block-sparse attention bounds, and Tiered Cold-KV / `EXPAND=12` / Bit-Plane `Q8_0` exact pruning bounds are machine-checked in Lean 4 with **0 `sorry` and 0 compiler warnings** across **`136` `theorem` declarations** (`2,806` LOC, plus `23` `lemma` declarations) in [`formalization/OcclusionTriad.lean`](../formalization/OcclusionTriad.lean) (`1,384` LOC, `32` `theorem` + `23` `lemma` declarations), [`formalization/BlockBridge.lean`](../formalization/BlockBridge.lean) (`864` LOC, `59` `theorem` declarations), and [`formalization/ColdKVBitPlane.lean`](../formalization/ColdKVBitPlane.lean) (`558` LOC, `45` `theorem` declarations):
 
 | Invariant / Theorem | Lean 4 Declaration | Empirical PyTorch `float32` Residual ($N = 3,600$ Spatial Cells) |
 | :--- | :--- | :---: |
@@ -21,6 +21,7 @@ All core mathematical invariants of the DarkSnail synthesis, its Multi-Step Cont
 | 7. Theorem Families 2.8 & 2.9 (3D Ideal MHD / Stellarator & Flow-MRxMHD Jump)<br>$\mathbf{J} \times \mathbf{B} = \nabla p \leftrightarrow \boldsymbol{\omega} \times \mathbf{u} = -\nabla H$, `mu_tilde = mu / (1 - M^2)`, and $\lbrack\!\lbrack p + \tfrac{1}{2}(1 + M^2)B^2 \rbrack\!\rbrack_{\mathcal I_i} = 0$. | `mhd_euler_force_balance_bijection`, `stellarator_parity_breaks_tie_and_conserves_flux`, `mrxmhd_flow_bernoulli_jump_conservation`, `kam_sub_alfvenic_ellipticity_and_gap` ([`OcclusionTriad.lean:L733-L1020`](../formalization/OcclusionTriad.lean#L733-L1020)) | `0.000e+00` |
 | 8. Theorems 10–13 (`v0.3.0` Dynamical & Morse-MAD Extensions)<br>Kuramoto-Sakaguchi `K = V` phase-lag decomposition, Petri-net $\ker(B^\top) \perp \mathrm{im}(B)$, `FPRM` Cauchy halting $d(z_{k+1}, z^\ast) \le \frac{q}{1-q}\varepsilon_{\mathrm{halt}}$, and Morse + MAD affine invariance. | `kuramoto_kv_frustration_shift`, `petri_invariant_orthogonality`, `fprm_contraction_cauchy_bound`, `fprm_shellDist_cauchy_halting`, `morse_extremum_affine_invariance`, `morse_extremum_mad_zscore_invariance` ([`OcclusionTriad.lean:L1021-L1384`](../formalization/OcclusionTriad.lean#L1021-L1384)) | `0.000e+00` |
 | 9. Theorems 3.1–3.7 (`v0.3.0` Block-Bridge, `CVSA`, `CertKV`, Needle Dilution & `LARK`)<br>Measure-preserving donor bridge $\Delta B_{\mathrm{causal}} \le 0$, residual zero-overlap, `CVSA` partition coverage, `CertKV` Cauchy-Schwarz tail bound, `1 / R_B` mean-pool dilution, and `LARK` write-set disjointness. | `block_bridge_causal_budget_nonincreasing`, `bridge_aware_residual_zero_overlap`, `cvsa_lse_coverage_lower_bound`, `certkv_tail_mean_residual_bound`, `mean_pool_needle_attenuation`, `lark_prune_shield_disjointness` ([`BlockBridge.lean:L55-L864`](../formalization/BlockBridge.lean#L55-L864)) | `1.110e-16` (IG completeness)<br>`5.96e-08` (Rust parity) |
+| 10. Cold-KV, `EXPAND=12` & Bit-Plane `Q8_0` Bounds (`45` Theorems)<br>Bit-plane upper-bound exact pruning, Gemma 4 `softcap * tanh(z / softcap)` strict monotonicity, contiguous DMA run coalescing & read-only `mmap` zero-write gather parity. | `bitplane_upper_bound_sound`, `softcap_strict_mono_on_real`, `expand_run_dma_savings`, `cold_kv_gather_exact_parity` ([`ColdKVBitPlane.lean:L1-L558`](../formalization/ColdKVBitPlane.lean#L1-L558)) | `0.000e+00` (`100/100` argmax,<br>`0.0` RAM/`mmap` gather err) |
 
 ---
 
@@ -183,6 +184,9 @@ Archived in [`results/darksnail_v030_banal_niah_summary.json`](../results/darksn
 | **Legacy `6K` (`max_ctx=6000`, `prompt_style="legacy"`)** | $45$ | $49.60$ | $33.40$ | $43.90$ (`+14.05` vs. `v0.2.0`) | $\mathbf{49.40}$ (`99.60%` of dense) | Full sweep (`r=2..5`): `window = 37.8 / 34.3 / 33.4 / 33.4`, `v4_triad = 47.2 / 44.3 / 43.9 / 43.9`, `darksnail = 48.4 / 49.0 / 49.4 / 49.4` (`+5.50` over `v4_triad@5`). |
 | **Modern `10K` Clean (`max_ctx=10240`, `symmetric`, no probe)** | $\mathbf{7}$ | $46.20\ [41.13, 51.31]$ | — | $41.59\ [67.41\%]$ | $\mathbf{44.66}\ [67.36\%]$ | `+3.07` vs. `v4_triad@5` (`49W/36L/115T`, $p=0.063$); `-1.54` vs. `dense` ($p=0.311$); normalized Layer-29 `zeno_flux = 0.1505` (vs. `1.0000` saturated). `symmetric` prompt costs `-3.40` F1 vs. concise `legacy` (`49.60 -> 46.20`). |
 | **Modern `10K` + Uncalibrated `Wagner` Probe (`t = 0.50`)** | $\mathbf{7}$ | $45.32\ [39.99, 50.57]$ | — | $41.50\ [67.41\%]$ | $\mathbf{44.61}\ [67.36\%]$ | `+3.11` vs. `v4_triad@5` ($p=0.071$); `-0.71` vs. `dense` ($p=0.628$). Uncalibrated `t = 0.50` on imbalanced `39/9` `train` increased `dense` `"unanswerable"` outputs `28 -> 47` (`+19` false abstentions vs. `22` gold; zero-F1 count `37 -> 51`), costing `-0.88` F1 (`46.20 -> 45.32`). |
+| **Live RTX PRO 6000 Legacy `6K` (`sm_120`, `torch 2.11+cu128`)** | $45$ | $49.74\ [44.64, 54.76]$ | $35.30$ | $43.67\ [65.9\%]$ | $\mathbf{47.38}\ [65.9\%]$ | Full sweep (`r=2..5`): `window = 39.75 / 38.04 / 36.55 / 35.30`, `v4_triad = 46.79 / 44.53 / 43.17 / 43.67`, `darksnail = 47.77 / 46.94 / 46.78 / 47.38` (`+12.08` over `window@5`, `+3.71` over `v4_triad@5`, `95.3%` dense). `100.0%` (`50/50`) Banal NIAH at all $r \in \lbrace 2, 3, 4, 5 \rbrace$ (`80.9%` budget); `64` live Frozen-KV traces (`0.9825` prefill / `0.9891` tail / `0.9668` decode cosine). |
+
+![Live RTX PRO 6000 Track A NIAH, QASPER & Frozen-KV Fidelity](../results/track_a_rtx6000_dec2026_curves.png)
 
 ---
 
@@ -220,9 +224,9 @@ Archived in [`results/darksnail_v030_banal_niah_summary.json`](../results/darksn
     5. **Pin-Matching Polyomino Assembly** ($\mathrm{SE}(2)$, `cn04` `6/6 WIN`).
     6. **Non-Abelian Skewer-Rail Permutation BFS with Gauge-Fiber Support Quotienting** (`sk48` `8/8 WIN`).
 
-### 4.2 Offline CPU & Live Colab `google/gemma-4-31B-it` Progression (`67 / 183` Levels, `25 / 25` Games, `5 / 25` Full Games Won, `22.5867%` RHAE)
+### 4.2 Offline CPU & Live `google/gemma-4-31B-it` Progression (`69 / 183` Levels, `25 / 25` Games, `5 / 25` Full Games Won, `22.744%` RHAE)
 
-Verified offline CPU and live `google/gemma-4-31B-it` Colab GPU benchmark results in [`results/darksnail_v030_arc3_cpu_summary.json`](../results/darksnail_v030_arc3_cpu_summary.json), [`results/darksnail_v030_arc3_multimodal_gemma4_summary.json`](../results/darksnail_v030_arc3_multimodal_gemma4_summary.json), [`results/darksnail_arc3_evaluation_summary.json`](../results/darksnail_arc3_evaluation_summary.json), and [`results/darksnail_m5_offline_no_gemma4_25games.json`](../results/darksnail_m5_offline_no_gemma4_25games.json):
+Verified offline CPU and live `google/gemma-4-31B-it` GPU benchmark results in [`results/darksnail_v030_rtx6000_arc3_cpu_summary.json`](../results/darksnail_v030_rtx6000_arc3_cpu_summary.json), [`results/darksnail_v030_rtx6000_arc3_multimodal_gemma4_summary.json`](../results/darksnail_v030_rtx6000_arc3_multimodal_gemma4_summary.json), [`results/darksnail_v030_rtx6000_arc3_per_game.csv`](../results/darksnail_v030_rtx6000_arc3_per_game.csv), [`results/darksnail_v030_arc3_cpu_summary.json`](../results/darksnail_v030_arc3_cpu_summary.json), [`results/darksnail_v030_arc3_multimodal_gemma4_summary.json`](../results/darksnail_v030_arc3_multimodal_gemma4_summary.json), [`results/darksnail_arc3_evaluation_summary.json`](../results/darksnail_arc3_evaluation_summary.json), and [`results/darksnail_m5_offline_no_gemma4_25games.json`](../results/darksnail_m5_offline_no_gemma4_25games.json):
 
 | Agent Condition (`25` Games, `183` Levels, `max_actions = 1000`, `seed = 0`) | Levels Solved (`/ 183`) | Level Solve Rate (%) | Games with $\ge 1$ Level Solved (`/ 25`) | Full Games Won (`/ 25`) | Official RHAE Score (%) | Paired vs. Random Legal (`2 / 183`) | Paired vs. `v0.2.0` (`63 / 183`) |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
@@ -231,8 +235,12 @@ Verified offline CPU and live `google/gemma-4-31B-it` Colab GPU benchmark result
 | Milestone 5 + `ContactGraphSheaf` + Live `gemma-4-31B-it` (`203` Calls) | `30 / 183` | `16.39%` | `18 / 25` (`72.0%`) | `1 / 25` (`sb26`) | `4.8124%` | `+28 / -0` levels ($p = 2.56 \times 10^{-4}$) | — |
 | `v0.2.0` Offline CPU (`TropicalStateLatchSheaf` + $\mathrm{SE}(2) \times \mathrm{FSA}$) ([`darksnail_m5_offline_no_gemma4_25games.json`](../results/darksnail_m5_offline_no_gemma4_25games.json)) | `63 / 183` | `34.43%` | `25 / 25` (`100.0%`) | `4 / 25` (`sb26, cn04, tr87, sk48`) | `19.9236%` | `+61 / -0` levels (`23W / 0L`, Wilcoxon $p = 1.94 \times 10^{-5}$) | Baseline |
 | `v0.2.0` Live Colab `google/gemma-4-31B-it` Callosal (`192` Calls, `233.08s`) ([`darksnail_arc3_evaluation_summary.json`](../results/darksnail_arc3_evaluation_summary.json)) | `63 / 183` | `34.43%` | `25 / 25` (`100.0%`) | `4 / 25` (`sb26, cn04, tr87, sk48`) | `19.9237%` | `+61 / -0` levels (`23W / 0L`, Wilcoxon $p = 1.94 \times 10^{-5}$) | `+0.0001 pp` RHAE |
-| **`v0.3.0` Upgraded Symbolic Core (`symbolic_offline`, `545.7s` Colab / `740.1s` Local CPU)** ([`darksnail_v030_arc3_cpu_summary.json`](../results/darksnail_v030_arc3_cpu_summary.json)) | **`67 / 183`** | **`36.61%`** | **`25 / 25` (`100.0%`)** | **`5 / 25` (`sb26, cn04, tr87, sk48, re86`)** | **`22.5867%`** | `+65 / -0` levels (`23W / 0L`) | **`+4 / -0` levels (`0` regressions), `+1` full win, `+2.6631 pp` (`+13.37%` rel) RHAE** |
-| **`v0.3.0` Live Multimodal `google/gemma-4-31B-it` (`f0b293d`, `230` VLM Calls, `3471.1s`)** ([`darksnail_v030_arc3_multimodal_gemma4_summary.json`](../results/darksnail_v030_arc3_multimodal_gemma4_summary.json)) | **`65 / 183`** | **`35.52%`** | **`24 / 25` (`96.0%`)** | **`5 / 25` (`sb26, cn04, tr87, sk48, re86`)** | **`22.5812%`** | `+63 / -0` levels | **`+2` levels, `+1` full win, `+2.6575 pp` RHAE vs. `v0.2.0`** (`-2` vs. `v0.3.0` CPU) |
+| `v0.3.0` A100 Colab Symbolic Core (`symbolic_offline`, `545.7s`) ([`darksnail_v030_arc3_cpu_summary.json`](../results/darksnail_v030_arc3_cpu_summary.json)) | `67 / 183` | `36.61%` | `25 / 25` (`100.0%`) | `5 / 25` (`sb26, cn04, tr87, sk48, re86`) | `22.5867%` | `+65 / -0` levels (`23W / 0L`) | `+4 / -0` levels, `+1` win, `+2.6631 pp` RHAE |
+| `v0.3.0` Live Multimodal `google/gemma-4-31B-it` (`f0b293d`, `230` Calls, `3471.1s`) ([`darksnail_v030_arc3_multimodal_gemma4_summary.json`](../results/darksnail_v030_arc3_multimodal_gemma4_summary.json)) | `65 / 183` | `35.52%` | `24 / 25` (`96.0%`) | `5 / 25` (`sb26, cn04, tr87, sk48, re86`) | `22.5812%` | `+63 / -0` levels | `+2` levels, `+1` win, `+2.6575 pp` RHAE (`-2` vs. CPU) |
+| **`v0.3.0` RTX PRO 6000 Upgraded CPU Symbolic** ([`darksnail_v030_rtx6000_arc3_cpu_summary.json`](../results/darksnail_v030_rtx6000_arc3_cpu_summary.json)) | **`69 / 183`** | **`37.70%`** | **`25 / 25` (`100.0%`)** | **`5 / 25` (`sb26, cn04, tr87, sk48, re86`)** | **`22.7440%`** | **`+67 / -0` levels** | **`+6 / -0` levels (`ka59 5/7`), `+1` win, `+2.8204 pp` (`+14.16%` rel) RHAE** |
+| **`v0.3.0` RTX PRO 6000 Live Multimodal `gemma-4-31B-it` (`225` VLM Calls, Retrodiction-Gated)** ([`darksnail_v030_rtx6000_arc3_multimodal_gemma4_summary.json`](../results/darksnail_v030_rtx6000_arc3_multimodal_gemma4_summary.json)) | **`69 / 183`** | **`37.70%`** | **`25 / 25` (`100.0%`)** | **`5 / 25` (`sb26, cn04, tr87, sk48, re86`)** | **`22.7440%`** | **`+67 / -0` levels** | **`+6 / -0` vs. `v0.2.0`; `0` regressions (`25/25` ties vs. CPU, `400` resets)** |
+
+![Project DarkSnail ARC-AGI-3 Per-Game Diagnostics and Milestone Progression](../results/darksnail_arc3_diagnostics.png)
 
 - **`v0.3.0` Symbolic Core Breakthroughs (`67 / 183` Levels, `5 / 25` Full Game Wins, `0` Regressions)**: Exact $\mathrm{GF}(q)$ row-echelon solvers, unstranded `TropicalStateLatchSheaf` (`6,983` rules, `91` FSA latch states) + Petri-net P/T-invariants, topological $\beta_1$ cavity obstruction + Hungarian routing, Tarjan trapped-SCC restart, and elastic-anvil Minkowski configuration-space BFS (`_plan_elastic_rect_config_bfs` with border-clipped palette hitboxes) unlock a **5th complete game victory on `re86-8af5384d` (`8/8` levels in `611` actions, `0` resets, `10.5s` Colab / `11.5s` local CPU)** alongside **`ka59-38d34dbb` (`2/7 -> 3/7` in `140` actions)**, `sb26` (`8/8` in `124`), `cn04` (`6/6` in `186`), `tr87` (`6/6` in `216`), and `sk48` (`8/8` in `498`), with **zero trajectory differences (`0` diffs)** between Linux Colab CPU and Windows local CPU.
 - **Scientific Ablation of Live Multimodal `google/gemma-4-31B-it` System-2 (`f0b293d`, `3471.1s`)**: After fixing pre-`f0b293d` `ObservedTransition` constructor and `Gemma4Processor.apply_chat_template` image-token issues so genuine `256x256` `SARBLOH` Blueprint + Blank-Image Vision-Ablation + `96`-token DSL VLM calls executed (`~13s/call` across `230` calls), live VLM deliberation sharply reduced hazard/trap resets (`ls20` `21 -> 12` [`-9`], `bp35` `78 -> 70` [`-8`], `tu93` `43 -> 35` [`-8`], `ar25` `5 -> 4`, `sp80` `53 -> 52`) and accelerated level completions (`lf52` L1 `86 -> 74`, `s5i5` L1 `704 -> 683`, `tu93` L2 `187 -> 185`). Simultaneously, injecting soft 1-step VLM action priors into tight-budget deterministic BFS perturbed `g50t` (`1 -> 0`) and `sc25` (`2 -> 1`, `-2` levels net vs. `67/183` symbolic core), establishing that multimodal System-2 should operate strictly as a **zero-regression, 100%-retrodiction-verified symbolic rule/subgoal compiler** rather than a soft 1-step BFS prior.
@@ -251,3 +259,48 @@ Full 50,000,000-reference set-associative LRU cache simulation against Broadcom 
 | **`lob-triad`** | `LOBStateArena` | `254,720 B` (`248.8 KB`) | `91.75%` | `99.90%` | `0.00%` (Fits in L2) | **`0.00796%` (PASS)** | `0` (`ZERO_DYNAMIC_ALLOCATIONS_VERIFIED`) |
 | **`quakesnail`** | `QuakeSnailArena` | `1,745,552 B` (`1,704.6 KB`) | `67.18%` | `70.12%` | `99.44%` | **`0.05455%` (PASS)** | `0` (`ZERO_DYNAMIC_ALLOCATIONS_VERIFIED`) |
 | **Aggregate (`5` Arenas)** | **`250,000,000` Refs** | — | — | — | — | **Mean: `0.03049%` / Max: `0.05455%` (PASS)** | **`0` Across All 5 Compiled Binaries** |
+
+---
+
+## 6. Live RTX PRO 6000 (`sm_120`, `94.97 GiB`) Ultra-Long-Context Systems: Tiered Cold-KV (`64K–256K`), Bit-Plane `Q8_0` LM Head & `32K` Fable Two-Hop
+
+Executed end-to-end on GCP Cloud Run GPU (`NVIDIA RTX PRO 6000 Blackwell Server Edition`, `94.97 GiB` GDDR7, `torch 2.11.0+cu128`, `transformers 5.27.1`, native `bfloat16` `google/gemma-4-31B-it` mounted read-only via GCS FUSE) via [`notebooks/darksnail_longctx_hyperopt_colab.ipynb`](../notebooks/darksnail_longctx_hyperopt_colab.ipynb) and [`scripts/gcp_gpu_runner/`](../scripts/gcp_gpu_runner/).
+
+### 6.1 Tiered Cold-KV Cache + `EXPAND=12` + 3-Point Morse-MAD Coalescing (`darksnail/cold_kv.py`, `darksnail/window_expand.py`)
+
+Archived in [`results/cold_kv_64k_256k_receipt.json`](../results/cold_kv_64k_256k_receipt.json):
+- **`16K` Bit-Exact Multi-Tier Parity (`10` Global `bfloat16` Layers):** `ram_gather_max_err = 0.0`, `mmap_gather_max_err = 0.0`, `mmap_ssd_bytes_written = 0`, `mmap_sha256_unchanged = true`.
+- **Cold-KV Sweep (`64K–256K`, `k = 256` Active Blocks):**
+
+| Context Length | Vanilla `Top-K` p50 (`ms`) | `EXPAND=12` + Morse p50 (`ms`) | Decode Speedup | Cache Hit Rate (`Vanilla -> EXPAND+Morse`) | PCIe H2D Traffic (`Vanilla -> EXPAND+Morse`) | Evictions (`Vanilla -> EXPAND+Morse`) | Contiguous Burst / DMA Reduction |
+| :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| `64K` | `0.413` | **`0.321`** | **`1.29x`** | `81.35% -> 93.29%` | `286.5 MB -> 103.0 MB` (**`2.78x`** less) | `573 -> 206` | `8.03x` burst / `3.49x` DMA |
+| `128K` | `0.440` | **`0.361`** | **`1.22x`** | `79.26% -> 87.70%` | `318.5 MB -> 189.0 MB` (**`1.69x`** less) | `637 -> 378` | `8.00x` burst / `4.85x` DMA |
+| `256K` | `0.487` | **`0.279`** | **`1.75x`** | `72.92% -> 93.98%` | `416.0 MB -> 92.5 MB` (**`4.50x`** less) | `832 -> 185` | `8.00x` burst / `4.41x` DMA (`0 B` SSD writes) |
+
+![Tiered Cold-KV Decode Latency and DMA Coalescing on RTX PRO 6000](../results/cold_kv_latency_and_coalescing.png)
+
+### 6.2 Exact 2-Stage Bit-Plane `Q8_0` LM Head on Live Gemma 4 31B (`darksnail/bitplane_lmhead.py`)
+
+Archived in [`results/bitplane_lmhead_receipt.json`](../results/bitplane_lmhead_receipt.json):
+- **Live Geometry:** `[262144, 5376]` tied output embeddings from `google/gemma-4-31B-it` (`softcap = 30.0`, `wrap = 0.42s`, `used_triton = true`).
+- **Exactness Guarantees:** **`100 / 100` (`100.0%`) bit-exact greedy argmax parity** and **`100 / 100` softcap monotonicity**, empirically matching `bitplane_upper_bound_sound` and `softcap_strict_mono_on_real` in `ColdKVBitPlane.lean`.
+- **Empirical Pruning & Latency Finding:** On real Gemma 4 tied embeddings, Stage-1 Cauchy-Schwarz bounds pruned a mean of `28.16%` of the vocabulary (`188,331` mean Stage-2 survivors; bimodal across `100` hidden states with `10` states pruning `> 95%` and ~50 states pruning `< 15%`), resulting in `49.076 ms` p50 vs. `1.915 ms` p50 dense `bfloat16` cuBLAS on RTX PRO 6000 (`1.8 TB/s` GDDR7). This establishes exactness on live weights while pinpointing mean-centered / PCA residual upper bounds and bandwidth-starved edge GPUs as the key levers for net wall-clock speedup.
+
+![Bit-Plane Q8_0 LM Head Stage-1 Pruning and Latency on Gemma 4 31B](../results/bitplane_lmhead_pruning_and_latency.png)
+
+### 6.3 Fable `32K` High-Entropy Two-Hop Evaluation (`darksnail/fable_eval.py`)
+
+Archived in [`results/fable_twohop_eval_receipt.json`](../results/fable_twohop_eval_receipt.json):
+- **Benchmark Construction:** `32,780`-token deterministic code archive (`seed = 1729`, `244` unique blocks, `6.36 bits` Shannon entropy) embedding `Fact A` (`ROOK-2214-DELTA`, `Dr. Imura`) at `5.0%` depth, `Decoy 1` (`ROOK-2214-GAMMA`, `Dr. Sato`) at `33.1%`, `Decoy 2` (`HERON-0455-LIMA`, `Dr. Vance`) at `66.0%`, and `Fact B` (`HERON-0455-KILO`, `Dr. Imura`) at `94.1%`.
+- **Offline `4,096`-Block Routing Ablation (`k = 256`, `12` Trials):**
+
+| Routing Policy | `Fact A` Hit (`5.0%` Depth) | `Fact B` Hit (`94.1%` Depth) | Full Two-Hop Hit | Decoy Capture | Routing p50 (`ms`) | Predicted Rung |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| `vanilla` | `0.00` | `1.00` | `0.00` | `0.00` | `0.021` | `FAIL_RECENCY` |
+| `expand` | `0.00` | `1.00` | `0.00` | `0.00` | `0.567` | `FAIL_RECENCY` |
+| **`morse_mad`** | **`1.00`** | **`1.00`** | **`1.00`** | **`0.00`** | **`0.186`** | **`CLEAN_PASS`** |
+
+- **Live `google/gemma-4-31B-it` `34,816`-Token Generation (RTX PRO 6000 `bfloat16`, Chunked SDPA Prefill):** Achieved **`CLEAN_PASS` (rung 5/5)** — verbatim output `"1. Original code: ROOK-2214-DELTA; Authorized by: Dr. Imura.\n2. Active replacement: HERON-0455-KILO."` with zero decoy hits, zero author bleed, and zero confabulated suffixes/values across `46` decode steps (`118.26 ms` p50, `8.45 tok/s` steady).
+
+![Fable 32K High-Entropy Two-Hop Retrieval and Routing Latency](../results/fable_twohop_eval.png)
