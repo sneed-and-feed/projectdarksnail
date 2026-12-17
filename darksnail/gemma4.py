@@ -3556,10 +3556,18 @@ class SurgicalGemma4Attention(nn.Module):
                     and bool((attention_mask[:, :L_kv] != 0).all())
                 )
             )
-            if not want_attn_weights and no_pad and (seq_len == L_kv or seq_len == 1):
-                out = F.scaled_dot_product_attention(
-                    q, k_exp, v_exp, is_causal=(seq_len > 1 and seq_len == L_kv), scale=self.scale
-                )
+            if not want_attn_weights and no_pad:
+                if seq_len == L_kv or seq_len == 1:
+                    out = F.scaled_dot_product_attention(
+                        q, k_exp, v_exp, is_causal=(seq_len > 1 and seq_len == L_kv), scale=self.scale
+                    )
+                else:
+                    idx_q = torch.arange(L_kv - seq_len, L_kv, device=hidden_states.device)
+                    idx_k = torch.arange(L_kv, device=hidden_states.device)
+                    causal_2d = (idx_k.unsqueeze(0) <= idx_q.unsqueeze(1)).view(1, 1, seq_len, L_kv)
+                    out = F.scaled_dot_product_attention(
+                        q, k_exp, v_exp, attn_mask=causal_2d, is_causal=False, scale=self.scale
+                    )
                 out = out.transpose(1, 2).contiguous().view(batch_size, seq_len, -1)
                 proj_out = self.o_proj(out)
                 if delta_h_bridge is not None:

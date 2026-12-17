@@ -47,7 +47,7 @@ Fortran 2018 / C99 / OpenMP                             Pure-Rust Seismology Wor
 
 ## 2. Mathematical Foundations: The Core Theorem Hierarchy
 
-The mathematical core of DarkSnail is formalized across `14 / 15` repositories: the hub (`formalization/OcclusionTriad.lean` `999` LOC / `26` thms, `formalization/BlockBridge.lean` `289` LOC / `24` thms), universal kernel (`triad-core/formalization/TriadCore.lean`, `1,198` LOC, `45` thms, Theorems `2.1`–`2.11`), and 12 domain spokes (`OcclusionTriad.lean`, `netsnail/formalization/NetSnail.lean`, and `fortchuck/formalization/Fortchuck.lean`). Every Lean 4 proof compiles under `leanprover/lean4:v4.34.0-rc2`, `autoImplicit = false`, and pinned Mathlib (`de2ef682`) with `0 sorry`, `0` warnings, and standard kernel axioms only (`earthsnail` `v0.1.0` is pure Rust verified via its 5-gate Miri `0` UB / proptest / `0-ULP` lockstep stack).
+The mathematical core of DarkSnail is formalized across `14 / 15` repositories: the hub (`formalization/OcclusionTriad.lean` `1,384` LOC / `32` thms + `23` lemmas, `formalization/BlockBridge.lean` `864` LOC / `59` thms, `formalization/ColdKVBitPlane.lean` `558` LOC / `45` thms — `136` `theorem` decls total), universal kernel (`triad-core/formalization/TriadCore.lean`, `1,198` LOC, `45` thms, Theorems `2.1`–`2.11`), and 12 domain spokes (`OcclusionTriad.lean`, `netsnail/formalization/NetSnail.lean`, and `fortchuck/formalization/Fortchuck.lean`). Every Lean 4 proof compiles under `leanprover/lean4:v4.34.0-rc2`, `autoImplicit = false`, and pinned Mathlib (`de2ef682`) with `0 sorry`, `0` warnings, and standard kernel axioms only (`earthsnail` `v0.1.0` is pure Rust verified via its 5-gate Miri `0` UB / proptest / `0-ULP` lockstep stack).
 
 ### Theorem 2.1: Skew-Symmetric Triad Antisymmetry
 
@@ -214,7 +214,7 @@ Every real-time Rust crate in the ecosystem executes inside a pre-allocated stat
 
 | Repository | Static Arena / Workspace Struct | Size / Footprint | SRAM / Memory Budget | Memory Alignment | Dynamic Heap Allocs |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| `projectdarksnail` (`v0.2.0`) | `SparseRouteArena` | 202,368 B (`197.63 KB`) | 1.50 MB | 64-byte | 0 alloc |
+| `projectdarksnail` (`v0.3.0`) | `SparseRouteArena` | 796,096 B (`777.44 KB`, `MAX_S=16384`) | 1.00 MB | 64-byte | 0 alloc |
 | `triad-core` (`v0.1.1`) | `TriadUniversalArena` (`24` partitions) | 894,912 B (`873.94 KB`) | 1.20 MB (`1,258,291 B`) | 64-byte | 0 alloc |
 | `stylo` (`v0.2.1`) | `TrackerStateArena` (`15` fields) | 677,952 B (`662.06 KB`) | 1.20 MB (`1,258,291 B`) | 64-byte | 0 alloc |
 | `robosnail` (`v0.1.1`) | `RoboSnailArena` (`19` partitions) | 731,456 B (`714.31 KB`) | 2.00 MB | 64-byte | 0 alloc |
@@ -267,7 +267,7 @@ Static binary import-table analysis (`PE`, `ELF`, `Mach-O`) confirms zero dynami
 
 | Repository | Compiled Binary Target & ANSI C Header | Dynamic Heap Allocators Imported | Exported C-ABI / WASM Surface | Audit Result |
 | :--- | :--- | :--- | :--- | :--- |
-| `projectdarksnail` (`v0.2.0`) | `darksnail_sparse_rs` | 0 (`malloc`, `calloc`, `realloc` absent) | `route_and_attend_block_sparse` (`0` allocs) | ZERO ALLOC VERIFIED |
+| `projectdarksnail` (`v0.3.0`) | `darksnail_sparse_rs` | 0 (`malloc`, `calloc`, `realloc` absent) | `route_and_attend_block_sparse`, `apply_morse_mad_gate_f32` (`0` allocs) | ZERO ALLOC VERIFIED |
 | `triad-core` (`v0.1.1`) | `triad_core_rs` (`triad_core.h`) | 0 (`malloc`, `free`, `calloc`, `realloc`, `HeapAlloc`, `__rust_alloc` absent) | `25` C-ABI symbols (`17` canonical + `8` aliases) | ZERO ALLOC VERIFIED |
 | `stylo` (`v0.2.1`) | `darksnail_tracker_rs` (`darksnail_tracker.h`) | 0 (`malloc`, `calloc`, `realloc`, `HeapAlloc` absent) | `15` C-ABI symbols (`tracker_step_frame`) | ZERO ALLOC VERIFIED |
 | `toposnail` (`v0.2.1`) | `toposnail_rs` (`toposnail.h`) | 0 (`malloc`, `calloc`, `realloc`, `HeapAlloc` absent) | `13` C-ABI symbols (`toposnail_step_iter`) | ZERO ALLOC VERIFIED |
@@ -289,8 +289,8 @@ All stepping loops operate exclusively on pointers to pre-allocated static arena
 | Repository & Domain | Baseline Reference | DarkSnail Empirical Result | Performance Delta / Key Invariant | Benchmark Artifact |
 | :--- | :--- | :--- | :--- | :--- |
 | `projectdarksnail` ARC-AGI-1 | Direct Zero-Shot `gemma-4-31B-it` (`71 / 400` = `17.75%`) | `DarkSnailV2Solver` (`144.83 / 400` = `36.21%` official, `141 / 400` strict) | `+103.98%` relative gain (`0` task-ID branches; `393 / 416` = `94.47%` train split) | `darksnail_v2_evaluation_summary.json` |
-| `projectdarksnail` Gemma 4 Sparse | `v4_triad@5`: `29.85 F1` (`0.0%` unshielded needle) | `darksnail@5`: `49.27 F1` (`98.70%` of dense, `100.0%` needle) | `+19.43 F1` at `r = 5` (`p = 0.0001`, `118W/22L/60T`, `< 35%` KV budget) | `darksnail_bridge_aware_r5_summary.json` |
-| `projectdarksnail` ARC-AGI-3 | Random Legal (`2 / 183` levels) & Unshielded Greedy (`1 / 183`) | `63 / 183` levels (`34.43%`, offline CPU & live `gemma-4-31B-it` GPU) | `25 / 25` games entered (`100%`), `4 / 25` full wins, `19.9237%` RHAE | `darksnail_arc3_evaluation_summary.json` |
+| `projectdarksnail` Gemma 4 Sparse & Cold-KV | `v4_triad@5`: `29.85 F1` (`0.0%` unshielded needle); Vanilla `256K` Cold-KV: `0.487 ms` / `416 MB` | `darksnail@5`: `100%` NIAH (`r=2..5`), `49.40` / `47.38` QASPER F1; `256K` `EXPAND=12`+Morse `0.279 ms` / `92.5 MB`; `32K` Fable `CLEAN_PASS` | `+32.0 pp` NIAH at `r=5`, `4.50x` less PCIe traffic & `1.75x` faster at `256K` (`0 B` SSD writes), `100/100` exact `Q8_0` argmax | `cold_kv_64k_256k_receipt.json`, `fable_twohop_eval_receipt.json` |
+| `projectdarksnail` ARC-AGI-3 | Random Legal (`2 / 183` levels) & Unshielded Greedy (`1 / 183`) | `69 / 183` levels (`37.70%`, RTX PRO 6000 CPU & live `gemma-4-31B-it` GPU, `0` regressions) | `25 / 25` games (`100%`), `5 / 25` full wins (`+re86`, `ka59 5/7`), `22.744%` Official RHAE (`+6` levels vs. `v0.2.0`) | `darksnail_v030_rtx6000_arc3_multimodal_gemma4_summary.json` |
 | `triad-core` (`v0.1.1`) 6-Vertical Kernel | Vectorized NumPy reference operators | 6/6 verticals passing in `894,912 B` (`24`-partition) static arena; `22.63x` geomean SIMD speedup | `0` track swaps, `0.000e+00` Cayley drift, `0.0280%` (`0.02797%`) 50M-ref BCM2712 cache-sim LLd miss | `triad_core_audit_summary.json` |
 | `stylo` (`v0.2.1`) EO/IR & 6-DOF GNC | Kalman/IoU (`77` swaps) & neural RPO policies | `9,406 FPS` Rust SIMD (`0` swaps); `0.04956 m` terminal miss | `0` neural weights, `0.0155 m/s` soft-docking, `44` tests (`16` Rs + `28` py) | `stylo_6dof_gnc_summary.json` |
 | `robosnail` (`v0.1.1`) Manipulation | Specular floor glare failure & actuator wear drift | `1.0000` (`100%`) 2mm cable spike recovery; `0.000e+00` rotor drift | Exact `SO(16)` online Cayley TTT, `12` tests (`6` Rs + `6` py) | `robosnail_evaluation_summary.json` |
@@ -311,7 +311,7 @@ All stepping loops operate exclusively on pointers to pre-allocated static arena
 ## 7. Deliverables Index
 
 ### Machine-Checked Formal Proofs (`14 / 15` Repos, Lean 4 `v4.34.0-rc2`, `0 sorry`, Standard Axioms Only)
-- `darksnail/formalization/OcclusionTriad.lean` (`999` LOC, `26` theorems) & `darksnail/formalization/BlockBridge.lean` (`289` LOC, `24` theorems)
+- `darksnail/formalization/OcclusionTriad.lean` (`1,384` LOC, `32` theorems + `23` lemmas), `darksnail/formalization/BlockBridge.lean` (`864` LOC, `59` theorems) & `darksnail/formalization/ColdKVBitPlane.lean` (`558` LOC, `45` theorems) — **`136` `theorem` declarations, `0 sorry`**
 - `triad-core/formalization/TriadCore.lean` (`1,198` LOC, `45` theorems, Theorems `2.1`–`2.11`)
 - `stylo/formalization/OcclusionTriad.lean` (`836` LOC, `32` theorems, exact `TrackerStateArena` parity)
 - `robosnail/formalization/OcclusionTriad.lean` (`833` LOC, `32` theorems, exact `RoboSnailArena` parity)
@@ -346,8 +346,10 @@ Self-contained single-file browser workstations (`0` external CDN dependencies; 
   - `oatse/studio/oatse_portable_studio.html`: HTML5 3D Canvas SOFAR channel ray-fan, thermocline, and SAS seabed impedance studio
   - `astrosnail/studio/astrosnail_portable_studio.html`: HTML5 3D Canvas time-domain light-curve triage, crowded-field astrometry, and 3D cosmic-web studio
 
-### Colab GPU Notebooks
+### Colab & GCP Cloud Run GPU Notebooks
 Self-contained `.ipynb` notebooks in `darksnail/notebooks/` for reproducible remote GPU execution:
+- `darksnail/notebooks/darksnail_longctx_hyperopt_colab.ipynb`: Live RTX PRO 6000 / Colab evaluation for Tiered Cold-KV (`64K–256K`), `EXPAND=12` + Morse-MAD, Exact Bit-Plane `Q8_0` LM Head & Fable `32K` Two-Hop
+- `darksnail/notebooks/darksnail_dec2026_research_colab.ipynb`: Turnkey `v0.3.0` Track A (NIAH / QASPER / Frozen-KV-Trace) & Track B (ARC-AGI-3 `25` games) GPU suite
 - `darksnail/notebooks/darksnail_v2_colab.ipynb`: ARC-AGI-1 & LongBench evaluation with `google/gemma-4-31B-it`
 - `darksnail/notebooks/darksnail_bridge_aware_r5_colab.ipynb`: Bridge-Aware sparse router calibration at $r \ge 5$ (`< 35%` KV budget)
 - `darksnail/notebooks/darksnail_arc3_colab.ipynb`: ARC-AGI-3 interactive multi-step world-model evaluation

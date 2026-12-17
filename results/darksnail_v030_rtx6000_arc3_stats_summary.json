@@ -1,0 +1,70 @@
+{
+  "timestamp_utc": "20261216_152049",
+  "comparisons": {
+    "dec2026_multimodal_vs_dec2026_cpu": {
+      "n_games": 25,
+      "levels_delta_total": 0,
+      "levels_stats": {
+        "n_pairs": 25,
+        "mean_diff": 0.0,
+        "sum_diff": 0.0,
+        "wins": 0,
+        "losses": 0,
+        "ties": 25,
+        "sign_test_p_value": 1.0,
+        "wilcoxon_p_value": 1.0,
+        "bootstrap_95_ci": [
+          0.0,
+          0.0
+        ]
+      },
+      "rhae_stats": {
+        "n_pairs": 25,
+        "mean_diff": 0.0,
+        "sum_diff": 0.0,
+        "wins": 0,
+        "losses": 0,
+        "ties": 25,
+        "sign_test_p_value": 1.0,
+        "wilcoxon_p_value": 1.0,
+        "bootstrap_95_ci": [
+          0.0,
+          0.0
+        ]
+      },
+      "resets_delta_total": 0,
+      "resets_stats": {
+        "n_pairs": 25,
+        "mean_diff": 0.0,
+        "sum_diff": 0.0,
+        "wins": 0,
+        "losses": 0,
+        "ties": 25,
+        "sign_test_p_value": 1.0,
+        "wilcoxon_p_value": 1.0,
+        "bootstrap_95_ci": [
+          0.0,
+          0.0
+        ]
+      }
+    }
+  },
+  "aggregates": {
+    "dec2026_upgraded_cpu": {
+      "levels_completed": 69,
+      "levels_available": 183,
+      "full_games_won": 5,
+      "official_rhae_pct": 22.744,
+      "total_resets": 400,
+      "total_actions": 21635
+    },
+    "dec2026_multimodal_gemma4": {
+      "levels_completed": 69,
+      "levels_available": 183,
+      "full_games_won": 5,
+      "official_rhae_pct": 22.744,
+      "total_resets": 400,
+      "total_actions": 21635
+    }
+  }
+}
