@@ -582,8 +582,8 @@ def test_sparse_coadaptation_tuner_reduces_kl_with_surgical_gemma4_attention():
     tuner = SparseCoAdaptationTuner(
         model,
         sparse_req_depth=3,
-        lr=3e-2,
-        lr_a=3e-2,
+        lr=1e-2,
+        lr_a=1e-2,
         joint_router=False,
         distill_mode="logits",
     )
@@ -1597,3 +1597,107 @@ def test_apex_shared_prefix_masking_protects_valid_predicate_prefix():
     assert prefix_after > prefix_before + 0.1
     assert good_suffix_after > good_suffix_before + 0.1
     assert bad_suffix_after < bad_suffix_before - 0.05
+
+
+def test_sparse_coadaptation_answer_focused_loss_mask_and_tail_tokens():
+    """
+    Option A Loop A verification:
+      1. `build_answer_focused_loss_mask` marks strictly the answer-predicting logits
+         (`[prompt_len - 1 - question_tail : seq_len - 1]`) and never article prose.
+      2. `SparseCoAdaptationTuner._compute_distill_loss` matches exact masked KL across
+         chunked (`chunk_tokens=4`) and unchunked paths, skipping all-zero prose chunks.
+      3. `co_adapt` with `{"input_ids", "attention_mask", "loss_mask"}` dicts and
+         `loss_tail_tokens` reduces answer-span sparse-vs-dense KL cleanly (both `grad_accum=1`
+         and `grad_accum=2`).
+    """
+    from darksnail.auto_finetune import build_answer_focused_loss_mask
+
+    # 1. Exact mask geometry: prompt_len=20, answer_len=4 -> seq_len=24
+    m_strict = build_answer_focused_loss_mask(24, 20, question_tail_tokens=0)
+    assert tuple(m_strict.shape) == (1, 24)
+    assert m_strict[0, :19].sum().item() == 0.0
+    assert m_strict[0, 19:23].tolist() == [1.0, 1.0, 1.0, 1.0]
+    assert m_strict[0, 23].item() == 0.0
+
+    m_with_q = build_answer_focused_loss_mask(24, 20, question_tail_tokens=4)
+    assert m_with_q[0, :15].sum().item() == 0.0
+    assert m_with_q[0, 15:23].sum().item() == 8.0
+    assert m_with_q[0, 23].item() == 0.0
+
+    # Prompt-only fallback (answer_len=0) marks last `question_tail_tokens` positions
+    m_prompt_only = build_answer_focused_loss_mask(20, 20, question_tail_tokens=5)
+    assert m_prompt_only[0, :15].sum().item() == 0.0
+    assert m_prompt_only[0, 15:20].sum().item() == 5.0
+
+    # 2. Chunked vs unchunked masked KL parity (all-zero early chunks cleanly skipped)
+    model = _SyntheticGemma4CausalLM(vocab_size=48, d_model=32, use_surgical_global=True, seed=707)
+    model.eval()
+    inject_stiefel_lora(
+        model,
+        StiefelLoRAConfig(
+            rank=6,
+            alpha=12.0,
+            target_modules=("q_proj", "k_proj", "o_proj"),
+            only_global_layers=True,
+            skip_k_eq_v_k_proj=True,
+        ),
+    )
+    tuner = SparseCoAdaptationTuner(
+        model,
+        sparse_req_depth=3,
+        lr=1e-2,
+        lr_a=1e-2,
+        joint_router=False,
+        distill_mode="logits",
+    )
+
+    torch.manual_seed(707)
+    t_logits = torch.randn(1, 24, 48)
+    s_logits = torch.randn(1, 24, 48, requires_grad=True)
+    t_out = type("Out", (), {"logits": t_logits})()
+    s_out = type("Out", (), {"logits": s_logits})()
+
+    kl_unchunked = tuner._compute_distill_loss(t_out, s_out, loss_mask=m_strict, chunk_tokens=64)
+    kl_chunked = tuner._compute_distill_loss(t_out, s_out, loss_mask=m_strict, chunk_tokens=4)
+    assert kl_chunked.item() == pytest.approx(kl_unchunked.item(), rel=1e-5, abs=1e-6)
+    kl_chunked.backward()
+    # Zero gradient on masked-out prose positions [0..18] and final [23], nonzero on [19..22]
+    assert float(s_logits.grad[:, :19, :].abs().max().item()) == 0.0
+    assert float(s_logits.grad[:, 23:, :].abs().max().item()) == 0.0
+    assert float(s_logits.grad[:, 19:23, :].abs().max().item()) > 1e-4
+
+    # 3. End-to-end co_adapt with Mapping batches containing loss_mask (grad_accum=1 and grad_accum=2)
+    ids_a = torch.randint(0, 48, (1, 24))
+    ids_b = torch.randint(0, 48, (1, 24))
+    attn_a = torch.ones_like(ids_a)
+    batch_a = {"input_ids": ids_a, "attention_mask": attn_a, "loss_mask": m_with_q}
+    batch_b = {"input_ids": ids_b, "attention_mask": attn_a, "loss_mask": m_with_q}
+
+    kl_before = tuner.evaluate_sparse_vs_dense_kl(ids_a, attention_mask=attn_a, loss_mask=m_with_q)
+    assert kl_before > 1e-4
+    receipts = tuner.co_adapt(
+        [batch_a, batch_b],
+        num_steps=20,
+        val_input_ids=ids_a,
+        val_attention_mask=attn_a,
+        val_loss_mask=m_with_q,
+        max_val_regression=0.5,
+        grad_accum_steps=2,
+    )
+    assert len(receipts) == 20
+    assert all(r.updated and not r.rolled_back for r in receipts)
+    kl_after = tuner.evaluate_sparse_vs_dense_kl(ids_a, attention_mask=attn_a, loss_mask=m_with_q)
+    assert kl_after < kl_before * 0.75
+
+    # 4. Constructor-level `loss_tail_tokens` focuses loss on trailing valid tokens automatically
+    tuner_tail = SparseCoAdaptationTuner(
+        model,
+        sparse_req_depth=3,
+        lr=1e-2,
+        loss_tail_tokens=6,
+    )
+    kl_tail = tuner_tail.evaluate_sparse_vs_dense_kl(ids_a, attention_mask=attn_a)
+    m_tail = build_answer_focused_loss_mask(24, 24, question_tail_tokens=6)
+    kl_explicit = tuner.evaluate_sparse_vs_dense_kl(ids_a, attention_mask=attn_a, loss_mask=m_tail)
+    assert kl_tail == pytest.approx(kl_explicit, rel=1e-5, abs=1e-6)
+

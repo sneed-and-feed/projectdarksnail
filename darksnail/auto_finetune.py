@@ -2294,6 +2294,42 @@ def _discover_router_modules(model: nn.Module) -> List[nn.Module]:
     return routers
 
 
+def build_answer_focused_loss_mask(
+    seq_len: int,
+    prompt_len: int,
+    *,
+    question_tail_tokens: int = 16,
+    device: Optional[torch.device] = None,
+) -> torch.Tensor:
+    """
+    Builds a `[1, seq_len]` float32 binary mask targeting answer-generation (and optional trailing
+    question/cue) logit positions in `full_ids = cat([prompt_ids, answer_ids])`:
+      - Logit at index `t` predicts token `t + 1`.
+      - When `answer_len = seq_len - prompt_len > 0`, marks `[start : seq_len - 1]` as `1.0`,
+        where `start = max(0, prompt_len - 1 - max(0, question_tail_tokens))`.
+      - When `answer_len <= 0` (prompt-only sequence), marks the trailing `max(1, question_tail_tokens)`
+        positions as `1.0`.
+    """
+    s = int(seq_len)
+    if s <= 0:
+        raise ValueError(f"seq_len must be > 0, got {seq_len}.")
+    p = max(1, min(int(prompt_len), s))
+    tail_q = max(0, int(question_tail_tokens))
+    mask = torch.zeros((1, s), dtype=torch.float32, device=device)
+    answer_len = s - p
+    if answer_len > 0:
+        start = max(0, (p - 1) - tail_q)
+        end = s - 1  # logit at `s - 2` predicts final answer token `s - 1`
+        if end <= start:
+            end = min(s, start + 1)
+        mask[:, start:end] = 1.0
+    else:
+        width = max(1, tail_q)
+        start = max(0, s - width)
+        mask[:, start:s] = 1.0
+    return mask
+
+
 class SparseCoAdaptationTuner:
     """
     Automated Loop 2: Sparse-Attention-Aware Co-Adaptation Tuner.
@@ -2303,6 +2339,10 @@ class SparseCoAdaptationTuner:
     (`surgical_req_depth=r`, e.g. `r=5`) matches the frozen dense teacher
     (`surgical_req_depth=0`, adapters disabled!) via forward-KL distillation over next-token
     logits (or hidden states) — requiring ZERO duplicate copy of the 31B base model in VRAM.
+
+    Supports optional `loss_mask` (per-batch `[B, S]` mask) or `loss_tail_tokens` so distillation
+    focuses strictly on answer-retrieval/trailing QA tokens instead of diluting gradients across
+    thousands of raw article-prose tokens.
     """
 
     def __init__(
@@ -2323,12 +2363,15 @@ class SparseCoAdaptationTuner:
         distill_mode: Literal["logits", "hidden"] = "logits",
         temperature: float = 1.0,
         router_aux_weight: float = 0.05,
+        loss_tail_tokens: Optional[int] = None,
         step_manager: Optional[StiefelLoRAStepManager] = None,
     ):
         if distill_mode not in ("logits", "hidden"):
             raise ValueError(f"distill_mode must be 'logits' or 'hidden', got '{distill_mode}'.")
         if float(temperature) <= 0.0:
             raise ValueError(f"temperature must be > 0, got {temperature}.")
+        if loss_tail_tokens is not None and int(loss_tail_tokens) <= 0:
+            raise ValueError(f"loss_tail_tokens must be None or > 0, got {loss_tail_tokens}.")
 
         self.model = model
         self.sparse_req_depth = int(sparse_req_depth)
@@ -2336,6 +2379,9 @@ class SparseCoAdaptationTuner:
         self.distill_mode = distill_mode
         self.temperature = float(temperature)
         self.router_aux_weight = float(router_aux_weight)
+        self.loss_tail_tokens: Optional[int] = (
+            None if loss_tail_tokens is None else int(loss_tail_tokens)
+        )
         self.routers: List[nn.Module] = _discover_router_modules(model)
 
         router_params: List[nn.Parameter] = []
@@ -2381,12 +2427,55 @@ class SparseCoAdaptationTuner:
         """Number of discovered trainable router parameter tensors managed under `joint_router`."""
         return len(self.router_params)
 
+    def _resolve_effective_loss_mask(
+        self,
+        batch_size: int,
+        seq_len: int,
+        device: torch.device,
+        attention_mask: Optional[torch.Tensor] = None,
+        loss_mask: Optional[torch.Tensor] = None,
+    ) -> Optional[torch.Tensor]:
+        """Combines `loss_mask` (or `self.loss_tail_tokens`) with `attention_mask` into a `[B, S]` float32 mask."""
+        attn_m: Optional[torch.Tensor] = None
+        if attention_mask is not None:
+            attn_m = attention_mask.to(device=device, dtype=torch.float32)
+            if attn_m.dim() == 1:
+                attn_m = attn_m.unsqueeze(0)
+
+        eff: Optional[torch.Tensor] = None
+        if loss_mask is not None:
+            eff = loss_mask.to(device=device, dtype=torch.float32)
+            if eff.dim() == 1:
+                eff = eff.unsqueeze(0)
+        elif self.loss_tail_tokens is not None and self.loss_tail_tokens < seq_len:
+            tail_n = int(self.loss_tail_tokens)
+            eff = torch.zeros((batch_size, seq_len), device=device, dtype=torch.float32)
+            if attn_m is not None:
+                for b_i in range(batch_size):
+                    valid_idx = torch.nonzero(attn_m[b_i] > 0.0, as_tuple=False).squeeze(-1)
+                    if valid_idx.numel() > 0:
+                        eff[b_i, valid_idx[-tail_n:]] = 1.0
+                    else:
+                        eff[b_i, max(0, seq_len - tail_n) :] = 1.0
+            else:
+                eff[:, max(0, seq_len - tail_n) :] = 1.0
+
+        if eff is not None and attn_m is not None:
+            eff = eff * attn_m
+        elif eff is None:
+            eff = attn_m
+
+        if eff is not None and float(eff.sum().item()) <= 0.0:
+            return attn_m
+        return eff
+
     def _compute_distill_loss(
         self,
         teacher_out: Any,
         student_out: Any,
         attention_mask: Optional[torch.Tensor] = None,
         *,
+        loss_mask: Optional[torch.Tensor] = None,
         chunk_tokens: int = 512,
     ) -> torch.Tensor:
         if self.distill_mode == "hidden":
@@ -2398,9 +2487,15 @@ class SparseCoAdaptationTuner:
                     "or `.last_hidden_state`."
                 )
             diff_sq = (s_hid.float() - t_hid.detach().float()).pow(2).mean(dim=-1)
-            if attention_mask is not None and attention_mask.dim() == 2:
-                mask = attention_mask.to(device=diff_sq.device, dtype=torch.float32)
-                return (diff_sq * mask).sum() / mask.sum().clamp(min=1.0)
+            eff_mask = self._resolve_effective_loss_mask(
+                int(diff_sq.shape[0]),
+                int(diff_sq.shape[1]),
+                diff_sq.device,
+                attention_mask=attention_mask,
+                loss_mask=loss_mask,
+            )
+            if eff_mask is not None and eff_mask.dim() == 2:
+                return (diff_sq * eff_mask).sum() / eff_mask.sum().clamp(min=1.0)
             return diff_sq.mean()
 
         # Token-chunked forward-KL prevents 32 GiB float32 [1, S, 262144] OOM spikes at S=2048..4096
@@ -2409,8 +2504,21 @@ class SparseCoAdaptationTuner:
         T = float(self.temperature)
         inv_T = 1.0 / T
         scale_T2 = T * T
+        batch_sz = int(s_logits_raw.shape[0]) if s_logits_raw.dim() >= 2 else 1
         seq_len = int(s_logits_raw.shape[1]) if s_logits_raw.dim() >= 2 else 1
         step_sz = max(1, int(chunk_tokens))
+
+        eff_mask = (
+            self._resolve_effective_loss_mask(
+                batch_sz,
+                seq_len,
+                s_logits_raw.device,
+                attention_mask=attention_mask,
+                loss_mask=loss_mask,
+            )
+            if s_logits_raw.dim() >= 3
+            else None
+        )
 
         if s_logits_raw.dim() < 3 or seq_len <= step_sz:
             t_logits = t_logits_raw.float()
@@ -2418,25 +2526,28 @@ class SparseCoAdaptationTuner:
             log_p_t = F.log_softmax(t_logits * inv_T, dim=-1)
             log_p_s = F.log_softmax(s_logits * inv_T, dim=-1)
             kl_per_tok = (log_p_t.exp() * (log_p_t - log_p_s)).sum(dim=-1) * scale_T2
-            if attention_mask is not None and attention_mask.dim() == 2:
-                mask = attention_mask.to(device=kl_per_tok.device, dtype=torch.float32)
-                return (kl_per_tok * mask).sum() / mask.sum().clamp(min=1.0)
+            if eff_mask is not None and eff_mask.dim() == 2:
+                return (kl_per_tok * eff_mask).sum() / eff_mask.sum().clamp(min=1.0)
             return kl_per_tok.mean()
 
         kl_sum = torch.zeros((), device=s_logits_raw.device, dtype=torch.float32)
         tok_denom = 0.0
-        has_mask = attention_mask is not None and attention_mask.dim() == 2
+        has_mask = eff_mask is not None and eff_mask.dim() == 2
         for t0 in range(0, seq_len, step_sz):
             t1 = min(seq_len, t0 + step_sz)
+            if has_mask:
+                m_c = eff_mask[:, t0:t1]  # type: ignore[index]
+                m_sum = float(m_c.sum().item())
+                if m_sum <= 0.0:
+                    continue
             t_c = t_logits_raw[:, t0:t1, :].float()
             s_c = s_logits_raw[:, t0:t1, :].float()
             log_p_t = F.log_softmax(t_c * inv_T, dim=-1)
             log_p_s = F.log_softmax(s_c * inv_T, dim=-1)
             kl_c = (log_p_t.exp() * (log_p_t - log_p_s)).sum(dim=-1) * scale_T2
             if has_mask:
-                m_c = attention_mask[:, t0:t1].to(device=kl_c.device, dtype=torch.float32)  # type: ignore[index]
                 kl_sum = kl_sum + (kl_c * m_c).sum()
-                tok_denom += float(m_c.sum().item())
+                tok_denom += m_sum
             else:
                 kl_sum = kl_sum + kl_c.sum()
                 tok_denom += float(kl_c.numel())
@@ -2462,6 +2573,7 @@ class SparseCoAdaptationTuner:
         input_ids: torch.Tensor,
         *,
         attention_mask: Optional[torch.Tensor] = None,
+        loss_mask: Optional[torch.Tensor] = None,
         sparse_req_depth: Optional[int] = None,
     ) -> float:
         """Measures current forward-KL divergence between sparse LoRA student and dense teacher."""
@@ -2470,6 +2582,7 @@ class SparseCoAdaptationTuner:
         if ids.dim() == 1:
             ids = ids.unsqueeze(0)
         mask = attention_mask.to(device=dev) if isinstance(attention_mask, torch.Tensor) else None
+        lmask = loss_mask.to(device=dev) if isinstance(loss_mask, torch.Tensor) else None
         r_depth = int(self.sparse_req_depth if sparse_req_depth is None else sparse_req_depth)
         need_hidden = self.distill_mode == "hidden"
 
@@ -2481,16 +2594,22 @@ class SparseCoAdaptationTuner:
             student_out = _forward_model(
                 self.model, ids, attention_mask=mask, output_hidden_states=need_hidden
             )
-        return float(self._compute_distill_loss(teacher_out, student_out, attention_mask=mask).item())
+        return float(
+            self._compute_distill_loss(
+                teacher_out, student_out, attention_mask=mask, loss_mask=lmask
+            ).item()
+        )
 
     def distill_step(
         self,
         input_ids: torch.Tensor,
         *,
         attention_mask: Optional[torch.Tensor] = None,
+        loss_mask: Optional[torch.Tensor] = None,
         sparse_req_depth: Optional[int] = None,
         val_input_ids: Optional[torch.Tensor] = None,
         val_attention_mask: Optional[torch.Tensor] = None,
+        val_loss_mask: Optional[torch.Tensor] = None,
         max_val_regression: float = 1e-4,
     ) -> SparseCoAdaptReceipt:
         """
@@ -2505,6 +2624,7 @@ class SparseCoAdaptationTuner:
         if ids.dim() == 1:
             ids = ids.unsqueeze(0)
         mask = attention_mask.to(device=dev) if isinstance(attention_mask, torch.Tensor) else None
+        lmask = loss_mask.to(device=dev) if isinstance(loss_mask, torch.Tensor) else None
         r_depth = int(self.sparse_req_depth if sparse_req_depth is None else sparse_req_depth)
         need_hidden = self.distill_mode == "hidden"
 
@@ -2512,7 +2632,10 @@ class SparseCoAdaptationTuner:
         snapshot: Optional[Dict[str, Any]] = None
         if val_input_ids is not None:
             val_kl_before = self.evaluate_sparse_vs_dense_kl(
-                val_input_ids, attention_mask=val_attention_mask, sparse_req_depth=r_depth
+                val_input_ids,
+                attention_mask=val_attention_mask,
+                loss_mask=val_loss_mask,
+                sparse_req_depth=r_depth,
             )
             snapshot = self.step_manager.snapshot_state()
 
@@ -2528,7 +2651,9 @@ class SparseCoAdaptationTuner:
             student_out = _forward_model(
                 self.model, ids, attention_mask=mask, output_hidden_states=need_hidden
             )
-            kl_loss = self._compute_distill_loss(teacher_out, student_out, attention_mask=mask)
+            kl_loss = self._compute_distill_loss(
+                teacher_out, student_out, attention_mask=mask, loss_mask=lmask
+            )
             aux_loss = self._collect_router_aux_loss(device=kl_loss.device)
             total_loss = kl_loss + self.router_aux_weight * aux_loss
             total_loss.backward()
@@ -2547,7 +2672,10 @@ class SparseCoAdaptationTuner:
 
         if val_input_ids is not None and val_kl_before is not None and snapshot is not None:
             val_kl_after = self.evaluate_sparse_vs_dense_kl(
-                val_input_ids, attention_mask=val_attention_mask, sparse_req_depth=r_depth
+                val_input_ids,
+                attention_mask=val_attention_mask,
+                loss_mask=val_loss_mask,
+                sparse_req_depth=r_depth,
             )
             if (
                 math.isnan(val_kl_after)
@@ -2583,11 +2711,12 @@ class SparseCoAdaptationTuner:
 
     def _distill_accum_step(
         self,
-        micro_batches: Sequence[Tuple[torch.Tensor, Optional[torch.Tensor]]],
+        micro_batches: Sequence[Tuple[torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor]]],
         *,
         sparse_req_depth: Optional[int] = None,
         val_input_ids: Optional[torch.Tensor] = None,
         val_attention_mask: Optional[torch.Tensor] = None,
+        val_loss_mask: Optional[torch.Tensor] = None,
         max_val_regression: float = 1e-4,
     ) -> SparseCoAdaptReceipt:
         """
@@ -2606,7 +2735,10 @@ class SparseCoAdaptationTuner:
         snapshot: Optional[Dict[str, Any]] = None
         if val_input_ids is not None:
             val_kl_before = self.evaluate_sparse_vs_dense_kl(
-                val_input_ids, attention_mask=val_attention_mask, sparse_req_depth=r_depth
+                val_input_ids,
+                attention_mask=val_attention_mask,
+                loss_mask=val_loss_mask,
+                sparse_req_depth=r_depth,
             )
             snapshot = self.step_manager.snapshot_state()
 
@@ -2616,11 +2748,12 @@ class SparseCoAdaptationTuner:
         aux_total_val = 0.0
         total_loss_val = 0.0
 
-        for raw_ids, raw_mask in micro_batches:
+        for raw_ids, raw_mask, raw_lmask in micro_batches:
             ids = raw_ids.to(device=dev, dtype=torch.long)
             if ids.dim() == 1:
                 ids = ids.unsqueeze(0)
             mask = raw_mask.to(device=dev) if isinstance(raw_mask, torch.Tensor) else None
+            lmask = raw_lmask.to(device=dev) if isinstance(raw_lmask, torch.Tensor) else None
 
             # 1. Dense teacher pass (zero extra model copy in VRAM!)
             with torch.no_grad(), adapters_enabled(self.model, False), surgical_depth_override(self.model, 0):
@@ -2633,7 +2766,9 @@ class SparseCoAdaptationTuner:
                 student_out = _forward_model(
                     self.model, ids, attention_mask=mask, output_hidden_states=need_hidden
                 )
-                kl_loss = self._compute_distill_loss(teacher_out, student_out, attention_mask=mask)
+                kl_loss = self._compute_distill_loss(
+                    teacher_out, student_out, attention_mask=mask, loss_mask=lmask
+                )
                 aux_loss = self._collect_router_aux_loss(device=kl_loss.device)
                 micro_total = kl_loss + self.router_aux_weight * aux_loss
                 (micro_total / accum_n).backward()
@@ -2654,7 +2789,10 @@ class SparseCoAdaptationTuner:
 
         if val_input_ids is not None and val_kl_before is not None and snapshot is not None:
             val_kl_after = self.evaluate_sparse_vs_dense_kl(
-                val_input_ids, attention_mask=val_attention_mask, sparse_req_depth=r_depth
+                val_input_ids,
+                attention_mask=val_attention_mask,
+                loss_mask=val_loss_mask,
+                sparse_req_depth=r_depth,
             )
             if (
                 math.isnan(val_kl_after)
@@ -2696,11 +2834,15 @@ class SparseCoAdaptationTuner:
         sparse_req_depth: Optional[int] = None,
         val_input_ids: Optional[torch.Tensor] = None,
         val_attention_mask: Optional[torch.Tensor] = None,
+        val_loss_mask: Optional[torch.Tensor] = None,
         max_val_regression: float = 1e-4,
         grad_accum_steps: int = 1,
     ) -> List[SparseCoAdaptReceipt]:
         """
         Runs a multi-step sparse co-adaptation distillation loop over `batches`.
+
+        Each batch may be a raw `input_ids` tensor or a mapping containing `"input_ids"` plus
+        optional `"attention_mask"` and `"loss_mask"` (for answer-span-focused distillation).
 
         When `grad_accum_steps > 1`, accumulates gradients across `grad_accum_steps`
         micro-batches (calling `.backward()` per micro-batch) before each optimizer step,
@@ -2715,21 +2857,25 @@ class SparseCoAdaptationTuner:
         if not batch_list:
             return receipts
 
-        def _unpack(item: Union[torch.Tensor, Mapping[str, torch.Tensor]]) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
+        def _unpack(
+            item: Union[torch.Tensor, Mapping[str, torch.Tensor]]
+        ) -> Tuple[torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor]]:
             if isinstance(item, Mapping):
-                return item["input_ids"], item.get("attention_mask", None)
-            return item, None
+                return item["input_ids"], item.get("attention_mask", None), item.get("loss_mask", None)
+            return item, None, None
 
         if grad_accum == 1:
             total = len(batch_list) if num_steps is None else int(num_steps)
             for step_idx in range(total):
-                ids, mask = _unpack(batch_list[step_idx % len(batch_list)])
+                ids, mask, lmask = _unpack(batch_list[step_idx % len(batch_list)])
                 receipt = self.distill_step(
                     ids,
                     attention_mask=mask,
+                    loss_mask=lmask,
                     sparse_req_depth=sparse_req_depth,
                     val_input_ids=val_input_ids,
                     val_attention_mask=val_attention_mask,
+                    val_loss_mask=val_loss_mask,
                     max_val_regression=max_val_regression,
                 )
                 receipts.append(receipt)
@@ -2743,6 +2889,7 @@ class SparseCoAdaptationTuner:
                     sparse_req_depth=sparse_req_depth,
                     val_input_ids=val_input_ids,
                     val_attention_mask=val_attention_mask,
+                    val_loss_mask=val_loss_mask,
                     max_val_regression=max_val_regression,
                 )
                 receipts.append(receipt)
@@ -2758,6 +2905,7 @@ class SparseCoAdaptationTuner:
                     sparse_req_depth=sparse_req_depth,
                     val_input_ids=val_input_ids,
                     val_attention_mask=val_attention_mask,
+                    val_loss_mask=val_loss_mask,
                     max_val_regression=max_val_regression,
                 )
                 receipts.append(receipt)
@@ -2785,6 +2933,7 @@ __all__ = [
     "ScoredCandidate",
     "AutoTuneStepReceipt",
     "VerifierGatedAutoTuner",
+    "build_answer_focused_loss_mask",
     "SparseCoAdaptReceipt",
     "SparseCoAdaptationTuner",
 ]
