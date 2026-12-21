@@ -1124,15 +1124,17 @@ def format_episode_prompt(
     *,
     include_dsl_instructions: bool = True,
     use_chat_template: bool = True,
+    enable_thinking: bool = False,
 ) -> str:
     """
     Formats a `SyntheticCurriculumEpisode` into a bit-identical prompt string shared by both
     training (`episodes_to_candidates` / `build_balanced_val_batches`) and live evaluation.
 
     Prepends `DSL_SYSTEM_PROMPT` when `include_dsl_instructions=True`, and wraps the prompt
-    with `tokenizer.apply_chat_template(..., tokenize=False, add_generation_prompt=True)`
-    when `use_chat_template=True` and a chat template is configured (falling back cleanly to
-    `f"{body}\\nDSL Rules:\\n"` otherwise).
+    with `tokenizer.apply_chat_template(..., tokenize=False, add_generation_prompt=True,
+    enable_thinking=enable_thinking)` when `use_chat_template=True` and a chat template is
+    configured (gracefully falling back when `enable_thinking` is unsupported, or to
+    `f"{body}\\nDSL Rules:\\n"` when no chat template is configured).
     """
     body = (
         f"{DSL_SYSTEM_PROMPT}\n\n{episode.briefing_text}"
@@ -1143,17 +1145,64 @@ def format_episode_prompt(
         host = _resolve_chat_template_host(tokenizer)
         if host is not None:
             try:
-                rendered = host.apply_chat_template(
-                    [{"role": "user", "content": body}],
-                    tokenize=False,
-                    add_generation_prompt=True,
-                )
+                try:
+                    rendered = host.apply_chat_template(
+                        [{"role": "user", "content": body}],
+                        tokenize=False,
+                        add_generation_prompt=True,
+                        enable_thinking=bool(enable_thinking),
+                    )
+                except TypeError:
+                    rendered = host.apply_chat_template(
+                        [{"role": "user", "content": body}],
+                        tokenize=False,
+                        add_generation_prompt=True,
+                    )
                 if isinstance(rendered, str) and rendered:
                     return rendered
             except Exception:
                 pass
         return f"{body}\nDSL Rules:\n"
     return f"{body}\nDSL Rules:\n" if include_dsl_instructions else body
+
+
+def encode_episode_prompt_ids(
+    episode: SyntheticCurriculumEpisode,
+    tokenizer: Any,
+    *,
+    max_prompt_tokens: int = 1024,
+    include_dsl_instructions: bool = True,
+    use_chat_template: bool = True,
+    enable_thinking: bool = False,
+    preserve_head_tail: bool = True,
+) -> List[int]:
+    """
+    Tokenizes `format_episode_prompt(...)` with BOS deduplication and bounded length.
+
+    When `len(prompt_ids) > max_prompt_tokens` and `preserve_head_tail=True`, keeps both
+    the leading head (chat template header + `DSL_SYSTEM_PROMPT`) and the trailing tail
+    (`CANDS` + model generation turn marker) instead of clipping off the system prompt.
+    """
+    max_pt = max(1, int(max_prompt_tokens))
+    prompt_text = format_episode_prompt(
+        episode,
+        tokenizer,
+        include_dsl_instructions=include_dsl_instructions,
+        use_chat_template=use_chat_template,
+        enable_thinking=enable_thinking,
+    )
+    add_bos = not _prompt_already_has_bos(tokenizer, prompt_text)
+    prompt_ids = _tokenize_to_ids(tokenizer, prompt_text, add_special_tokens=add_bos)
+    if len(prompt_ids) > max_pt:
+        if preserve_head_tail and max_pt >= 4:
+            head_n = max_pt // 2
+            tail_n = max_pt - head_n
+            prompt_ids = prompt_ids[:head_n] + prompt_ids[-tail_n:]
+        else:
+            prompt_ids = prompt_ids[-max_pt:]
+    if not prompt_ids:
+        prompt_ids = [0]
+    return prompt_ids
 
 
 def episodes_to_candidates(
@@ -1165,6 +1214,8 @@ def episodes_to_candidates(
     device: Optional[torch.device] = None,
     include_dsl_instructions: bool = True,
     use_chat_template: bool = True,
+    enable_thinking: bool = False,
+    preserve_head_tail: bool = False,
 ) -> List[CandidateCompletion]:
     """
     Converts `SyntheticCurriculumEpisode` objects directly into `CandidateCompletion` records
@@ -1178,19 +1229,15 @@ def episodes_to_candidates(
         expected_tag = _validate_split_and_source_tag(ep.split)
         src_tag = ep.source_tag if ep.source_tag == expected_tag else expected_tag
 
-        prompt_text = format_episode_prompt(
+        prompt_ids = encode_episode_prompt_ids(
             ep,
             tokenizer,
+            max_prompt_tokens=max_pt,
             include_dsl_instructions=include_dsl_instructions,
             use_chat_template=use_chat_template,
+            enable_thinking=enable_thinking,
+            preserve_head_tail=preserve_head_tail,
         )
-        add_bos = not _prompt_already_has_bos(tokenizer, prompt_text)
-        prompt_ids = _tokenize_to_ids(tokenizer, prompt_text, add_special_tokens=add_bos)
-        if len(prompt_ids) > max_pt:
-            # Keep tail so CANDS + DSL schema cue + Best[0-9]: / generation marker remain intact
-            prompt_ids = prompt_ids[-max_pt:]
-        if not prompt_ids:
-            prompt_ids = [0]
 
         p_tensor = torch.tensor(prompt_ids, dtype=torch.long, device=device)
 
@@ -1243,18 +1290,26 @@ def build_balanced_val_batches(
     device: Optional[torch.device] = None,
     include_dsl_instructions: bool = True,
     use_chat_template: bool = True,
-) -> List[torch.Tensor]:
+    enable_thinking: bool = False,
+    preserve_head_tail: bool = False,
+    mask_prompt_labels: bool = False,
+) -> List[Union[torch.Tensor, Dict[str, torch.Tensor]]]:
     """
     Selects up to `max_per_family` episodes from each mechanic family present in `val_episodes`
-    and builds `(1, T)` full `(prompt + positive_completion)` token tensors using
-    `format_episode_prompt`, returning a balanced `List[torch.Tensor]` spanning all families.
+    and builds `(1, T)` full `(prompt + positive_completion)` validation batches using
+    `encode_episode_prompt_ids`.
+
+    When `mask_prompt_labels=False` (default), returns `List[torch.Tensor]` of shape `(1, T)`.
+    When `mask_prompt_labels=True`, returns `List[Dict[str, torch.Tensor]]` with `"input_ids"`
+    and `"labels"` where all prompt tokens are masked to `-100` so validation NLL strictly
+    measures held-out DSL completion quality rather than prompt perplexity.
     """
     cap = max(0, int(max_per_family))
     if cap == 0 or not val_episodes:
         return []
 
     max_pt = max(1, int(max_prompt_tokens))
-    batches: List[torch.Tensor] = []
+    batches: List[Union[torch.Tensor, Dict[str, torch.Tensor]]] = []
     family_counts: Dict[str, int] = {}
 
     for ep in val_episodes:
@@ -1264,18 +1319,15 @@ def build_balanced_val_batches(
         if not ep.positive_dsl_completions:
             continue
 
-        prompt_text = format_episode_prompt(
+        prompt_ids = encode_episode_prompt_ids(
             ep,
             tokenizer,
+            max_prompt_tokens=max_pt,
             include_dsl_instructions=include_dsl_instructions,
             use_chat_template=use_chat_template,
+            enable_thinking=enable_thinking,
+            preserve_head_tail=preserve_head_tail,
         )
-        add_bos = not _prompt_already_has_bos(tokenizer, prompt_text)
-        prompt_ids = _tokenize_to_ids(tokenizer, prompt_text, add_special_tokens=add_bos)
-        if len(prompt_ids) > max_pt:
-            prompt_ids = prompt_ids[-max_pt:]
-        if not prompt_ids:
-            prompt_ids = [0]
 
         comp_ids = _tokenize_to_ids(
             tokenizer, ep.positive_dsl_completions[0], add_special_tokens=False
@@ -1287,7 +1339,16 @@ def build_balanced_val_batches(
         if len(full_ids) < 2:
             continue
 
-        batches.append(torch.tensor([full_ids], dtype=torch.long, device=device))
+        if mask_prompt_labels:
+            labels = ([-100] * len(prompt_ids)) + list(comp_ids)
+            batches.append(
+                {
+                    "input_ids": torch.tensor([full_ids], dtype=torch.long, device=device),
+                    "labels": torch.tensor([labels], dtype=torch.long, device=device),
+                }
+            )
+        else:
+            batches.append(torch.tensor([full_ids], dtype=torch.long, device=device))
         family_counts[fam] = family_counts.get(fam, 0) + 1
 
     return batches
@@ -1462,6 +1523,7 @@ __all__ = [
     "SyntheticGridPOMDPCurriculum",
     "build_verifier_gated_curriculum_split",
     "format_episode_prompt",
+    "encode_episode_prompt_ids",
     "episodes_to_candidates",
     "build_balanced_val_batches",
     "evaluate_dsl_completions_on_episodes",

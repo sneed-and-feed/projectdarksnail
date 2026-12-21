@@ -36,6 +36,7 @@ from darksnail.synthetic_pomdp_curriculum import (
     SyntheticGridPOMDPCurriculum,
     build_balanced_val_batches,
     build_verifier_gated_curriculum_split,
+    encode_episode_prompt_ids,
     episodes_to_candidates,
     evaluate_dsl_completions_on_episodes,
     format_episode_prompt,
@@ -691,3 +692,112 @@ def test_evaluate_dsl_completions_format_content_split() -> None:
         "content_verified_rule_rate_given_parsed": 0.0,
         "end_to_end_clean_pass_rate": 0.0,
     }
+
+
+def test_enable_thinking_head_tail_truncation_and_masked_val_labels() -> None:
+    """
+    Verifies Run 3 Loop B upgrades:
+      1. `enable_thinking=False` is forwarded to Gemma-4-style `apply_chat_template`.
+      2. `encode_episode_prompt_ids(..., preserve_head_tail=True)` keeps both leading
+         header/system-prompt tokens and trailing model-turn tokens under tight budgets.
+      3. `build_balanced_val_batches(..., mask_prompt_labels=True)` emits completion-only
+         `-100`-masked label dicts that score cleanly in `VerifierGatedAutoTuner.tune_step`.
+    """
+
+    class _ThinkingChatTokenizer(_MockChatTemplateTokenizer):
+        def apply_chat_template(
+            self,
+            messages: List[dict],
+            *,
+            tokenize: bool = False,
+            add_generation_prompt: bool = True,
+            enable_thinking: bool = True,
+        ) -> str:
+            self.calls.append(
+                {
+                    "messages": messages,
+                    "tokenize": tokenize,
+                    "add_generation_prompt": add_generation_prompt,
+                    "enable_thinking": enable_thinking,
+                }
+            )
+            prefix = "<bos>" if self.bos_token else ""
+            think_tag = "<|thought|>" if enable_thinking else ""
+            return (
+                f"{prefix}<start_of_turn>user\n{messages[0]['content']}"
+                f"<end_of_turn>\n<start_of_turn>model\n{think_tag}"
+            )
+
+    splits = build_verifier_gated_curriculum_split(
+        n_train=5, n_val=10, seed=20260409, render_blueprints=False
+    )
+    ep = splits["val"][0]
+    tok = _ThinkingChatTokenizer(vocab_size=96, include_bos=True)
+
+    rendered = format_episode_prompt(ep, tok, enable_thinking=False)
+    assert "<|thought|>" not in rendered
+    assert tok.calls[-1]["enable_thinking"] is False
+
+    # Head+tail preservation under tight token budget (64 < full prompt length)
+    full_ids = tok.encode(rendered, add_special_tokens=False)
+    assert len(full_ids) > 64
+    bounded_ids = encode_episode_prompt_ids(
+        ep, tok, max_prompt_tokens=64, enable_thinking=False, preserve_head_tail=True
+    )
+    assert len(bounded_ids) == 64
+    assert bounded_ids[:32] == full_ids[:32]
+    assert bounded_ids[-32:] == full_ids[-32:]
+
+    # Masked balanced val batches: prompt tokens are -100, completion tokens match exact IDs
+    masked_batches = build_balanced_val_batches(
+        splits["val"],
+        tok,
+        max_per_family=1,
+        max_prompt_tokens=64,
+        enable_thinking=False,
+        preserve_head_tail=True,
+        mask_prompt_labels=True,
+    )
+    assert len(masked_batches) == len(MECHANIC_FAMILIES)
+    for b in masked_batches:
+        assert isinstance(b, dict)
+        assert set(b.keys()) == {"input_ids", "labels"}
+        inp = b["input_ids"]
+        lbl = b["labels"]
+        assert inp.shape == lbl.shape and inp.shape[0] == 1
+        assert int((lbl[0, :64] == -100).all().item()) == 1
+        assert int((lbl[0, 64:] == inp[0, 64:]).all().item()) == 1
+
+    # End-to-end integration with VerifierGatedAutoTuner.evaluate_loss / tune_step
+    train_cands = episodes_to_candidates(
+        splits["train"],
+        tok,
+        include_negatives=True,
+        max_prompt_tokens=64,
+        enable_thinking=False,
+        preserve_head_tail=True,
+    )
+    model = _TinyCausalLM(vocab_size=96, d_model=32, num_layers=2, seed=101)
+    inject_stiefel_lora(
+        model,
+        StiefelLoRAConfig(
+            rank=4,
+            alpha=8.0,
+            target_modules=("q_proj", "o_proj"),
+            only_global_layers=False,
+            adapter_dtype="float32",
+            seed=2026,
+        ),
+    )
+    tuner = VerifierGatedAutoTuner(model, lr=2e-2, lr_a=1e-2, strict_leakage_raise=True)
+    rec = tuner.tune_step(
+        train_cands,
+        val_batch=masked_batches,
+        beta_kl=0.02,
+        apex_neg_weight=0.25,
+        use_asft_weighting=False,
+        max_val_regression=0.5,
+    )
+    assert rec.updated is True
+    assert rec.val_loss_before is not None and rec.val_loss_after is not None
+    assert rec.val_loss_after < rec.val_loss_before
