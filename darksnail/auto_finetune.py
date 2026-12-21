@@ -300,6 +300,7 @@ class StiefelLoRAConfig:
     dropout: float = 0.0
     target_modules: Tuple[str, ...] = ("q_proj", "o_proj")
     only_global_layers: bool = True
+    layer_indices: Optional[Sequence[int]] = None
     skip_k_eq_v_k_proj: bool = True
     adapter_dtype: str = "float32"
     seed: int = 20260404
@@ -311,6 +312,11 @@ class StiefelLoRAConfig:
             "dropout": float(self.dropout),
             "target_modules": list(self.target_modules),
             "only_global_layers": bool(self.only_global_layers),
+            "layer_indices": (
+                [int(i) for i in self.layer_indices]
+                if self.layer_indices is not None
+                else None
+            ),
             "skip_k_eq_v_k_proj": bool(self.skip_k_eq_v_k_proj),
             "adapter_dtype": str(self.adapter_dtype),
             "seed": int(self.seed),
@@ -318,12 +324,19 @@ class StiefelLoRAConfig:
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> "StiefelLoRAConfig":
+        raw_layer_indices = data.get("layer_indices", None)
+        parsed_layer_indices = (
+            tuple(int(i) for i in raw_layer_indices)
+            if raw_layer_indices is not None
+            else None
+        )
         return cls(
             rank=int(data.get("rank", 16)),
             alpha=float(data.get("alpha", 16.0)),
             dropout=float(data.get("dropout", 0.0)),
             target_modules=tuple(data.get("target_modules", ("q_proj", "o_proj"))),
             only_global_layers=bool(data.get("only_global_layers", True)),
+            layer_indices=parsed_layer_indices,
             skip_k_eq_v_k_proj=bool(data.get("skip_k_eq_v_k_proj", True)),
             adapter_dtype=str(data.get("adapter_dtype", "float32")),
             seed=int(data.get("seed", 20260404)),
@@ -505,8 +518,15 @@ def inject_stiefel_lora(
     if layers is not None:
         total_layers = len(layers)
         heterogeneous = _is_heterogeneous_gemma4_model(model, layers)
+        allowed_layer_indices: Optional[set] = (
+            {int(i) for i in cfg.layer_indices}
+            if cfg.layer_indices is not None
+            else None
+        )
 
         for layer_idx, layer in enumerate(layers):
+            if allowed_layer_indices is not None and layer_idx not in allowed_layer_indices:
+                continue
             is_global = (
                 is_gemma4_global_layer(layer, layer_idx, total_layers=total_layers)
                 if heterogeneous
@@ -887,6 +907,24 @@ def load_stiefel_lora_adapter(
 # ============================================================================
 
 
+_LAYER_INDEX_RE = re.compile(r"layers\.(\d+)\.")
+
+
+def _infer_total_decoder_layers(model: nn.Module, observed_indices: Sequence[int]) -> int:
+    try:
+        layers = discover_decoder_layers(model)
+        if layers is not None and len(layers) > 0:
+            return len(layers)
+    except AttributeError:
+        pass
+    cfg = getattr(model, "config", None)
+    text_cfg = getattr(cfg, "text_config", cfg) if cfg is not None else None
+    n_cfg = getattr(text_cfg, "num_hidden_layers", None) if text_cfg is not None else None
+    if isinstance(n_cfg, int) and n_cfg > 0:
+        return n_cfg
+    return (max(observed_indices) + 1) if observed_indices else 0
+
+
 class StiefelLoRAStepManager:
     """
     Riemannian optimization manager for `StiefelLoRALinear` adapters:
@@ -986,6 +1024,63 @@ class StiefelLoRAStepManager:
         return sum(errs) / float(len(errs))
 
     @torch.no_grad()
+    def collect_layer_grad_norms(self) -> Dict[str, float]:
+        """
+        Inspects `.grad` on all managed `StiefelLoRALinear` adapter parameters grouped by
+        decoder layer index (via `layers\\.(\\d+)\\.` or module-name fallback), returning
+        per-layer L2 gradient norms (`layer_<idx>`) plus lower-third vs upper-two-thirds
+        summary ratios (`lower_third_mean`, `upper_two_thirds_mean`, `lower_to_upper_ratio`)
+        when managed layers span multiple thirds (Gemma 4 backward diagnostic, arXiv:2611.27243v1).
+        """
+        indexed_sq: Dict[int, float] = {}
+        fallback_sq: Dict[str, float] = {}
+
+        for name, mod in self.adapter_modules:
+            mod_sq = 0.0
+            has_grad = False
+            for p in (mod.lora_A, mod.lora_B):
+                if p.grad is not None:
+                    has_grad = True
+                    mod_sq += float(p.grad.detach().float().pow(2).sum().item())
+            if not has_grad:
+                continue
+
+            match = _LAYER_INDEX_RE.search(name)
+            if match is not None:
+                lidx = int(match.group(1))
+                indexed_sq[lidx] = indexed_sq.get(lidx, 0.0) + mod_sq
+            else:
+                fallback_sq[name] = fallback_sq.get(name, 0.0) + mod_sq
+
+        norms: Dict[str, float] = {}
+        for lidx in sorted(indexed_sq):
+            norms[f"layer_{lidx}"] = math.sqrt(max(0.0, indexed_sq[lidx]))
+        for mod_name in sorted(fallback_sq):
+            norms[mod_name] = math.sqrt(max(0.0, fallback_sq[mod_name]))
+
+        if len(indexed_sq) >= 2:
+            obs_indices = sorted(indexed_sq)
+            total_layers = _infer_total_decoder_layers(self.model, obs_indices)
+            if total_layers > 0:
+                lower_cutoff = float(total_layers) / 3.0
+                lower_vals = [
+                    norms[f"layer_{idx}"] for idx in obs_indices if float(idx) < lower_cutoff
+                ]
+                upper_vals = [
+                    norms[f"layer_{idx}"] for idx in obs_indices if float(idx) >= lower_cutoff
+                ]
+                if lower_vals and upper_vals:
+                    lower_mean = sum(lower_vals) / float(len(lower_vals))
+                    upper_mean = sum(upper_vals) / float(len(upper_vals))
+                    norms["lower_third_mean"] = lower_mean
+                    norms["upper_two_thirds_mean"] = upper_mean
+                    norms["lower_to_upper_ratio"] = (
+                        lower_mean / max(upper_mean, 1e-12) if lower_mean > 0.0 else 0.0
+                    )
+
+        return norms
+
+    @torch.no_grad()
     def snapshot_state(self) -> Dict[str, Any]:
         """Captures an in-memory snapshot of all trainable adapter/router weights and optimizer state."""
         weights: Dict[str, torch.Tensor] = {}
@@ -1024,13 +1119,15 @@ class StiefelLoRAStepManager:
         self.step_count = int(snapshot.get("step_count", self.step_count))
 
     @torch.no_grad()
-    def step(self) -> Dict[str, float]:
+    def step(self) -> Dict[str, Any]:
         """
         Executes one combined optimization step:
-          1. Clips global gradient norm across `lora_A`, `lora_B`, and optional extra params.
-          2. Steps Euclidean AdamW on `lora_B` (and extra params).
-          3. Steps Riemannian tangent-projected landing + exact row-Stiefel retraction on `lora_A`.
+          1. Captures raw pre-clip per-layer adapter gradient norms (`collect_layer_grad_norms`).
+          2. Clips global gradient norm across `lora_A`, `lora_B`, and optional extra params.
+          3. Steps Euclidean AdamW on `lora_B` (and extra params).
+          4. Steps Riemannian tangent-projected landing + exact row-Stiefel retraction on `lora_A`.
         """
+        layer_grad_norms = self.collect_layer_grad_norms()
         params_with_grad = [p for p in self.all_trainable_params() if p.grad is not None]
         if params_with_grad:
             if self.max_grad_norm > 0.0:
@@ -1089,6 +1186,7 @@ class StiefelLoRAStepManager:
             "num_a_updated": float(num_a_updated),
             "num_b_updated": float(num_b_updated),
             "num_extra_updated": float(num_extra_updated),
+            "layer_grad_norms": layer_grad_norms,
         }
 
 
@@ -1149,6 +1247,8 @@ class AutoTuneStepReceipt:
     grad_norm: float
     reason: str
     scored_candidates: List[ScoredCandidate] = field(default_factory=list)
+    apex_neg_loss: float = 0.0
+    layer_grad_norms: Dict[str, float] = field(default_factory=dict)
 
 
 def _to_1d_long_tensor(ids: Union[torch.Tensor, Sequence[int]], device: torch.device) -> torch.Tensor:
@@ -1399,61 +1499,92 @@ class VerifierGatedAutoTuner:
 
         return scored
 
+    def _evaluate_single_batch_loss(
+        self,
+        batch: Union[torch.Tensor, Mapping[str, torch.Tensor]],
+        dev: torch.device,
+    ) -> float:
+        if isinstance(batch, torch.Tensor):
+            input_ids = batch.to(device=dev, dtype=torch.long)
+            if input_ids.dim() == 1:
+                input_ids = input_ids.unsqueeze(0)
+            if input_ids.shape[1] < 2:
+                raise ValueError(
+                    f"Validation tensor must have sequence length >= 2, got shape {tuple(input_ids.shape)}."
+                )
+            logits = _extract_logits(_forward_model(self.model, input_ids)).float()
+            shift_logits = logits[:, :-1, :].contiguous()
+            shift_labels = input_ids[:, 1:].contiguous()
+            return float(
+                F.cross_entropy(
+                    shift_logits.view(-1, shift_logits.shape[-1]),
+                    shift_labels.view(-1),
+                ).item()
+            )
+
+        if isinstance(batch, Mapping):
+            input_ids = batch["input_ids"].to(device=dev, dtype=torch.long)
+            if input_ids.dim() == 1:
+                input_ids = input_ids.unsqueeze(0)
+            if input_ids.shape[1] < 2:
+                raise ValueError(
+                    f"Validation input_ids must have sequence length >= 2, got shape {tuple(input_ids.shape)}."
+                )
+            attn_mask = batch.get("attention_mask", None)
+            if isinstance(attn_mask, torch.Tensor):
+                attn_mask = attn_mask.to(device=dev)
+            labels = batch.get("labels", input_ids).to(device=dev, dtype=torch.long)
+            if labels.dim() == 1:
+                labels = labels.unsqueeze(0)
+            logits = _extract_logits(
+                _forward_model(self.model, input_ids, attention_mask=attn_mask)
+            ).float()
+            shift_logits = logits[:, :-1, :].contiguous()
+            shift_labels = labels[:, 1:].contiguous()
+            return float(
+                F.cross_entropy(
+                    shift_logits.view(-1, shift_logits.shape[-1]),
+                    shift_labels.view(-1),
+                    ignore_index=-100,
+                ).item()
+            )
+
+        raise TypeError(f"Unsupported validation batch element type: {type(batch).__name__}")
+
     @torch.no_grad()
-    def evaluate_loss(self, val_batch: Any) -> float:
+    def evaluate_loss(
+        self,
+        val_batch: Union[
+            torch.Tensor,
+            Mapping[str, torch.Tensor],
+            Sequence[Union[torch.Tensor, Mapping[str, torch.Tensor], CandidateCompletion]],
+        ],
+    ) -> float:
         """
         Evaluates mean causal-LM NLL on `val_batch` with current adapters enabled.
 
         Accepts:
           - `torch.Tensor` of shape `(B, T)` (`input_ids`),
           - `Mapping` with `"input_ids"` (and optional `"labels"`, `"attention_mask"`),
-          - `(input_ids, labels)` tuple,
+          - `(input_ids, labels)` tuple when `labels` carries `-100` ignore masks,
+          - non-empty `list` or `tuple` (or `Sequence`) of `torch.Tensor` / `Mapping` batches
+            (e.g. `build_balanced_val_batches(...)`), returning the exact mean cross-entropy
+            loss across all validation batches,
           - `Sequence[CandidateCompletion]` (completion-only NLL).
         """
         dev = _get_module_device(self.model)
         with adapters_enabled(self.model, True):
-            if isinstance(val_batch, torch.Tensor):
-                input_ids = val_batch.to(device=dev, dtype=torch.long)
-                if input_ids.dim() == 1:
-                    input_ids = input_ids.unsqueeze(0)
-                logits = _extract_logits(_forward_model(self.model, input_ids)).float()
-                shift_logits = logits[:, :-1, :].contiguous()
-                shift_labels = input_ids[:, 1:].contiguous()
-                return float(
-                    F.cross_entropy(
-                        shift_logits.view(-1, shift_logits.shape[-1]),
-                        shift_labels.view(-1),
-                    ).item()
-                )
-
-            if isinstance(val_batch, Mapping):
-                input_ids = val_batch["input_ids"].to(device=dev, dtype=torch.long)
-                if input_ids.dim() == 1:
-                    input_ids = input_ids.unsqueeze(0)
-                attn_mask = val_batch.get("attention_mask", None)
-                if isinstance(attn_mask, torch.Tensor):
-                    attn_mask = attn_mask.to(device=dev)
-                labels = val_batch.get("labels", input_ids).to(device=dev, dtype=torch.long)
-                if labels.dim() == 1:
-                    labels = labels.unsqueeze(0)
-                logits = _extract_logits(
-                    _forward_model(self.model, input_ids, attention_mask=attn_mask)
-                ).float()
-                shift_logits = logits[:, :-1, :].contiguous()
-                shift_labels = labels[:, 1:].contiguous()
-                return float(
-                    F.cross_entropy(
-                        shift_logits.view(-1, shift_logits.shape[-1]),
-                        shift_labels.view(-1),
-                        ignore_index=-100,
-                    ).item()
-                )
+            if isinstance(val_batch, (torch.Tensor, Mapping)):
+                return self._evaluate_single_batch_loss(val_batch, dev)
 
             if (
                 isinstance(val_batch, tuple)
                 and len(val_batch) == 2
                 and isinstance(val_batch[0], torch.Tensor)
                 and isinstance(val_batch[1], torch.Tensor)
+                and val_batch[0].shape == val_batch[1].shape
+                and val_batch[1].numel() > 0
+                and int(val_batch[1].min().item()) < 0
             ):
                 input_ids = val_batch[0].to(device=dev, dtype=torch.long)
                 labels = val_batch[1].to(device=dev, dtype=torch.long)
@@ -1472,32 +1603,46 @@ class VerifierGatedAutoTuner:
                     ).item()
                 )
 
-            if isinstance(val_batch, Sequence) and len(val_batch) > 0 and isinstance(val_batch[0], CandidateCompletion):
-                losses: List[float] = []
-                for cand in val_batch:
-                    p_ids = _to_1d_long_tensor(cand.prompt_ids, dev)
-                    c_ids = _to_1d_long_tensor(cand.completion_ids, dev)
-                    if c_ids.numel() == 0:
-                        continue
-                    full_ids = torch.cat([p_ids, c_ids], dim=0).unsqueeze(0)
-                    if full_ids.shape[1] < 2:
-                        continue
-                    logits = _extract_logits(_forward_model(self.model, full_ids)).float()
-                    lp = int(p_ids.numel())
-                    if lp > 0:
-                        pred_logits = logits[:, lp - 1 : lp + int(c_ids.numel()) - 1, :]
-                        targets = c_ids.unsqueeze(0)
-                    else:
-                        pred_logits = logits[:, :-1, :]
-                        targets = c_ids[1:].unsqueeze(0)
-                    loss_val = F.cross_entropy(
-                        pred_logits.reshape(-1, pred_logits.shape[-1]),
-                        targets.reshape(-1),
-                    )
-                    losses.append(float(loss_val.item()))
-                if not losses:
-                    raise ValueError("Validation CandidateCompletion sequence had no scoreable tokens.")
-                return sum(losses) / float(len(losses))
+            if isinstance(val_batch, Sequence) and not isinstance(val_batch, (str, bytes)):
+                if len(val_batch) == 0:
+                    raise ValueError("Validation batch sequence must be non-empty.")
+
+                if isinstance(val_batch[0], CandidateCompletion):
+                    losses: List[float] = []
+                    for cand in val_batch:
+                        if not isinstance(cand, CandidateCompletion):
+                            raise TypeError(
+                                f"Mixed CandidateCompletion and {type(cand).__name__} in val_batch."
+                            )
+                        p_ids = _to_1d_long_tensor(cand.prompt_ids, dev)
+                        c_ids = _to_1d_long_tensor(cand.completion_ids, dev)
+                        if c_ids.numel() == 0:
+                            continue
+                        full_ids = torch.cat([p_ids, c_ids], dim=0).unsqueeze(0)
+                        if full_ids.shape[1] < 2:
+                            continue
+                        logits = _extract_logits(_forward_model(self.model, full_ids)).float()
+                        lp = int(p_ids.numel())
+                        if lp > 0:
+                            pred_logits = logits[:, lp - 1 : lp + int(c_ids.numel()) - 1, :]
+                            targets = c_ids.unsqueeze(0)
+                        else:
+                            pred_logits = logits[:, :-1, :]
+                            targets = c_ids[1:].unsqueeze(0)
+                        loss_val = F.cross_entropy(
+                            pred_logits.reshape(-1, pred_logits.shape[-1]),
+                            targets.reshape(-1),
+                        )
+                        losses.append(float(loss_val.item()))
+                    if not losses:
+                        raise ValueError("Validation CandidateCompletion sequence had no scoreable tokens.")
+                    return sum(losses) / float(len(losses))
+
+                if isinstance(val_batch[0], (torch.Tensor, Mapping)):
+                    batch_losses = [
+                        self._evaluate_single_batch_loss(item, dev) for item in val_batch
+                    ]
+                    return sum(batch_losses) / float(len(batch_losses))
 
         raise TypeError(f"Unsupported val_batch type: {type(val_batch).__name__}")
 
@@ -1505,18 +1650,34 @@ class VerifierGatedAutoTuner:
         self,
         candidates: Sequence[CandidateCompletion],
         *,
-        val_batch: Any = None,
+        val_batch: Optional[
+            Union[
+                torch.Tensor,
+                Mapping[str, torch.Tensor],
+                Sequence[Union[torch.Tensor, Mapping[str, torch.Tensor], CandidateCompletion]],
+            ]
+        ] = None,
         beta_kl: float = 0.05,
         min_retrodiction_acc: float = 1.0,
         min_vision_margin: float = 0.0,
         max_val_regression: float = 1e-4,
         strict_retrodiction: bool = True,
         require_all_rules_verified: bool = True,
+        apex_neg_weight: float = 0.0,
+        apex_beta: float = 0.5,
+        max_negatives: int = 16,
+        use_asft_weighting: bool = False,
     ) -> AutoTuneStepReceipt:
         """
-        Executes one verifier-gated, KL-anchored Stiefel-LoRA fine-tuning step with automatic
-        non-regression validation rollback.
+        Executes one verifier-gated, KL-anchored Stiefel-LoRA fine-tuning step with optional
+        ASFT probability weighting (arXiv:2611.38977v1), APEX contrastive negative push
+        (arXiv:2612.28864v1), pre-clip layer grad-norm telemetry, and automatic non-regression
+        validation rollback.
         """
+        if float(apex_neg_weight) < 0.0:
+            raise ValueError(f"apex_neg_weight must be >= 0.0, got {apex_neg_weight}.")
+        if float(apex_beta) <= 0.0:
+            raise ValueError(f"apex_beta must be > 0.0, got {apex_beta}.")
         scored = self.score_candidates(
             candidates,
             min_retrodiction_acc=min_retrodiction_acc,
@@ -1546,6 +1707,8 @@ class VerifierGatedAutoTuner:
                 grad_norm=0.0,
                 reason="no_verified_winners",
                 scored_candidates=scored,
+                apex_neg_loss=0.0,
+                layer_grad_norms={},
             )
             self.history.append(receipt)
             return receipt
@@ -1560,6 +1723,7 @@ class VerifierGatedAutoTuner:
         total_adv = sum(w.advantage for w in winners)
         nll_total_val = 0.0
         kl_total_val = 0.0
+        apex_neg_loss_val = 0.0
         valid_terms = 0
 
         self.step_manager.zero_grad(set_to_none=True)
@@ -1593,10 +1757,22 @@ class VerifierGatedAutoTuner:
                 ref_slice = ref_logits[:, :-1, :].float()
                 target_slice = c_ids[1:].unsqueeze(0)
 
-            nll_i = F.cross_entropy(
-                cur_slice.reshape(-1, cur_slice.shape[-1]),
-                target_slice.reshape(-1),
-            )
+            if use_asft_weighting:
+                # ASFT (arXiv:2611.38977v1): stopgrad probability weighting w_t = p_cur(y_t).detach()
+                per_tok_nll = F.cross_entropy(
+                    cur_slice.reshape(-1, cur_slice.shape[-1]),
+                    target_slice.reshape(-1),
+                    reduction="none",
+                )
+                w_t = torch.exp(-per_tok_nll.detach()).clamp(min=0.05, max=1.0)
+                w_t = w_t / w_t.mean().clamp(min=1e-8)
+                nll_i = (w_t * per_tok_nll).mean()
+            else:
+                nll_i = F.cross_entropy(
+                    cur_slice.reshape(-1, cur_slice.shape[-1]),
+                    target_slice.reshape(-1),
+                )
+
             log_p_ref = F.log_softmax(ref_slice, dim=-1)
             p_ref = log_p_ref.exp()
             log_p_cur = F.log_softmax(cur_slice, dim=-1)
@@ -1630,12 +1806,78 @@ class VerifierGatedAutoTuner:
                 grad_norm=0.0,
                 reason="no_valid_completion_tokens",
                 scored_candidates=scored,
+                apex_neg_loss=0.0,
+                layer_grad_norms={},
             )
             self.history.append(receipt)
             return receipt
 
-        total_loss_val = nll_total_val + float(beta_kl) * kl_total_val
+        # Optional APEX contrastive negative push (arXiv:2612.28864v1) on non-leakage rejected candidates
+        if float(apex_neg_weight) > 0.0 and int(max_negatives) > 0:
+            neg_cap = int(max_negatives)
+            valid_negatives: List[Tuple[torch.Tensor, torch.Tensor]] = []
+            for sc in scored:
+                if sc.accepted or sc.leakage_blocked:
+                    continue
+                # Defense-in-depth: strictly NEVER train on leakage-blocked candidates
+                if self._check_leakage_guard(sc.candidate) is not None:
+                    continue
+                p_ids = _to_1d_long_tensor(sc.candidate.prompt_ids, dev)
+                c_ids = _to_1d_long_tensor(sc.candidate.completion_ids, dev)
+                if c_ids.numel() == 0:
+                    continue
+                if int(p_ids.numel()) + int(c_ids.numel()) < 2:
+                    continue
+                valid_negatives.append((p_ids, c_ids))
+                if len(valid_negatives) >= neg_cap:
+                    break
+
+            if valid_negatives:
+                neg_scale = float(apex_neg_weight) / float(max(1, len(valid_negatives)))
+                beta_val = float(apex_beta)
+                for p_ids, c_ids in valid_negatives:
+                    full_ids = torch.cat([p_ids, c_ids], dim=0).unsqueeze(0)
+                    lp = int(p_ids.numel())
+                    lc = int(c_ids.numel())
+
+                    with torch.no_grad(), adapters_enabled(self.model, False):
+                        ref_logits = _extract_logits(_forward_model(self.model, full_ids)).detach()
+
+                    with adapters_enabled(self.model, True):
+                        cur_logits = _extract_logits(_forward_model(self.model, full_ids))
+
+                    if lp > 0:
+                        cur_slice = cur_logits[:, lp - 1 : lp + lc - 1, :].float()
+                        ref_slice = ref_logits[:, lp - 1 : lp + lc - 1, :].float()
+                        target_slice = c_ids.unsqueeze(0)
+                    else:
+                        cur_slice = cur_logits[:, :-1, :].float()
+                        ref_slice = ref_logits[:, :-1, :].float()
+                        target_slice = c_ids[1:].unsqueeze(0)
+
+                    logp_cur = -F.cross_entropy(
+                        cur_slice.reshape(-1, cur_slice.shape[-1]),
+                        target_slice.reshape(-1),
+                    )
+                    with torch.no_grad():
+                        logp_ref = -F.cross_entropy(
+                            ref_slice.reshape(-1, ref_slice.shape[-1]),
+                            target_slice.reshape(-1),
+                        )
+
+                    delta_neg = logp_cur - logp_ref
+                    loss_neg_i = -F.logsigmoid(-beta_val * delta_neg)
+                    # Immediate per-negative backward preserves O(1)-graph peak VRAM
+                    (loss_neg_i * neg_scale).backward()
+                    apex_neg_loss_val += float(loss_neg_i.detach().item()) / float(len(valid_negatives))
+
+        total_loss_val = (
+            nll_total_val
+            + float(beta_kl) * kl_total_val
+            + float(apex_neg_weight) * apex_neg_loss_val
+        )
         step_stats = self.step_manager.step()
+        layer_grad_norms = dict(step_stats.get("layer_grad_norms", {}))
 
         val_loss_after: Optional[float] = None
         rolled_back = False
@@ -1673,6 +1915,8 @@ class VerifierGatedAutoTuner:
             grad_norm=float(step_stats["grad_norm"]),
             reason=reason,
             scored_candidates=scored,
+            apex_neg_loss=apex_neg_loss_val,
+            layer_grad_norms=layer_grad_norms,
         )
         self.history.append(receipt)
         return receipt
@@ -1700,6 +1944,7 @@ class SparseCoAdaptReceipt:
     max_stiefel_error: float
     grad_norm: float
     reason: str
+    layer_grad_norms: Dict[str, float] = field(default_factory=dict)
 
 
 def _discover_router_modules(model: nn.Module) -> List[nn.Module]:
@@ -1906,6 +2151,7 @@ class SparseCoAdaptationTuner:
             total_loss.backward()
 
         step_stats = self.step_manager.step()
+        layer_grad_norms = dict(step_stats.get("layer_grad_norms", {}))
 
         val_kl_after: Optional[float] = None
         rolled_back = False
@@ -1943,6 +2189,7 @@ class SparseCoAdaptationTuner:
             max_stiefel_error=self.step_manager.max_stiefel_error(),
             grad_norm=float(step_stats["grad_norm"]),
             reason=reason,
+            layer_grad_norms=layer_grad_norms,
         )
         self.history.append(receipt)
         return receipt

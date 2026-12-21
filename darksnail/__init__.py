@@ -175,12 +175,18 @@ from .auto_finetune import (
     surgical_depth_override,
 )
 from .synthetic_pomdp_curriculum import (
+    DSL_SYSTEM_PROMPT,
     MECHANIC_FAMILIES,
     SyntheticCurriculumEpisode,
     SyntheticGridPOMDPCurriculum,
+    build_balanced_val_batches,
     build_verifier_gated_curriculum_split,
     episodes_to_candidates,
     evaluate_dsl_completions_on_episodes,
+    format_episode_prompt,
+)
+from .gcs_fast_loader import (
+    load_hf_model_fast_from_gcs,
 )
 
 __all__ = [
@@ -335,12 +341,17 @@ __all__ = [
     "save_stiefel_lora_adapter",
     "surgical_depth_override",
     # Synthetic Grid-POMDP Curriculum (Zero-Leakage Loop B)
+    "DSL_SYSTEM_PROMPT",
     "MECHANIC_FAMILIES",
     "SyntheticCurriculumEpisode",
     "SyntheticGridPOMDPCurriculum",
+    "build_balanced_val_batches",
     "build_verifier_gated_curriculum_split",
     "episodes_to_candidates",
     "evaluate_dsl_completions_on_episodes",
+    "format_episode_prompt",
+    # Fast Parallel GCS Shard Loader
+    "load_hf_model_fast_from_gcs",
 ]
 
 

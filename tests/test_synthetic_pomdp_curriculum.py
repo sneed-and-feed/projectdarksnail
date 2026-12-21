@@ -28,14 +28,17 @@ from darksnail.auto_finetune import (
     inject_stiefel_lora,
 )
 from darksnail.synthetic_pomdp_curriculum import (
+    DSL_SYSTEM_PROMPT,
     GRID_HEIGHT,
     GRID_WIDTH,
     MECHANIC_FAMILIES,
     SyntheticCurriculumEpisode,
     SyntheticGridPOMDPCurriculum,
+    build_balanced_val_batches,
     build_verifier_gated_curriculum_split,
     episodes_to_candidates,
     evaluate_dsl_completions_on_episodes,
+    format_episode_prompt,
 )
 
 
@@ -446,3 +449,245 @@ def test_end_to_end_verifier_gated_autotuner_and_evaluator() -> None:
     assert mixed_metrics["episode_clean_pass_rate"] == pytest.approx(2.0 / 5.0)
     assert mixed_metrics["total_verified_rules"] >= 2
     assert mixed_metrics["total_rejected_rules"] >= 2
+
+
+# ============================================================================
+# 5. DSL System Prompt, Chat-Template Formatting & Balanced Val Batches
+# ============================================================================
+
+
+class _MockChatTemplateTokenizer(_ByteModTokenizer):
+    """Mock Gemma-4-style tokenizer exposing `chat_template` and `apply_chat_template`."""
+
+    def __init__(self, vocab_size: int = 96, *, include_bos: bool = False, fail_template: bool = False):
+        super().__init__(vocab_size=vocab_size)
+        self.chat_template = "{{ messages[0]['content'] }}"
+        self.bos_token = "<bos>" if include_bos else None
+        self.fail_template = bool(fail_template)
+        self.calls: List[dict] = []
+
+    def apply_chat_template(
+        self,
+        messages: List[dict],
+        *,
+        tokenize: bool = False,
+        add_generation_prompt: bool = True,
+    ) -> str:
+        self.calls.append(
+            {
+                "messages": messages,
+                "tokenize": tokenize,
+                "add_generation_prompt": add_generation_prompt,
+            }
+        )
+        if self.fail_template:
+            raise RuntimeError("simulated chat template failure")
+        assert tokenize is False
+        assert add_generation_prompt is True
+        prefix = "<bos>" if self.bos_token else ""
+        content = messages[0]["content"]
+        return f"{prefix}<start_of_turn>user\n{content}<end_of_turn>\n<start_of_turn>model\n"
+
+
+def test_dsl_system_prompt_schema_and_zero_leakage() -> None:
+    for predicate in ("@fluent", "@latch_guard", "@subgoal", "@spatial_focus"):
+        assert predicate in DSL_SYSTEM_PROMPT
+
+    assert "Output ONLY" in DSL_SYSTEM_PROMPT
+    assert estimate_token_count(DSL_SYSTEM_PROMPT) <= 180
+
+    # Zero forbidden split tokens or leaked ARC-3 game IDs
+    forbidden = {t.lower() for t in DEFAULT_FORBIDDEN_SPLIT_TOKENS}
+    prompt_tokens = set(re.split(r"[^a-z0-9]+", DSL_SYSTEM_PROMPT.lower()))
+    assert not (prompt_tokens & forbidden)
+    for leaked_id in ("ls20", "ft09", "vc33", "as66", "sp80", "lp85", "arc-agi-3", "arc3"):
+        assert leaked_id not in DSL_SYSTEM_PROMPT.lower()
+
+
+def test_format_episode_prompt_chat_template_and_fallback() -> None:
+    gen = SyntheticGridPOMDPCurriculum(seed=20260404, split="val", render_blueprints=False)
+    ep = gen.generate_episode("latch_guard", episode_idx=0)
+
+    # 1. Mock chat-template tokenizer (Gemma-4-style turns)
+    chat_tok = _MockChatTemplateTokenizer(vocab_size=96)
+    prompt_chat = format_episode_prompt(ep, chat_tok)
+    assert prompt_chat.startswith("<start_of_turn>user\n")
+    assert prompt_chat.endswith("<end_of_turn>\n<start_of_turn>model\n")
+    assert DSL_SYSTEM_PROMPT in prompt_chat
+    assert ep.briefing_text in prompt_chat
+    assert len(chat_tok.calls) == 1
+
+    # Bit-identical between repeated calls (train vs eval parity)
+    assert format_episode_prompt(ep, chat_tok) == prompt_chat
+
+    # 2. Plain tokenizer without chat_template falls back to `f"{body}\nDSL Rules:\n"`
+    plain_tok = _ByteModTokenizer(vocab_size=96)
+    prompt_plain = format_episode_prompt(ep, plain_tok)
+    assert prompt_plain == f"{DSL_SYSTEM_PROMPT}\n\n{ep.briefing_text}\nDSL Rules:\n"
+
+    # 3. Failing apply_chat_template degrades gracefully to the same fallback
+    failing_tok = _MockChatTemplateTokenizer(vocab_size=96, fail_template=True)
+    prompt_fail = format_episode_prompt(ep, failing_tok)
+    assert prompt_fail == f"{DSL_SYSTEM_PROMPT}\n\n{ep.briefing_text}\nDSL Rules:\n"
+
+    # 4. Opt-out flags for legacy/raw briefing mode
+    prompt_raw = format_episode_prompt(
+        ep, chat_tok, include_dsl_instructions=False, use_chat_template=False
+    )
+    assert prompt_raw == ep.briefing_text
+
+    # 5. BOS-token deduplication when apply_chat_template already emits `<bos>`
+    bos_tok = _MockChatTemplateTokenizer(vocab_size=96, include_bos=True)
+    cands = episodes_to_candidates([ep], bos_tok, include_negatives=False, max_prompt_tokens=2048)
+    assert len(cands) == len(ep.positive_dsl_completions)
+    expected_prompt_ids = bos_tok.encode(format_episode_prompt(ep, bos_tok), add_special_tokens=False)
+    assert cands[0].prompt_ids.tolist() == expected_prompt_ids
+
+
+def test_build_balanced_val_batches_spans_all_families_and_integrates_with_tuner() -> None:
+    splits = build_verifier_gated_curriculum_split(
+        n_train=10,
+        n_val=20,  # 4 per family across all 5 families
+        seed=20260405,
+        render_blueprints=False,
+    )
+    train_eps = splits["train"]
+    val_eps = splits["val"]
+
+    chat_tok = _MockChatTemplateTokenizer(vocab_size=96)
+
+    # Skewed input order: group all episodes by family to verify balanced per-family capping
+    skewed_val = sorted(val_eps, key=lambda ep: ep.mechanic_family)
+    val_batches = build_balanced_val_batches(
+        skewed_val,
+        chat_tok,
+        max_per_family=2,
+        max_prompt_tokens=64,
+    )
+    # 5 families * 2 per family = 10 balanced (1, T) tensors
+    assert len(val_batches) == len(MECHANIC_FAMILIES) * 2
+    for batch in val_batches:
+        assert isinstance(batch, torch.Tensor)
+        assert batch.dtype == torch.long
+        assert batch.dim() == 2 and batch.shape[0] == 1 and batch.shape[1] >= 2
+
+    # Verify each batch matches the exact (prompt_ids + positive_completion_ids) encoding
+    expected_by_family: Dict[str, int] = {fam: 0 for fam in MECHANIC_FAMILIES}
+    expected_seqs: List[List[int]] = []
+    for ep in skewed_val:
+        if expected_by_family[ep.mechanic_family] >= 2:
+            continue
+        p_ids = chat_tok.encode(format_episode_prompt(ep, chat_tok), add_special_tokens=True)[-64:]
+        c_ids = chat_tok.encode(ep.positive_dsl_completions[0], add_special_tokens=False)
+        expected_seqs.append(p_ids + c_ids)
+        expected_by_family[ep.mechanic_family] += 1
+
+    assert all(cnt == 2 for cnt in expected_by_family.values())
+    assert [b.squeeze(0).tolist() for b in val_batches] == expected_seqs
+
+    # Feed balanced multi-family val_batches directly into VerifierGatedAutoTuner.tune_step
+    train_candidates = episodes_to_candidates(
+        train_eps,
+        chat_tok,
+        include_negatives=True,
+        max_prompt_tokens=64,
+    )
+    model = _TinyCausalLM(vocab_size=96, d_model=32, num_layers=2, seed=77)
+    inject_stiefel_lora(
+        model,
+        StiefelLoRAConfig(
+            rank=4,
+            alpha=8.0,
+            target_modules=("q_proj", "o_proj"),
+            only_global_layers=False,
+            adapter_dtype="float32",
+            seed=2026,
+        ),
+    )
+    tuner = VerifierGatedAutoTuner(model, lr=2e-2, lr_a=1e-2, strict_leakage_raise=True)
+
+    receipt = tuner.tune_step(
+        train_candidates,
+        val_batch=val_batches,
+        beta_kl=0.02,
+        min_retrodiction_acc=1.0,
+        min_vision_margin=0.0,
+        max_val_regression=0.05,
+        strict_retrodiction=True,
+    )
+    assert receipt.val_loss_before is not None
+    assert receipt.val_loss_after is not None
+    assert receipt.updated is True
+    assert receipt.rolled_back is False
+    assert receipt.max_stiefel_error <= 1e-5
+
+
+def test_evaluate_dsl_completions_format_content_split() -> None:
+    """
+    Tests `format_content_split` (arXiv:2612.25872) in `evaluate_dsl_completions_on_episodes`:
+    cleanly separates format-only syntactic parsing (`format_parse_rate=1.0,
+    content_clean_pass_given_parsed=0.0`) from genuine retrodiction-verified rules (`1.0 / 1.0`).
+    """
+    splits = build_verifier_gated_curriculum_split(
+        n_train=0,
+        n_val=5,
+        seed=20261221,
+        render_blueprints=False,
+    )
+    val_eps = splits["val"]
+    assert len(val_eps) == 5
+
+    # 1. Genuine verified rules -> format=1.0, content|parsed=1.0, e2e=1.0
+    pos_texts = [ep.positive_dsl_completions[0] for ep in val_eps]
+    pos_res = evaluate_dsl_completions_on_episodes(val_eps, pos_texts, strict_retrodiction=True)
+    pos_split = pos_res["format_content_split"]
+    assert pos_split["format_parse_rate"] == pytest.approx(1.0)
+    assert pos_split["content_clean_pass_given_parsed"] == pytest.approx(1.0)
+    assert pos_split["content_verified_rule_rate_given_parsed"] == pytest.approx(1.0)
+    assert pos_split["end_to_end_clean_pass_rate"] == pytest.approx(1.0)
+
+    # 2. Syntactically valid but semantically WRONG rules -> format=1.0, content|parsed=0.0, e2e=0.0
+    neg_texts = [ep.hard_negative_dsl_completions[0] for ep in val_eps]
+    neg_res = evaluate_dsl_completions_on_episodes(val_eps, neg_texts, strict_retrodiction=True)
+    neg_split = neg_res["format_content_split"]
+    assert neg_split["format_parse_rate"] == pytest.approx(1.0)
+    assert neg_split["content_clean_pass_given_parsed"] == pytest.approx(0.0)
+    assert neg_split["content_verified_rule_rate_given_parsed"] == pytest.approx(0.0)
+    assert neg_split["end_to_end_clean_pass_rate"] == pytest.approx(0.0)
+
+    # 3. Mixed: 2 verified, 2 parseable wrong, 1 unparseable -> format=0.8, content|parsed=0.5, e2e=0.4
+    mixed_texts = [
+        val_eps[0].positive_dsl_completions[0],
+        val_eps[1].positive_dsl_completions[0],
+        val_eps[2].hard_negative_dsl_completions[0],
+        val_eps[3].hard_negative_dsl_completions[0],
+        "this output contains no @rule syntax whatsoever",
+    ]
+    mixed_res = evaluate_dsl_completions_on_episodes(val_eps, mixed_texts, strict_retrodiction=True)
+    mixed_split = mixed_res["format_content_split"]
+    assert mixed_split["format_parse_rate"] == pytest.approx(4.0 / 5.0)
+    assert mixed_split["content_clean_pass_given_parsed"] == pytest.approx(2.0 / 4.0)
+    assert mixed_split["content_verified_rule_rate_given_parsed"] == pytest.approx(
+        mixed_res["verified_rule_rate"]
+    )
+    assert mixed_split["end_to_end_clean_pass_rate"] == pytest.approx(2.0 / 5.0)
+
+    # 4. Zero parseable outputs -> content_clean_pass_given_parsed safely returns 0.0 (no ZeroDivisionError)
+    unparseable_res = evaluate_dsl_completions_on_episodes(
+        val_eps, ["prose only"] * 5, strict_retrodiction=True
+    )
+    unp_split = unparseable_res["format_content_split"]
+    assert unp_split["format_parse_rate"] == pytest.approx(0.0)
+    assert unp_split["content_clean_pass_given_parsed"] == pytest.approx(0.0)
+    assert unp_split["content_verified_rule_rate_given_parsed"] == pytest.approx(0.0)
+    assert unp_split["end_to_end_clean_pass_rate"] == pytest.approx(0.0)
+
+    # 5. Empty episode list -> all format_content_split metrics are 0.0
+    empty_res = evaluate_dsl_completions_on_episodes([], [], strict_retrodiction=True)
+    empty_split = empty_res["format_content_split"]
+    assert empty_split == {
+        "format_parse_rate": 0.0,
+        "content_clean_pass_given_parsed": 0.0,
+        "content_verified_rule_rate_given_parsed": 0.0,
+        "end_to_end_clean_pass_rate": 0.0,
+    }

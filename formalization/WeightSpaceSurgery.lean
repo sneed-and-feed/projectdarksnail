@@ -20,6 +20,8 @@ DarkSnail Weight-Space Programming:
    `stiefel_factor_norm_preserving`.
 5. **Family 5 — Gemma 4 `attention_k_eq_v` Coupling Safety**:
    `gemma4_q_edit_preserves_v`, `gemma4_k_edit_perturbs_v`.
+6. **Family 6 — Lossless 5-Bit Centered Bit-Plane Split & Exact 2x Residual Tightening**:
+   `q8_hi5_lossless_split`, `q8_lo5_abs_bound`.
 -/
 
 namespace DarkSnail.WeightSpaceSurgery
@@ -367,5 +369,26 @@ theorem gemma4_k_edit_perturbs_v (H D : Nat) (p : Gemma4KEqVProjections H D)
     ⟨h, fun ⟨i, hne⟩ heq => by have := congrFun heq i; grind⟩
   intro i; unfold gemma4_k_raw_stream gemma4_edit_k matvec_rat dot_rat
   rw [← sum_rat_add]; exact sum_rat_congr D _ _ fun j => by grind
+
+-- ============================================================================
+-- Section 6: Family 6 — Lossless 5-Bit Centered Bit-Plane Split
+-- ============================================================================
+
+/-- Centered 5-bit upper bit-plane `q8_hi5(q) = clamp((q + 4) / 8, -16, 15)`. -/
+def q8_hi5 (q : Int) : Int := max (-16) (min 15 ((q + 4) / 8))
+
+/-- Exact 5-bit lower residual `q8_lo5(q) = q - 8 * q8_hi5(q)`. -/
+def q8_lo5 (q : Int) : Int := q - 8 * q8_hi5 q
+
+/-- Family 6 (Lossless 5-Bit Centered Split): `8 * q8_hi5 q + q8_lo5 q = q` identically
+    for every integer `q`. -/
+theorem q8_hi5_lossless_split (q : Int) : 8 * q8_hi5 q + q8_lo5 q = q := by
+  unfold q8_lo5; omega
+
+/-- Family 6 (Exact 2x Residual Tightening): for every `q ∈ [-128, 123]`, the 5-bit
+    lower residual lies strictly in `[-4, 3]` (half the `[-8, 7]` 4-bit residual range). -/
+theorem q8_lo5_abs_bound (q : Int) (hlo : -128 ≤ q) (hhi : q ≤ 123) :
+    -4 ≤ q8_lo5 q ∧ q8_lo5 q ≤ 3 := by
+  unfold q8_lo5 q8_hi5; omega
 
 end DarkSnail.WeightSpaceSurgery

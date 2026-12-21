@@ -250,6 +250,112 @@ def decompose_q8_nibbles(q: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
     return q_hi.to(torch.int8), q_lo.to(torch.int8)
 
 
+def decompose_q8_5bit(q: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+    """
+    Exact Q8_0 centered 5-bit upper-plane split matching ``q8_hi5`` in Lean 4:
+      ``q_hi = clamp((q + 4) >> 3, -16, 15)``
+      ``q_lo = q - 8 * q_hi``
+
+    Satisfies the lossless identity ``q == 8 * q_hi + q_lo`` for all ``q in [-128, 127]``,
+    with ``q_lo in [-4, 3]`` for ``q <= 123`` (exact 2x tighter residual vs. 4-bit) and
+    ``q_lo in [-4, 7]`` across all ``int8``. Uses row-chunked ``int16`` arithmetic for large
+    matrices to keep peak RAM bounded on 262,144-vocab LM heads.
+    """
+    if q.dim() == 2 and q.numel() > 16_777_216:
+        V, D = q.shape
+        q_hi_out = torch.empty((V, D), dtype=torch.int8, device=q.device)
+        q_lo_out = torch.empty((V, D), dtype=torch.int8, device=q.device)
+        chunk = max(1, 16_777_216 // max(1, D))
+        for start in range(0, V, chunk):
+            end = min(V, start + chunk)
+            qi = q[start:end].to(torch.int16)
+            hi = torch.clamp(torch.div(qi + 4, 8, rounding_mode="floor"), -16, 15)
+            lo = qi - 8 * hi
+            q_hi_out[start:end] = hi.to(torch.int8)
+            q_lo_out[start:end] = lo.to(torch.int8)
+        return q_hi_out, q_lo_out
+
+    q_i16 = q.to(torch.int16)
+    q_hi = torch.clamp(torch.div(q_i16 + 4, 8, rounding_mode="floor"), -16, 15)
+    q_lo = q_i16 - 8 * q_hi
+    return q_hi.to(torch.int8), q_lo.to(torch.int8)
+
+
+def pack_q_hi_5bit(q_hi: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+    """
+    Packs signed 5-bit upper-plane values ``q_hi`` in ``[-16, 15]`` of shape ``[..., D]``
+    (``D % 32 == 0``) into a zero-overhead 4+1-bit plane representation:
+      - ``q_hi_packed``: ``uint8[..., D // 2]`` holding low 4 bits ``u4 = u5 & 0x0F``
+        (2 nibbles per byte, identical layout to 4-bit ``pack_q_hi_nibbles``),
+      - ``q_hi_b4``: ``int32[..., D // 32]`` holding high bit ``b4 = (u5 >> 4) & 1``
+        packed 32 bits per ``int32`` (bit ``k`` of word ``blk`` = ``b4[..., 32 * blk + k]``),
+    where ``u5 = clamp(q_hi + 16, 0, 31)``.
+    """
+    D = q_hi.shape[-1]
+    if D % Q8_BLOCK_SIZE != 0:
+        raise ValueError(f"Last dimension D={D} must be a multiple of {Q8_BLOCK_SIZE}")
+
+    def _pack_chunk(chunk_t: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+        prefix = chunk_t.shape[:-1]
+        u5 = (chunk_t.to(torch.int16) + 16).clamp(0, 31).to(torch.uint8)
+        u4 = u5 & 0x0F
+        packed_u4 = (u4[..., 0::2] | (u4[..., 1::2] << 4)).contiguous()
+        b4 = ((u5 >> 4) & 1).reshape(*prefix, D // 8, 8)
+        b4_bytes = (
+            b4[..., 0]
+            | (b4[..., 1] << 1)
+            | (b4[..., 2] << 2)
+            | (b4[..., 3] << 3)
+            | (b4[..., 4] << 4)
+            | (b4[..., 5] << 5)
+            | (b4[..., 6] << 6)
+            | (b4[..., 7] << 7)
+        ).contiguous()
+        b4_i32 = b4_bytes.view(torch.int32).contiguous()
+        return packed_u4, b4_i32
+
+    if q_hi.dim() == 2 and q_hi.numel() > 16_777_216:
+        V = q_hi.shape[0]
+        q_hi_packed = torch.empty((V, D // 2), dtype=torch.uint8, device=q_hi.device)
+        q_hi_b4 = torch.empty((V, D // Q8_BLOCK_SIZE), dtype=torch.int32, device=q_hi.device)
+        chunk = max(1, 16_777_216 // max(1, D))
+        for start in range(0, V, chunk):
+            end = min(V, start + chunk)
+            p_c, b_c = _pack_chunk(q_hi[start:end])
+            q_hi_packed[start:end] = p_c
+            q_hi_b4[start:end] = b_c
+        return q_hi_packed, q_hi_b4
+
+    return _pack_chunk(q_hi)
+
+
+def unpack_q_hi_5bit(q_hi_packed: torch.Tensor, q_hi_b4: torch.Tensor) -> torch.Tensor:
+    """
+    Unpacks 4+1-bit plane tensors ``q_hi_packed`` (``uint8[..., D // 2]``) and ``q_hi_b4``
+    (``int32[..., D // 32]``) back into signed ``int8[..., D]`` in ``[-16, 15]`` via
+    ``q_hi = (u4 + (b4 << 4)) - 16``.
+    """
+    if q_hi_packed.dtype != torch.uint8:
+        raise ValueError(f"Expected uint8 q_hi_packed, got {q_hi_packed.dtype}")
+    if q_hi_b4.dtype != torch.int32:
+        raise ValueError(f"Expected int32 q_hi_b4, got {q_hi_b4.dtype}")
+    D = q_hi_packed.shape[-1] * 2
+    if D % Q8_BLOCK_SIZE != 0:
+        raise ValueError(f"Unpacked dimension D={D} must be a multiple of {Q8_BLOCK_SIZE}")
+    prefix = q_hi_packed.shape[:-1]
+    expected_b4_shape = (*prefix, D // Q8_BLOCK_SIZE)
+    if tuple(q_hi_b4.shape) != expected_b4_shape:
+        raise ValueError(f"q_hi_b4 shape {tuple(q_hi_b4.shape)} != expected {expected_b4_shape}")
+
+    out = torch.empty((*prefix, D), dtype=torch.int8, device=q_hi_packed.device)
+    out[..., 0::2] = (q_hi_packed & 0x0F).to(torch.int8)
+    out[..., 1::2] = ((q_hi_packed >> 4) & 0x0F).to(torch.int8)
+
+    shifts = torch.arange(32, dtype=torch.int32, device=q_hi_b4.device)
+    b4 = ((q_hi_b4.unsqueeze(-1) >> shifts) & 1).to(torch.int8).reshape(*prefix, D)
+    return (out + (b4 << 4) - 16).contiguous()
+
+
 if HAS_TRITON:  # pragma: no cover - requires Triton + CUDA runtime
 
     @triton.jit
@@ -511,6 +617,292 @@ if HAS_TRITON:  # pragma: no cover - requires Triton + CUDA runtime
         tl.store(out_ptr + pid_i64, acc)
 
     @triton.jit
+    def _bitplane_stage1_coalesced_u32_5bit_kernel(
+        q_hi_u32_ptr,
+        q_hi_b4_ptr,
+        d_ptr,
+        rho_lo_ptr,
+        x_ptr,
+        x_grp_norm_ptr,
+        s_hi_out_ptr,
+        err_out_ptr,
+        V,
+        D_U32: tl.constexpr,
+        N_BLK: tl.constexpr,
+        N_GRP: tl.constexpr,
+        BLOCK_V: tl.constexpr,
+        BLOCK_K_U32: tl.constexpr,
+        BLOCK_G: tl.constexpr,
+    ):
+        """
+        High-bandwidth vectorized coalesced ``BLOCK_V x BLOCK_K_U32`` 5-bit Stage-1 GEMV kernel.
+
+        Reinterprets ``q_hi_packed`` ``[V, D // 2]`` (``uint8``) as ``int32`` ``[V, D // 8]`` and
+        combines each 8-nibble word with its matching 8 high bits from ``q_hi_b4`` ``[V, D // 32]``
+        in registers, reconstructing signed 5-bit values ``q_hi = (u4 | (b4 << 4)) - 16`` scaled
+        by ``8.0 * d``.
+
+        STRICT MEMORY CONTRACT: Reads ONLY ``q_hi_u32``, ``q_hi_b4``, ``d``, and ``rho_lo``
+        (NEVER ``q_lo``).
+        """
+        pid = tl.program_id(0)
+        rows = pid * BLOCK_V + tl.arange(0, BLOCK_V)
+        row_mask = rows < V
+        rows_i64 = rows.to(tl.int64)
+
+        s_acc = tl.zeros((BLOCK_V,), dtype=tl.float32)
+        for k_start in range(0, D_U32, BLOCK_K_U32):
+            k_offs = k_start + tl.arange(0, BLOCK_K_U32)
+            k_mask = k_offs < D_U32
+            blk_idx = k_offs >> 2
+            b4_shift = (k_offs & 3) * 8
+
+            words = tl.load(
+                q_hi_u32_ptr + rows_i64[:, None] * D_U32 + k_offs[None, :],
+                mask=row_mask[:, None] & k_mask[None, :],
+                other=0,
+            )
+            b4_words = tl.load(
+                q_hi_b4_ptr + rows_i64[:, None] * N_BLK + blk_idx[None, :],
+                mask=row_mask[:, None] & k_mask[None, :] & (blk_idx[None, :] < N_BLK),
+                other=0,
+            )
+            b4_byte = (b4_words >> b4_shift[None, :]) & 0xFF
+
+            q0 = (((words & 0x0F) | ((b4_byte & 1) << 4)) - 16).to(tl.float32)
+            q1 = ((((words >> 4) & 0x0F) | (((b4_byte >> 1) & 1) << 4)) - 16).to(tl.float32)
+            q2 = ((((words >> 8) & 0x0F) | (((b4_byte >> 2) & 1) << 4)) - 16).to(tl.float32)
+            q3 = ((((words >> 12) & 0x0F) | (((b4_byte >> 3) & 1) << 4)) - 16).to(tl.float32)
+            q4 = ((((words >> 16) & 0x0F) | (((b4_byte >> 4) & 1) << 4)) - 16).to(tl.float32)
+            q5 = ((((words >> 20) & 0x0F) | (((b4_byte >> 5) & 1) << 4)) - 16).to(tl.float32)
+            q6 = ((((words >> 24) & 0x0F) | (((b4_byte >> 6) & 1) << 4)) - 16).to(tl.float32)
+            q7 = ((((words >> 28) & 0x0F) | (((b4_byte >> 7) & 1) << 4)) - 16).to(tl.float32)
+
+            x_base = k_offs * 8
+            x0 = tl.load(x_ptr + x_base + 0, mask=k_mask, other=0.0).to(tl.float32)
+            x1 = tl.load(x_ptr + x_base + 1, mask=k_mask, other=0.0).to(tl.float32)
+            x2 = tl.load(x_ptr + x_base + 2, mask=k_mask, other=0.0).to(tl.float32)
+            x3 = tl.load(x_ptr + x_base + 3, mask=k_mask, other=0.0).to(tl.float32)
+            x4 = tl.load(x_ptr + x_base + 4, mask=k_mask, other=0.0).to(tl.float32)
+            x5 = tl.load(x_ptr + x_base + 5, mask=k_mask, other=0.0).to(tl.float32)
+            x6 = tl.load(x_ptr + x_base + 6, mask=k_mask, other=0.0).to(tl.float32)
+            x7 = tl.load(x_ptr + x_base + 7, mask=k_mask, other=0.0).to(tl.float32)
+
+            dot8 = (
+                q0 * x0[None, :]
+                + q1 * x1[None, :]
+                + q2 * x2[None, :]
+                + q3 * x3[None, :]
+                + q4 * x4[None, :]
+                + q5 * x5[None, :]
+                + q6 * x6[None, :]
+                + q7 * x7[None, :]
+            )
+
+            d_val = tl.load(
+                d_ptr + rows_i64[:, None] * N_BLK + blk_idx[None, :],
+                mask=row_mask[:, None] & k_mask[None, :] & (blk_idx[None, :] < N_BLK),
+                other=0.0,
+            ).to(tl.float32)
+            s_acc += tl.sum(d_val * dot8, axis=1)
+
+        s_acc = 8.0 * s_acc
+
+        err_acc = tl.zeros((BLOCK_V,), dtype=tl.float32)
+        grp_offs = tl.arange(0, BLOCK_G)
+        for g_start in range(0, N_GRP, BLOCK_G):
+            g_idx = g_start + grp_offs
+            g_mask = g_idx < N_GRP
+            rho = tl.load(
+                rho_lo_ptr + rows_i64[:, None] * N_GRP + g_idx[None, :],
+                mask=row_mask[:, None] & g_mask[None, :],
+                other=0.0,
+            ).to(tl.float32)
+            xn = tl.load(x_grp_norm_ptr + g_idx, mask=g_mask, other=0.0).to(tl.float32)
+            err_acc += tl.sum(rho * xn[None, :], axis=1)
+
+        tl.store(s_hi_out_ptr + rows_i64, s_acc, mask=row_mask)
+        tl.store(err_out_ptr + rows_i64, err_acc, mask=row_mask)
+
+    @triton.jit
+    def _bitplane_stage1_batched_tensorcore_5bit_kernel(
+        q_hi_ptr,
+        q_hi_b4_ptr,
+        d_ptr,
+        rho_lo_ptr,
+        x_ptr,
+        x_grp_norm_ptr,
+        x_hat_norm_ptr,
+        dx_norm_ptr,
+        s_hi_out_ptr,
+        err_out_ptr,
+        B,
+        V,
+        D: tl.constexpr,
+        D_HALF: tl.constexpr,
+        N_BLK: tl.constexpr,
+        N_GRP: tl.constexpr,
+        BLOCK_B: tl.constexpr,
+        BLOCK_V: tl.constexpr,
+        BLOCK_K: tl.constexpr,
+    ):
+        """
+        Batched Tensor-Core 5-bit Stage-1 screening kernel for ``B >= 16``.
+
+        Unpacks ``q_hi_packed`` and ``q_hi_b4`` tiles into ``bfloat16`` pre-multiplied by
+        ``8.0 * d`` in registers, accumulates ``tl.dot(x_tile, w_hi_tile^T, acc)`` on Tensor
+        Cores in ``float32``, and adds certified Cauchy-Schwarz BF16 rounding slack to ``err``.
+
+        STRICT MEMORY CONTRACT: Reads ONLY ``q_hi_packed``, ``q_hi_b4``, ``d``, and ``rho_lo``
+        (NEVER ``q_lo``).
+        """
+        pid_v = tl.program_id(0)
+        pid_b = tl.program_id(1)
+
+        v_offs = pid_v * BLOCK_V + tl.arange(0, BLOCK_V)
+        b_offs = pid_b * BLOCK_B + tl.arange(0, BLOCK_B)
+        v_mask = v_offs < V
+        b_mask = b_offs < B
+        v_offs_i64 = v_offs.to(tl.int64)
+        b_offs_i64 = b_offs.to(tl.int64)
+
+        acc = tl.zeros((BLOCK_B, BLOCK_V), dtype=tl.float32)
+        w_sq_acc = tl.zeros((BLOCK_V,), dtype=tl.float32)
+        dw_sq_acc = tl.zeros((BLOCK_V,), dtype=tl.float32)
+
+        for k_start in range(0, D, BLOCK_K):
+            k_offs = k_start + tl.arange(0, BLOCK_K)
+            k_mask = k_offs < D
+            byte_offs = k_offs >> 1
+            nibble_shift = (k_offs & 1) * 4
+            blk_offs = k_offs >> 5
+            bit_offs = k_offs & 31
+
+            packed = tl.load(
+                q_hi_ptr + v_offs_i64[:, None] * D_HALF + byte_offs[None, :],
+                mask=v_mask[:, None] & k_mask[None, :],
+                other=0,
+            ).to(tl.int32)
+            u4 = (packed >> nibble_shift[None, :]) & 0x0F
+            b4_word = tl.load(
+                q_hi_b4_ptr + v_offs_i64[:, None] * N_BLK + blk_offs[None, :],
+                mask=v_mask[:, None] & k_mask[None, :] & (blk_offs[None, :] < N_BLK),
+                other=0,
+            ).to(tl.int32)
+            b4 = (b4_word >> bit_offs[None, :]) & 1
+            q_hi = ((u4 | (b4 << 4)) - 16).to(tl.float32)
+
+            d_val = tl.load(
+                d_ptr + v_offs_i64[:, None] * N_BLK + blk_offs[None, :],
+                mask=v_mask[:, None] & k_mask[None, :] & (blk_offs[None, :] < N_BLK),
+                other=0.0,
+            ).to(tl.float32)
+            w_hi_f32 = 8.0 * d_val * q_hi
+            w_hi_bf16 = w_hi_f32.to(tl.bfloat16)
+
+            dw = w_hi_f32 - w_hi_bf16.to(tl.float32)
+            w_sq_acc += tl.sum(w_hi_f32 * w_hi_f32, axis=1)
+            dw_sq_acc += tl.sum(dw * dw, axis=1)
+
+            x_f32 = tl.load(
+                x_ptr + b_offs_i64[:, None] * D + k_offs[None, :],
+                mask=b_mask[:, None] & k_mask[None, :],
+                other=0.0,
+            ).to(tl.float32)
+            x_bf16 = x_f32.to(tl.bfloat16)
+
+            acc = tl.dot(x_bf16, tl.trans(w_hi_bf16), acc)
+
+        out_offs = b_offs_i64[:, None] * V + v_offs_i64[None, :]
+        out_mask = b_mask[:, None] & v_mask[None, :]
+        tl.store(s_hi_out_ptr + out_offs, acc, mask=out_mask)
+
+        err_acc = tl.zeros((BLOCK_B, BLOCK_V), dtype=tl.float32)
+        for g in range(N_GRP):
+            x_g = tl.load(
+                x_grp_norm_ptr + b_offs_i64 * N_GRP + g,
+                mask=b_mask,
+                other=0.0,
+            ).to(tl.float32)
+            rho_g = tl.load(
+                rho_lo_ptr + v_offs_i64 * N_GRP + g,
+                mask=v_mask,
+                other=0.0,
+            ).to(tl.float32)
+            err_acc += x_g[:, None] * rho_g[None, :]
+
+        w_norm = tl.sqrt(w_sq_acc)
+        dw_norm = tl.sqrt(dw_sq_acc)
+        x_hat_n = tl.load(x_hat_norm_ptr + b_offs_i64, mask=b_mask, other=0.0).to(tl.float32)
+        dx_n = tl.load(dx_norm_ptr + b_offs_i64, mask=b_mask, other=0.0).to(tl.float32)
+        err_acc += 1.0001 * (dx_n[:, None] * w_norm[None, :] + x_hat_n[:, None] * dw_norm[None, :])
+
+        tl.store(err_out_ptr + out_offs, err_acc, mask=out_mask)
+
+    @triton.jit
+    def _bitplane_stage2_sparse_5bit_triton_kernel(
+        q_hi_ptr,
+        q_hi_b4_ptr,
+        q_lo_ptr,
+        d_ptr,
+        x_ptr,
+        rows_ptr,
+        out_ptr,
+        D: tl.constexpr,
+        D_HALF: tl.constexpr,
+        N_BLK: tl.constexpr,
+        BLOCK_K: tl.constexpr,
+    ):
+        """
+        Fused Stage-2 sparse-row exact ``Q8_0`` dot-product kernel for ``hi_bits == 5``.
+
+        Reads ``q_hi_packed``, ``q_hi_b4``, ``q_lo``, and ``d`` directly for the ``M`` surviving
+        row indices without allocating intermediate PyTorch gather copies.
+        """
+        pid = tl.program_id(0)
+        pid_i64 = pid.to(tl.int64)
+        row = tl.load(rows_ptr + pid_i64).to(tl.int64)
+
+        acc = 0.0
+        for k_start in range(0, D, BLOCK_K):
+            k_offs = k_start + tl.arange(0, BLOCK_K)
+            k_mask = k_offs < D
+            byte_offs = k_offs >> 1
+            nibble_shift = (k_offs & 1) * 4
+            blk_offs = k_offs >> 5
+            bit_offs = k_offs & 31
+
+            packed = tl.load(
+                q_hi_ptr + row * D_HALF + byte_offs,
+                mask=k_mask,
+                other=0,
+            ).to(tl.int32)
+            u4 = (packed >> nibble_shift) & 0x0F
+            b4_word = tl.load(
+                q_hi_b4_ptr + row * N_BLK + blk_offs,
+                mask=k_mask & (blk_offs < N_BLK),
+                other=0,
+            ).to(tl.int32)
+            b4 = (b4_word >> bit_offs) & 1
+            q_hi = (u4 | (b4 << 4)) - 16
+            q_lo = tl.load(
+                q_lo_ptr + row * D + k_offs,
+                mask=k_mask,
+                other=0,
+            ).to(tl.int32)
+            q_full = (8 * q_hi + q_lo).to(tl.float32)
+
+            x_val = tl.load(x_ptr + k_offs, mask=k_mask, other=0.0).to(tl.float32)
+            d_val = tl.load(
+                d_ptr + row * N_BLK + blk_offs,
+                mask=k_mask & (blk_offs < N_BLK),
+                other=0.0,
+            ).to(tl.float32)
+            acc += tl.sum(d_val * (q_full * x_val), axis=0)
+
+        tl.store(out_ptr + pid_i64, acc)
+
+    @triton.jit
     def _bitplane_stage1_triton_kernel(
         q_hi_ptr,
         d_ptr,
@@ -642,6 +1034,8 @@ class BitPlaneQ8LMHead(nn.Module):
         bound_mode: Literal["v2", "v1"] = "v2",
         fp16_activations: bool = False,
         stage1_chunk_rows: int = 4096,
+        hi_bits: Literal[4, 5] = 4,
+        q_hi_b4: Optional[torch.Tensor] = None,
     ) -> None:
         super().__init__()
         if q_hi_packed.dtype != torch.uint8:
@@ -652,6 +1046,8 @@ class BitPlaneQ8LMHead(nn.Module):
             raise ValueError(f"d must be float16, got {d.dtype}")
         if rho_lo.dtype != torch.float16:
             raise ValueError(f"rho_lo must be float16, got {rho_lo.dtype}")
+        if hi_bits not in (4, 5):
+            raise ValueError(f"hi_bits must be 4 or 5, got {hi_bits!r}")
 
         V, D = q_lo.shape
         if q_hi_packed.shape != (V, D // 2):
@@ -667,6 +1063,18 @@ class BitPlaneQ8LMHead(nn.Module):
         if bound_mode not in ("v2", "v1"):
             raise ValueError(f"bound_mode must be 'v2' or 'v1', got {bound_mode!r}")
 
+        if hi_bits == 5:
+            if q_hi_b4 is None:
+                raise ValueError("q_hi_b4 must be provided when hi_bits == 5")
+            if q_hi_b4.dtype != torch.int32:
+                raise ValueError(f"q_hi_b4 must be int32, got {q_hi_b4.dtype}")
+            if q_hi_b4.shape != (V, D // Q8_BLOCK_SIZE):
+                raise ValueError(
+                    f"q_hi_b4 shape {tuple(q_hi_b4.shape)} != expected {(V, D // Q8_BLOCK_SIZE)}"
+                )
+        elif q_hi_b4 is not None:
+            raise ValueError("q_hi_b4 must be None when hi_bits == 4")
+
         self.vocab_size: int = int(V)
         self.hidden_size: int = int(D)
         self.n_blocks: int = int(D // Q8_BLOCK_SIZE)
@@ -678,9 +1086,11 @@ class BitPlaneQ8LMHead(nn.Module):
         self.bound_mode: Literal["v2", "v1"] = bound_mode
         self.fp16_activations: bool = bool(fp16_activations)
         self.stage1_chunk_rows: int = max(1, int(stage1_chunk_rows))
+        self.hi_bits: Literal[4, 5] = hi_bits
 
         # Register tensors as buffers so .to(device) moves them together cleanly.
         self.register_buffer("q_hi_packed", q_hi_packed.contiguous())
+        self.register_buffer("q_hi_b4", q_hi_b4.contiguous() if q_hi_b4 is not None else None)
         self.register_buffer("q_lo", q_lo.contiguous())
         self.register_buffer("d", d.contiguous())
         self.register_buffer("rho_lo", rho_lo.contiguous())
@@ -700,6 +1110,7 @@ class BitPlaneQ8LMHead(nn.Module):
         bound_mode: Literal["v2", "v1"] = "v2",
         fp16_activations: bool = False,
         stage1_chunk_rows: int = 4096,
+        hi_bits: Literal[4, 5] = 4,
     ) -> "BitPlaneQ8LMHead":
         """Constructs a ``BitPlaneQ8LMHead`` directly from lossless ``Q8_0`` ``(q, d)`` tensors."""
         if q.dim() != 2 or q.dtype != torch.int8:
@@ -709,10 +1120,17 @@ class BitPlaneQ8LMHead(nn.Module):
             raise ValueError(f"Hidden dim D={D} must be a multiple of {Q8_BLOCK_SIZE}")
         if group_size <= 0 or group_size % Q8_BLOCK_SIZE != 0:
             raise ValueError(f"group_size={group_size} must be a positive multiple of {Q8_BLOCK_SIZE}")
+        if hi_bits not in (4, 5):
+            raise ValueError(f"hi_bits must be 4 or 5, got {hi_bits!r}")
 
         d_fp16 = d.detach().to(dtype=torch.float16).contiguous()
-        q_hi, q_lo = decompose_q8_nibbles(q)
-        q_hi_packed = pack_q_hi_nibbles(q_hi)
+        q_hi_b4: Optional[torch.Tensor] = None
+        if hi_bits == 4:
+            q_hi, q_lo = decompose_q8_nibbles(q)
+            q_hi_packed = pack_q_hi_nibbles(q_hi)
+        else:
+            q_hi, q_lo = decompose_q8_5bit(q)
+            q_hi_packed, q_hi_b4 = pack_q_hi_5bit(q_hi)
 
         # Compute exact residual w_lo = d * q_lo in float64 per chunk to keep peak RAM bounded.
         n_groups = (D + group_size - 1) // group_size
@@ -773,6 +1191,37 @@ class BitPlaneQ8LMHead(nn.Module):
             bound_mode=bound_mode,
             fp16_activations=fp16_activations,
             stage1_chunk_rows=stage1_chunk_rows,
+            hi_bits=hi_bits,
+            q_hi_b4=q_hi_b4,
+        )
+
+    @classmethod
+    def from_weight(
+        cls,
+        weight: torch.Tensor,
+        *,
+        group_size: int = 256,
+        softcap: Optional[float] = GEMMA4_DEFAULT_SOFTCAP,
+        seed_k: int = 64,
+        safety_eps: float = 1e-5,
+        bound_mode: Literal["v2", "v1"] = "v2",
+        fp16_activations: bool = False,
+        stage1_chunk_rows: int = 4096,
+        hi_bits: Literal[4, 5] = 4,
+    ) -> "BitPlaneQ8LMHead":
+        """Quantizes a 2D weight tensor ``[V, D]`` and packs it into a lossless ``BitPlaneQ8LMHead``."""
+        q, d = quantize_q8_0(weight.detach())
+        return cls.from_q8_0(
+            q=q,
+            d=d,
+            group_size=group_size,
+            softcap=softcap,
+            seed_k=seed_k,
+            safety_eps=safety_eps,
+            bound_mode=bound_mode,
+            fp16_activations=fp16_activations,
+            stage1_chunk_rows=stage1_chunk_rows,
+            hi_bits=hi_bits,
         )
 
     @classmethod
@@ -787,6 +1236,7 @@ class BitPlaneQ8LMHead(nn.Module):
         bound_mode: Literal["v2", "v1"] = "v2",
         fp16_activations: bool = False,
         stage1_chunk_rows: int = 4096,
+        hi_bits: Literal[4, 5] = 4,
     ) -> "BitPlaneQ8LMHead":
         """
         Packs an ``nn.Linear(D, V, bias=False)`` into a lossless ``BitPlaneQ8LMHead``.
@@ -798,10 +1248,8 @@ class BitPlaneQ8LMHead(nn.Module):
             raise TypeError(f"Expected nn.Linear, got {type(linear).__name__}")
         if linear.bias is not None:
             raise ValueError("BitPlaneQ8LMHead requires bias=False nn.Linear")
-        q, d = quantize_q8_0(linear.weight.detach())
-        return cls.from_q8_0(
-            q=q,
-            d=d,
+        return cls.from_weight(
+            linear.weight.detach(),
             group_size=group_size,
             softcap=softcap,
             seed_k=seed_k,
@@ -809,12 +1257,16 @@ class BitPlaneQ8LMHead(nn.Module):
             bound_mode=bound_mode,
             fp16_activations=fp16_activations,
             stage1_chunk_rows=stage1_chunk_rows,
+            hi_bits=hi_bits,
         )
 
     @property
     def q_hi_nbytes(self) -> int:
-        """Byte size of packed 4-bit upper-nibble plane ``q_hi_packed`` (exact half of Q8_0 qs)."""
-        return int(self.q_hi_packed.numel() * self.q_hi_packed.element_size())
+        """Byte size of packed upper bit-plane(s) (``q_hi_packed`` plus ``q_hi_b4`` when ``hi_bits == 5``)."""
+        total = int(self.q_hi_packed.numel() * self.q_hi_packed.element_size())
+        if self.q_hi_b4 is not None:
+            total += int(self.q_hi_b4.numel() * self.q_hi_b4.element_size())
+        return total
 
     @property
     def full_q8_weight_nbytes(self) -> int:
@@ -828,7 +1280,7 @@ class BitPlaneQ8LMHead(nn.Module):
 
     @property
     def stage1_nbytes(self) -> int:
-        """Bytes read per token during Stage 1 (``q_hi_packed + d + bound_meta``; zero ``q_lo``)."""
+        """Bytes read per token during Stage 1 (``q_hi_packed [+ q_hi_b4] + d + bound_meta``; zero ``q_lo``)."""
         q_hi_b = self.q_hi_nbytes
         d_b = int(self.d.numel() * self.d.element_size())
         if self.bound_mode == "v2":
@@ -838,19 +1290,29 @@ class BitPlaneQ8LMHead(nn.Module):
         act_b = int(self.d2_row.numel() * self.d2_row.element_size()) if self.fp16_activations else 0
         return q_hi_b + d_b + bound_b + act_b
 
+    def _unpack_q_hi(self, rows: Optional[torch.Tensor] = None) -> torch.Tensor:
+        """Unpacks signed ``int8`` ``q_hi`` for all rows or a selected ``rows`` slice."""
+        if self.hi_bits == 4:
+            return unpack_q_hi_interleaved(self.q_hi_packed if rows is None else self.q_hi_packed[rows])
+        assert self.q_hi_b4 is not None
+        if rows is None:
+            return unpack_q_hi_5bit(self.q_hi_packed, self.q_hi_b4)
+        return unpack_q_hi_5bit(self.q_hi_packed[rows], self.q_hi_b4[rows])
+
     def dequantize_q8(self, rows: Optional[torch.Tensor] = None) -> torch.Tensor:
         """
-        Reconstructs exact ``Q8_0`` float32 weights ``w_q8 = d * (16 * q_hi + q_lo)``.
+        Reconstructs exact ``Q8_0`` float32 weights ``w_q8 = d * (step * q_hi + q_lo)``,
+        where ``step = 16`` for ``hi_bits == 4`` and ``step = 8`` for ``hi_bits == 5``.
         When ``rows`` is provided, only those row indices are reconstructed.
         """
+        hi_step = 16 if self.hi_bits == 4 else 8
+        q_hi_i16 = self._unpack_q_hi(rows).to(torch.int16)
         if rows is None:
-            q_hi_full = unpack_q_hi_interleaved(self.q_hi_packed).to(torch.int16)
-            q_full = (16 * q_hi_full + self.q_lo.to(torch.int16)).to(torch.float32)
+            q_full = (hi_step * q_hi_i16 + self.q_lo.to(torch.int16)).to(torch.float32)
             d_f32 = self.d.to(torch.float32)
             V = self.vocab_size
         else:
-            q_hi_sub = unpack_q_hi_interleaved(self.q_hi_packed[rows]).to(torch.int16)
-            q_full = (16 * q_hi_sub + self.q_lo[rows].to(torch.int16)).to(torch.float32)
+            q_full = (hi_step * q_hi_i16 + self.q_lo[rows].to(torch.int16)).to(torch.float32)
             d_f32 = self.d[rows].to(torch.float32)
             V = int(rows.numel())
         return (q_full.reshape(V, self.n_blocks, Q8_BLOCK_SIZE) * d_f32.unsqueeze(-1)).reshape(
@@ -906,13 +1368,34 @@ class BitPlaneQ8LMHead(nn.Module):
         s_hi_out_1d: torch.Tensor,
         err_out_1d: torch.Tensor,
     ) -> None:  # pragma: no cover - requires CUDA + Triton
-        """Launches the coalesced ``BLOCK_V x BLOCK_K_U32`` Triton Stage-1 GEMV kernel."""
+        """Launches the coalesced ``BLOCK_V x BLOCK_K_U32`` Triton Stage-1 GEMV kernel (4-bit or 5-bit)."""
         q_hi_u32 = self.q_hi_packed.view(torch.int32)
         d_u32 = self.hidden_size // 8
         block_v = 16
         block_k_u32 = 64
         block_g = 32
         grid = (triton.cdiv(self.vocab_size, block_v),)
+        if self.hi_bits == 5:
+            assert self.q_hi_b4 is not None
+            _bitplane_stage1_coalesced_u32_5bit_kernel[grid](
+                q_hi_u32,
+                self.q_hi_b4,
+                self.d,
+                self.rho_lo,
+                x_eval_1d,
+                x_grp_norms_1d,
+                s_hi_out_1d,
+                err_out_1d,
+                self.vocab_size,
+                D_U32=d_u32,
+                N_BLK=self.n_blocks,
+                N_GRP=self.n_groups,
+                BLOCK_V=block_v,
+                BLOCK_K_U32=block_k_u32,
+                BLOCK_G=block_g,
+                num_warps=4,
+            )
+            return
         _bitplane_stage1_coalesced_u32_kernel[grid](
             q_hi_u32,
             self.d,
@@ -938,11 +1421,11 @@ class BitPlaneQ8LMHead(nn.Module):
         bound_mode: Optional[Literal["v2", "v1"]] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor, bool]:
         """
-        Stage 1 (Exact Upper-Nibble Screen).
+        Stage 1 (Exact Upper-Plane Screen).
 
-        STRICT MEMORY CONTRACT: Reads ONLY ``self.q_hi_packed``, ``self.d``, and residual bound
-        tensors (``self.rho_lo`` or ``self.rho_l1``; plus ``self.d2_row`` when ``fp16_activations``
-        is enabled). NEVER reads ``self.q_lo``.
+        STRICT MEMORY CONTRACT: Reads ONLY ``self.q_hi_packed`` (plus ``self.q_hi_b4`` when
+        ``hi_bits == 5``), ``self.d``, and residual bound tensors (``self.rho_lo`` or ``self.rho_l1``;
+        plus ``self.d2_row`` when ``fp16_activations`` is enabled). NEVER reads ``self.q_lo``.
 
         Returns:
             ``(s_hi, err, used_triton)`` where ``s_hi`` and ``err`` are float32 tensors of shape ``[V]``
@@ -962,7 +1445,7 @@ class BitPlaneQ8LMHead(nn.Module):
                 x_f32, self.group_size, self.hidden_size
             )
 
-        # High-bandwidth coalesced u32 Triton Stage-1 CUDA path (reads ONLY q_hi_packed, d, rho_lo)
+        # High-bandwidth coalesced u32 Triton Stage-1 CUDA path (reads ONLY upper planes, d, rho_lo)
         if (
             HAS_TRITON
             and x_eval.is_cuda
@@ -977,24 +1460,37 @@ class BitPlaneQ8LMHead(nn.Module):
             return s_hi_out, err_out, True
 
         # Vectorized PyTorch Stage-1 path (CPU / non-Triton / V1 / FP16-activation)
-        x_even_blk = (16.0 * x_eval[0::2]).reshape(self.n_blocks, Q8_BLOCK_SIZE // 2)  # [n_blk, 16]
-        x_odd_blk = (16.0 * x_eval[1::2]).reshape(self.n_blocks, Q8_BLOCK_SIZE // 2)  # [n_blk, 16]
-        x_blk_sum = x_even_blk.sum(dim=-1) + x_odd_blk.sum(dim=-1)  # [n_blk], includes factor 16
-
         s_hi_out = torch.empty((self.vocab_size,), dtype=torch.float32, device=x_eval.device)
         chunk = self.stage1_chunk_rows
-        for r0 in range(0, self.vocab_size, chunk):
-            r1 = min(self.vocab_size, r0 + chunk)
-            packed_c = self.q_hi_packed[r0:r1]  # [C, D // 2], uint8
-            u4_even = (packed_c & 0x0F).to(torch.float32).reshape(r1 - r0, self.n_blocks, 16)
-            u4_odd = ((packed_c >> 4) & 0x0F).to(torch.float32).reshape(r1 - r0, self.n_blocks, 16)
-            # (u4 - 8) dot x = u4 dot x - 8 * sum(x)
-            blk_dot = (
-                (u4_even * x_even_blk.unsqueeze(0)).sum(dim=-1)
-                + (u4_odd * x_odd_blk.unsqueeze(0)).sum(dim=-1)
-                - 8.0 * x_blk_sum.unsqueeze(0)
-            )
-            s_hi_out[r0:r1] = (blk_dot * self.d[r0:r1].to(torch.float32)).sum(dim=-1)
+        if self.hi_bits == 4:
+            x_even_blk = (16.0 * x_eval[0::2]).reshape(self.n_blocks, Q8_BLOCK_SIZE // 2)  # [n_blk, 16]
+            x_odd_blk = (16.0 * x_eval[1::2]).reshape(self.n_blocks, Q8_BLOCK_SIZE // 2)  # [n_blk, 16]
+            x_blk_sum = x_even_blk.sum(dim=-1) + x_odd_blk.sum(dim=-1)  # [n_blk], includes factor 16
+
+            for r0 in range(0, self.vocab_size, chunk):
+                r1 = min(self.vocab_size, r0 + chunk)
+                packed_c = self.q_hi_packed[r0:r1]  # [C, D // 2], uint8
+                u4_even = (packed_c & 0x0F).to(torch.float32).reshape(r1 - r0, self.n_blocks, 16)
+                u4_odd = ((packed_c >> 4) & 0x0F).to(torch.float32).reshape(r1 - r0, self.n_blocks, 16)
+                # (u4 - 8) dot x = u4 dot x - 8 * sum(x)
+                blk_dot = (
+                    (u4_even * x_even_blk.unsqueeze(0)).sum(dim=-1)
+                    + (u4_odd * x_odd_blk.unsqueeze(0)).sum(dim=-1)
+                    - 8.0 * x_blk_sum.unsqueeze(0)
+                )
+                s_hi_out[r0:r1] = (blk_dot * self.d[r0:r1].to(torch.float32)).sum(dim=-1)
+        else:
+            assert self.q_hi_b4 is not None
+            x_blk_8 = (8.0 * x_eval).reshape(self.n_blocks, Q8_BLOCK_SIZE)
+            for r0 in range(0, self.vocab_size, chunk):
+                r1 = min(self.vocab_size, r0 + chunk)
+                q_hi_c = (
+                    unpack_q_hi_5bit(self.q_hi_packed[r0:r1], self.q_hi_b4[r0:r1])
+                    .to(torch.float32)
+                    .reshape(r1 - r0, self.n_blocks, Q8_BLOCK_SIZE)
+                )
+                blk_dot = (q_hi_c * x_blk_8.unsqueeze(0)).sum(dim=-1)
+                s_hi_out[r0:r1] = (blk_dot * self.d[r0:r1].to(torch.float32)).sum(dim=-1)
 
         if mode == "v2":
             assert x_grp_norms is not None
@@ -1017,8 +1513,8 @@ class BitPlaneQ8LMHead(nn.Module):
         """
         Internal batched Stage-1 screen returning ``(s_hi_2d, err_2d, used_triton, use_tensorcore)``.
 
-        STRICT MEMORY CONTRACT: Reads ONLY ``q_hi_packed``, ``d``, and bound metadata
-        (``rho_lo`` / ``rho_l1`` / ``d2_row``). NEVER touches ``q_lo``.
+        STRICT MEMORY CONTRACT: Reads ONLY ``q_hi_packed`` (plus ``q_hi_b4`` when ``hi_bits == 5``),
+        ``d``, and bound metadata (``rho_lo`` / ``rho_l1`` / ``d2_row``). NEVER touches ``q_lo``.
         """
         if x_2d.dim() != 2 or x_2d.shape[-1] != self.hidden_size:
             raise ValueError(
@@ -1042,7 +1538,7 @@ class BitPlaneQ8LMHead(nn.Module):
                 x_f32, self.group_size, self.hidden_size
             )  # [B, n_groups]
 
-        # CUDA + Triton fast paths (reads ONLY q_hi_packed, d, rho_lo)
+        # CUDA + Triton fast paths (reads ONLY upper planes, d, rho_lo)
         if (
             HAS_TRITON
             and x_eval.is_cuda
@@ -1059,28 +1555,54 @@ class BitPlaneQ8LMHead(nn.Module):
                 block_v = 64
                 block_k = 64
                 grid = (triton.cdiv(self.vocab_size, block_v), triton.cdiv(B, block_b))
-                _bitplane_stage1_batched_tensorcore_kernel[grid](
-                    self.q_hi_packed,
-                    self.d,
-                    self.rho_lo,
-                    x_eval,
-                    x_grp_norms,
-                    x_hat_norm,
-                    dx_norm,
-                    s_hi_out,
-                    err_out,
-                    B,
-                    self.vocab_size,
-                    D=self.hidden_size,
-                    D_HALF=self.hidden_size // 2,
-                    N_BLK=self.n_blocks,
-                    N_GRP=self.n_groups,
-                    BLOCK_B=block_b,
-                    BLOCK_V=block_v,
-                    BLOCK_K=block_k,
-                    num_warps=4,
-                    num_stages=2,
-                )
+                if self.hi_bits == 5:
+                    assert self.q_hi_b4 is not None
+                    _bitplane_stage1_batched_tensorcore_5bit_kernel[grid](
+                        self.q_hi_packed,
+                        self.q_hi_b4,
+                        self.d,
+                        self.rho_lo,
+                        x_eval,
+                        x_grp_norms,
+                        x_hat_norm,
+                        dx_norm,
+                        s_hi_out,
+                        err_out,
+                        B,
+                        self.vocab_size,
+                        D=self.hidden_size,
+                        D_HALF=self.hidden_size // 2,
+                        N_BLK=self.n_blocks,
+                        N_GRP=self.n_groups,
+                        BLOCK_B=block_b,
+                        BLOCK_V=block_v,
+                        BLOCK_K=block_k,
+                        num_warps=4,
+                        num_stages=2,
+                    )
+                else:
+                    _bitplane_stage1_batched_tensorcore_kernel[grid](
+                        self.q_hi_packed,
+                        self.d,
+                        self.rho_lo,
+                        x_eval,
+                        x_grp_norms,
+                        x_hat_norm,
+                        dx_norm,
+                        s_hi_out,
+                        err_out,
+                        B,
+                        self.vocab_size,
+                        D=self.hidden_size,
+                        D_HALF=self.hidden_size // 2,
+                        N_BLK=self.n_blocks,
+                        N_GRP=self.n_groups,
+                        BLOCK_B=block_b,
+                        BLOCK_V=block_v,
+                        BLOCK_K=block_k,
+                        num_warps=4,
+                        num_stages=2,
+                    )
                 return s_hi_out, err_out, True, True
 
             for b in range(B):
@@ -1096,8 +1618,8 @@ class BitPlaneQ8LMHead(nn.Module):
 
         # Vectorized chunked PyTorch BLAS SGEMM path across all B rows (unpacks q_hi once per chunk)
         d_half = self.hidden_size // 2
-        x_even = x_eval[:, 0::2].contiguous()  # [B, D // 2]
-        x_odd = x_eval[:, 1::2].contiguous()  # [B, D // 2]
+        x_even = x_eval[:, 0::2].contiguous() if self.hi_bits == 4 else None
+        x_odd = x_eval[:, 1::2].contiguous() if self.hi_bits == 4 else None
 
         s_hi_out = torch.empty((B, self.vocab_size), dtype=torch.float32, device=x_eval.device)
         err_out = torch.empty((B, self.vocab_size), dtype=torch.float32, device=x_eval.device)
@@ -1109,22 +1631,34 @@ class BitPlaneQ8LMHead(nn.Module):
         for r0 in range(0, self.vocab_size, chunk):
             r1 = min(self.vocab_size, r0 + chunk)
             c_rows = r1 - r0
-            packed_c = self.q_hi_packed[r0:r1]  # [C, D // 2], uint8
-            d_c_16 = (16.0 * self.d[r0:r1].to(torch.float32)).unsqueeze(-1)  # [C, n_blk, 1]
+            if self.hi_bits == 4:
+                assert x_even is not None and x_odd is not None
+                packed_c = self.q_hi_packed[r0:r1]  # [C, D // 2], uint8
+                d_c_16 = (16.0 * self.d[r0:r1].to(torch.float32)).unsqueeze(-1)  # [C, n_blk, 1]
 
-            w_even_c = (
-                ((packed_c & 0x0F).to(torch.float32) - 8.0).reshape(c_rows, self.n_blocks, 16)
-                * d_c_16
-            ).reshape(c_rows, d_half)
-            w_odd_c = (
-                (((packed_c >> 4) & 0x0F).to(torch.float32) - 8.0).reshape(
-                    c_rows, self.n_blocks, 16
+                w_even_c = (
+                    ((packed_c & 0x0F).to(torch.float32) - 8.0).reshape(c_rows, self.n_blocks, 16)
+                    * d_c_16
+                ).reshape(c_rows, d_half)
+                w_odd_c = (
+                    (((packed_c >> 4) & 0x0F).to(torch.float32) - 8.0).reshape(
+                        c_rows, self.n_blocks, 16
+                    )
+                    * d_c_16
+                ).reshape(c_rows, d_half)
+                s_hi_out[:, r0:r1] = torch.matmul(x_even, w_even_c.t()) + torch.matmul(
+                    x_odd, w_odd_c.t()
                 )
-                * d_c_16
-            ).reshape(c_rows, d_half)
-            s_hi_out[:, r0:r1] = torch.matmul(x_even, w_even_c.t()) + torch.matmul(
-                x_odd, w_odd_c.t()
-            )
+            else:
+                assert self.q_hi_b4 is not None
+                q_hi_c = (
+                    unpack_q_hi_5bit(self.q_hi_packed[r0:r1], self.q_hi_b4[r0:r1])
+                    .to(torch.float32)
+                    .reshape(c_rows, self.n_blocks, Q8_BLOCK_SIZE)
+                )
+                d_c_8 = (8.0 * self.d[r0:r1].to(torch.float32)).unsqueeze(-1)
+                w_hi_c = (q_hi_c * d_c_8).reshape(c_rows, self.hidden_size)
+                s_hi_out[:, r0:r1] = torch.matmul(x_eval, w_hi_c.t())
 
             if mode == "v2":
                 assert x_grp_norms is not None
@@ -1176,8 +1710,9 @@ class BitPlaneQ8LMHead(nn.Module):
         """
         if rows.numel() == 0:
             return torch.empty((x_blk.shape[0], 0), dtype=torch.float32, device=x_blk.device)
-        q_hi_sub = unpack_q_hi_interleaved(self.q_hi_packed[rows]).to(torch.int16)
-        q_exact = (16 * q_hi_sub + self.q_lo[rows].to(torch.int16)).to(torch.float32)
+        hi_step = 16 if self.hi_bits == 4 else 8
+        q_hi_sub = self._unpack_q_hi(rows).to(torch.int16)
+        q_exact = (hi_step * q_hi_sub + self.q_lo[rows].to(torch.int16)).to(torch.float32)
         q_blk = q_exact.reshape(rows.numel(), self.n_blocks, Q8_BLOCK_SIZE)
         d_sub = self.d[rows].to(torch.float32)  # [S, n_blk]
         # [B, S, n_blk] -> multiply by d_sub -> sum over blocks
@@ -1192,9 +1727,9 @@ class BitPlaneQ8LMHead(nn.Module):
         """
         Stage 2 exact Q8_0 dot product for a single token ``x_blk_1d`` (``[n_blk, 32]``).
 
-        On CUDA with Triton, executes ``_bitplane_stage2_sparse_triton_kernel`` directly over
-        the ``M = rows.numel()`` surviving row indices in a single fused pass without
-        allocating intermediate PyTorch gather copies of ``q_hi_packed[rows]`` or ``q_lo[rows]``.
+        On CUDA with Triton, executes ``_bitplane_stage2_sparse_triton_kernel`` (4-bit) or
+        ``_bitplane_stage2_sparse_5bit_triton_kernel`` (5-bit) directly over the ``M = rows.numel()``
+        surviving row indices in a single fused pass without intermediate PyTorch gather copies.
         """
         if rows.numel() == 0:
             return torch.empty((0,), dtype=torch.float32, device=x_blk_1d.device)
@@ -1208,23 +1743,41 @@ class BitPlaneQ8LMHead(nn.Module):
             rows_c = rows.contiguous()
             m_rows = int(rows_c.numel())
             out = torch.empty((m_rows,), dtype=torch.float32, device=x_1d.device)
-            _bitplane_stage2_sparse_triton_kernel[(m_rows,)](
-                self.q_hi_packed,
-                self.q_lo,
-                self.d,
-                x_1d,
-                rows_c,
-                out,
-                D=self.hidden_size,
-                D_HALF=self.hidden_size // 2,
-                N_BLK=self.n_blocks,
-                BLOCK_K=256,
-                num_warps=4,
-            )
+            if self.hi_bits == 5:
+                assert self.q_hi_b4 is not None
+                _bitplane_stage2_sparse_5bit_triton_kernel[(m_rows,)](
+                    self.q_hi_packed,
+                    self.q_hi_b4,
+                    self.q_lo,
+                    self.d,
+                    x_1d,
+                    rows_c,
+                    out,
+                    D=self.hidden_size,
+                    D_HALF=self.hidden_size // 2,
+                    N_BLK=self.n_blocks,
+                    BLOCK_K=256,
+                    num_warps=4,
+                )
+            else:
+                _bitplane_stage2_sparse_triton_kernel[(m_rows,)](
+                    self.q_hi_packed,
+                    self.q_lo,
+                    self.d,
+                    x_1d,
+                    rows_c,
+                    out,
+                    D=self.hidden_size,
+                    D_HALF=self.hidden_size // 2,
+                    N_BLK=self.n_blocks,
+                    BLOCK_K=256,
+                    num_warps=4,
+                )
             return out
 
-        q_hi_sub = unpack_q_hi_interleaved(self.q_hi_packed[rows]).to(torch.int16)
-        q_exact = (16 * q_hi_sub + self.q_lo[rows].to(torch.int16)).to(torch.float32)
+        hi_step = 16 if self.hi_bits == 4 else 8
+        q_hi_sub = self._unpack_q_hi(rows).to(torch.int16)
+        q_exact = (hi_step * q_hi_sub + self.q_lo[rows].to(torch.int16)).to(torch.float32)
         q_blk = q_exact.reshape(rows.numel(), self.n_blocks, Q8_BLOCK_SIZE)
         d_sub = self.d[rows].to(torch.float32)  # [S, n_blk]
         blk_dots = (q_blk * x_blk_1d.unsqueeze(0)).sum(dim=-1)  # [S, n_blk]
@@ -1274,6 +1827,7 @@ class BitPlaneQ8LMHead(nn.Module):
             extra={
                 "stage2_eval_rows_per_token": stage2_rows_per_token,
                 "use_tensorcore_stage1": bool(use_tensorcore_stage1),
+                "hi_bits": int(self.hi_bits),
             },
         )
 
@@ -1602,6 +2156,7 @@ class BitPlaneQ8LMHead(nn.Module):
             "device": str(target_device),
             "used_triton": bool(last_stats.used_triton),
             "use_tensorcore_stage1": bool(last_stats.extra.get("use_tensorcore_stage1", False)),
+            "hi_bits": int(last_stats.extra.get("hi_bits", 4)),
             "prune_rate": float(last_stats.prune_rate),
             "survivors": int(last_stats.survivors),
             "dram_reduction_ratio": float(last_stats.dram_reduction_ratio),
@@ -1622,10 +2177,13 @@ __all__ = [
     "BitPlaneQ8LMHead",
     "_compute_group_l2_norms_conservative",
     "apply_logit_softcap",
+    "decompose_q8_5bit",
     "decompose_q8_nibbles",
     "fp32_to_fp16_round_up",
+    "pack_q_hi_5bit",
     "pack_q_hi_nibbles",
     "quantize_q8_0",
+    "unpack_q_hi_5bit",
     "unpack_q_hi_interleaved",
     "unpack_q_hi_nibbles",
     "unpack_q_hi_u32",

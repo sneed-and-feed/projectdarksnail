@@ -37,7 +37,10 @@ from darksnail.bitplane_lmhead import (
     _compute_bf16_norm_bounds,
     _compute_group_l2_norms_conservative,
     apply_logit_softcap,
+    decompose_q8_5bit,
+    pack_q_hi_5bit,
     pack_q_hi_nibbles,
+    unpack_q_hi_5bit,
     unpack_q_hi_interleaved,
     unpack_q_hi_u32,
 )
@@ -520,9 +523,32 @@ def test_triton_kernels_ast_constexpr_and_stage1_no_q_lo_contract() -> None:
             "N_GRP",
             "BLOCK_D_HALF",
         },
+        "_bitplane_stage1_coalesced_u32_5bit_kernel": {
+            "D_U32",
+            "N_BLK",
+            "N_GRP",
+            "BLOCK_V",
+            "BLOCK_K_U32",
+            "BLOCK_G",
+        },
+        "_bitplane_stage1_batched_tensorcore_5bit_kernel": {
+            "D",
+            "D_HALF",
+            "N_BLK",
+            "N_GRP",
+            "BLOCK_B",
+            "BLOCK_V",
+            "BLOCK_K",
+        },
     }
     expected_stage2 = {
         "_bitplane_stage2_sparse_triton_kernel": {
+            "D",
+            "D_HALF",
+            "N_BLK",
+            "BLOCK_K",
+        },
+        "_bitplane_stage2_sparse_5bit_triton_kernel": {
             "D",
             "D_HALF",
             "N_BLK",
@@ -563,20 +589,389 @@ def test_triton_kernels_ast_constexpr_and_stage1_no_q_lo_contract() -> None:
             assert "q_lo_ptr" in arg_names
             assert "rows_ptr" in arg_names
 
-    # Verify batched Tensor-Core kernel actually invokes tl.dot
-    tc_node = kernels["_bitplane_stage1_batched_tensorcore_kernel"]
-    has_tl_dot = any(
-        isinstance(n, ast.Call)
-        and isinstance(n.func, ast.Attribute)
-        and isinstance(n.func.value, ast.Name)
-        and n.func.value.id == "tl"
-        and n.func.attr == "dot"
-        for n in ast.walk(tc_node)
-    )
-    assert has_tl_dot, "_bitplane_stage1_batched_tensorcore_kernel must call tl.dot"
+    # Verify batched Tensor-Core kernels (4-bit and 5-bit) actually invoke tl.dot
+    for tc_name in (
+        "_bitplane_stage1_batched_tensorcore_kernel",
+        "_bitplane_stage1_batched_tensorcore_5bit_kernel",
+    ):
+        tc_node = kernels[tc_name]
+        has_tl_dot = any(
+            isinstance(n, ast.Call)
+            and isinstance(n.func, ast.Attribute)
+            and isinstance(n.func.value, ast.Name)
+            and n.func.value.id == "tl"
+            and n.func.attr == "dot"
+            for n in ast.walk(tc_node)
+        )
+        assert has_tl_dot, f"{tc_name} must call tl.dot"
+
+    # Verify all 3 5-bit kernels explicitly accept q_hi_b4_ptr
+    for k5_name in (
+        "_bitplane_stage1_coalesced_u32_5bit_kernel",
+        "_bitplane_stage1_batched_tensorcore_5bit_kernel",
+        "_bitplane_stage2_sparse_5bit_triton_kernel",
+    ):
+        arg_names_5 = [a.arg for a in kernels[k5_name].args.args]
+        assert "q_hi_b4_ptr" in arg_names_5, f"{k5_name} must accept q_hi_b4_ptr"
 
     # When Triton IS installed, confirm all kernels compiled into JITFunction objects
     if HAS_TRITON:  # pragma: no cover - requires Triton runtime
         for kname in (*expected_stage1.keys(), *expected_stage2.keys()):
             obj = getattr(bm, kname)
             assert hasattr(obj, "fn") or callable(obj)
+
+
+# ============================================================================
+# 7. Lossless 5-Bit Bit-Plane Split, 4+1 Packing, Pruning Gain, Exact Parity
+#    & CPU Emulation of All 3 New 5-Bit Triton Kernels
+# ============================================================================
+
+
+def test_decompose_q8_5bit_exhaustive_int8_lossless_and_bounds() -> None:
+    """Exhaustive check over all 256 int8 values [-128..127] for decompose_q8_5bit."""
+    q_all = torch.arange(-128, 128, dtype=torch.int8)
+    q_hi, q_lo = decompose_q8_5bit(q_all)
+
+    assert q_hi.dtype == torch.int8
+    assert q_lo.dtype == torch.int8
+    assert int(q_hi.min().item()) == -16
+    assert int(q_hi.max().item()) == 15
+
+    # Exact lossless identity: 8 * q_hi + q_lo == q for ALL int8
+    recon = 8 * q_hi.to(torch.int16) + q_lo.to(torch.int16)
+    assert torch.equal(recon, q_all.to(torch.int16))
+
+    # Exact 2x residual tightening: q_lo in [-4, 3] for q in [-128, 123]
+    in_tight = q_all <= 123
+    assert int(q_lo[in_tight].min().item()) == -4
+    assert int(q_lo[in_tight].max().item()) == 3
+    # Full int8 range: q_lo in [-4, 7]
+    assert int(q_lo.min().item()) == -4
+    assert int(q_lo.max().item()) == 7
+
+
+@pytest.mark.parametrize("D", [64, 128, 256, 5376])
+def test_5bit_pack_unpack_and_u32_extraction_bit_exact_all_dims(D: int) -> None:
+    """Verify 4+1-bit packing/unpacking & coalesced u32+b4 extraction across all [-16, 15] values."""
+    gen = torch.Generator().manual_seed(5000 + D)
+    n_rows = 14
+    q_hi = torch.randint(-16, 16, (n_rows, D), generator=gen, dtype=torch.int8)
+
+    # Plant exhaustive 32-value patterns shifted across every lane 0..7
+    base_pattern = torch.arange(-16, 16, dtype=torch.int8)  # all 32 values in [-16, 15]
+    for shift in range(8):
+        q_hi[shift] = torch.roll(base_pattern, shifts=shift).repeat(D // 32)
+    # Boundary patterns stressing bit-31 sign bits of both q_hi_packed.view(int32) and q_hi_b4
+    q_hi[8].fill_(-16)   # u5=0  -> u4=0, b4=0
+    q_hi[9].fill_(15)    # u5=31 -> u4=15, b4=1 (all 1s -> bit 31 = 1 in BOTH int32 words!)
+    q_hi[10].fill_(-1)   # u5=15 -> u4=15, b4=0
+    q_hi[11].fill_(0)    # u5=16 -> u4=0, b4=1 (all 1s in b4!)
+    q_hi[12, 0::2] = -16
+    q_hi[12, 1::2] = 15
+    q_hi[13, 0::2] = 15
+    q_hi[13, 1::2] = -16
+
+    q_hi_packed, q_hi_b4 = pack_q_hi_5bit(q_hi)
+    assert q_hi_packed.dtype == torch.uint8
+    assert q_hi_packed.shape == (n_rows, D // 2)
+    assert q_hi_b4.dtype == torch.int32
+    assert q_hi_b4.shape == (n_rows, D // 32)
+
+    # Standard unpack_q_hi_5bit round-trip
+    unpacked = unpack_q_hi_5bit(q_hi_packed, q_hi_b4)
+    assert unpacked.dtype == torch.int8
+    assert torch.equal(unpacked, q_hi)
+
+    # Coalesced u32 + b4 extraction matching _bitplane_stage1_coalesced_u32_5bit_kernel
+    words = q_hi_packed.view(torch.int32)  # [n_rows, D // 8]
+    d_u32 = D // 8
+    k_offs = torch.arange(d_u32, dtype=torch.long)
+    blk_idx = k_offs >> 2
+    b4_shift = ((k_offs & 3) * 8).to(torch.int32)
+    b4_byte = (q_hi_b4[:, blk_idx] >> b4_shift.unsqueeze(0)) & 0xFF
+
+    u32_out = torch.empty((n_rows, D), dtype=torch.int8)
+    for nib in range(8):
+        u4_nib = (words >> (4 * nib)) & 0x0F
+        b4_nib = (b4_byte >> nib) & 1
+        u32_out[:, nib::8] = ((u4_nib | (b4_nib << 4)) - 16).to(torch.int8)
+
+    assert torch.equal(u32_out, q_hi)
+
+
+def test_5bit_rho_lo_halving_pruning_gain_and_stage1_nbytes() -> None:
+    """Verify ~2.0x rho_lo reduction, higher Stage-1 pruning rate, and exact stage1_nbytes."""
+    gen = torch.Generator().manual_seed(202605)
+    V, D = 2048, 512
+
+    # Case 1: Isotropic Gaussian weights & activations
+    w_iso = torch.randn((V, D), generator=gen, dtype=torch.float32) * 0.05
+    x_iso = torch.randn((16, D), generator=gen, dtype=torch.float32)
+    head4 = BitPlaneQ8LMHead.from_weight(w_iso, group_size=256, softcap=30.0, hi_bits=4)
+    head5 = BitPlaneQ8LMHead.from_weight(w_iso, group_size=256, softcap=30.0, hi_bits=5)
+
+    assert head4.hi_bits == 4 and head4.q_hi_b4 is None
+    assert head5.hi_bits == 5 and head5.q_hi_b4 is not None
+    assert head5.q_hi_b4.shape == (V, D // 32)
+    # Exact stage1_nbytes increment = V * (D // 32) * 4 = V * D // 8 bytes
+    assert head5.stage1_nbytes - head4.stage1_nbytes == V * (D // 8)
+    # Exact lossless dequantize_q8 parity between hi_bits=4 and hi_bits=5
+    assert torch.equal(head4.dequantize_q8(), head5.dequantize_q8())
+
+    rho4 = float(head4.rho_lo.to(torch.float32).mean().item())
+    rho5 = float(head5.rho_lo.to(torch.float32).mean().item())
+    ratio = rho4 / max(1e-12, rho5)
+    assert 1.85 <= ratio <= 2.15, f"Expected ~2.0x rho_lo reduction, got {ratio:.3f}x"
+
+    ids4, vals4, stats4 = head4.argmax_exact(x_iso)
+    ids5, vals5, stats5 = head5.argmax_exact(x_iso)
+    assert torch.equal(ids4, ids5)
+    assert torch.allclose(vals4, vals5, atol=1e-5, rtol=1e-5)
+    assert stats4.extra["hi_bits"] == 4
+    assert stats5.extra["hi_bits"] == 5
+    assert stats5.prune_rate > stats4.prune_rate, (
+        f"Expected 5-bit prune_rate ({stats5.prune_rate:.4f}) > 4-bit ({stats4.prune_rate:.4f})"
+    )
+
+    # Case 2: Real-like anisotropic + outlier-channel LLM embeddings (with RotatedBitPlaneQ8LMHead)
+    shared_dir = torch.randn((1, D), generator=gen, dtype=torch.float32) * 0.15
+    w_real = torch.randn((V, D), generator=gen, dtype=torch.float32) * 0.04 + shared_dir
+    w_real[:, 0] *= 8.0
+    w_real[:, 37] *= 6.0
+    x_real = torch.randn((12, D), generator=gen, dtype=torch.float32) + shared_dir * 3.0
+
+    rec4 = RotatedBitPlaneQ8LMHead.compare_against_unrotated(
+        w_real, x_real, group_size=256, hi_bits=4
+    )
+    rec5 = RotatedBitPlaneQ8LMHead.compare_against_unrotated(
+        w_real, x_real, group_size=256, hi_bits=5
+    )
+    assert rec4["hi_bits"] == 4
+    assert rec5["hi_bits"] == 5
+    assert rec5["rotated_q8_argmax_parity"] == 1.0
+    assert rec5["rotated_q8_topk_parity"] == 1.0
+    rot_rho_ratio = rec4["rotated_mean_rho_lo"] / max(1e-12, rec5["rotated_mean_rho_lo"])
+    assert 1.85 <= rot_rho_ratio <= 2.15, f"Expected ~2.0x rotated rho_lo drop, got {rot_rho_ratio:.3f}x"
+    assert rec5["rotated_prune_rate"] > rec4["rotated_prune_rate"]
+
+
+@pytest.mark.parametrize("B", [1, 4, 16])
+@pytest.mark.parametrize("bound_mode", ["v2", "v1"])
+def test_5bit_exact_argmax_topk_ties_softcap_and_q_lo_isolation(
+    B: int, bound_mode: str, tmp_path: Path
+) -> None:
+    """Verify 100% exact parity, tie-breaking, softcap=30, q_lo isolation & rotated save/load for hi_bits=5."""
+    gen = torch.Generator().manual_seed(9500 + B)
+    V, D = 1024, 256
+    q = torch.randint(-80, 80, (V, D), generator=gen, dtype=torch.int8)
+    d = torch.full((V, D // 32), 0.025, dtype=torch.float16)
+
+    # Exact tie at rows 23 & 611 (120 = 8 * 15 + 0 -> zero residual!) and q_lo-only near-tie (101 vs 777)
+    win_row = torch.full((D,), 120, dtype=torch.int8)
+    q[23] = win_row
+    q[611] = win_row
+    q[101] = torch.full((D,), 96, dtype=torch.int8)
+    q[777] = torch.full((D,), 96, dtype=torch.int8)
+    q[777, 13] = 97  # +1 LSB in q_lo only
+
+    head5 = BitPlaneQ8LMHead.from_q8_0(
+        q,
+        d,
+        group_size=128,
+        softcap=GEMMA4_DEFAULT_SOFTCAP,
+        seed_k=16,
+        bound_mode=bound_mode,  # type: ignore[arg-type]
+        hi_bits=5,
+    )
+    x_2d = torch.randn((B, D), generator=gen, dtype=torch.float32) * 0.6
+    x_2d[0] = torch.full((D,), 0.4, dtype=torch.float32)
+
+    # STRICT MEMORY CONTRACT: mutating q_lo in-place must yield bit-identical Stage-1 outputs
+    s_b, e_b, _ = head5.stage1_screen_batch(x_2d, bound_mode=bound_mode)  # type: ignore[arg-type]
+    q_lo_saved = head5.q_lo.clone()
+    head5.q_lo.fill_(0)
+    s_b_mut, e_b_mut, _ = head5.stage1_screen_batch(x_2d, bound_mode=bound_mode)  # type: ignore[arg-type]
+    head5.q_lo.copy_(q_lo_saved)
+    assert torch.equal(s_b, s_b_mut)
+    assert torch.equal(e_b, e_b_mut)
+
+    # Stage-1 batch vs per-row parity
+    for b in range(B):
+        s_r, e_r, _ = head5.stage1_screen(x_2d[b], bound_mode=bound_mode)  # type: ignore[arg-type]
+        assert torch.allclose(s_b[b], s_r, atol=1e-5, rtol=1e-5)
+        assert torch.allclose(e_b[b], e_r, atol=1e-5, rtol=1e-5)
+
+    # Exact argmax & top-5 parity including exact first-index tie-breaking
+    dense_raw = head5.forward_dense_q8(x_2d, apply_softcap=False)
+    dense_cap = apply_logit_softcap(dense_raw, GEMMA4_DEFAULT_SOFTCAP)
+    ref_ids = dense_raw.argmax(dim=-1)
+    ref_vals = dense_cap.gather(1, ref_ids.unsqueeze(-1)).squeeze(-1)
+
+    got_ids, got_vals, stats = head5.argmax_exact(x_2d, apply_softcap=True)
+    assert torch.equal(got_ids, ref_ids)
+    assert int(got_ids[0].item()) == 23
+    assert torch.allclose(got_vals, ref_vals, atol=1e-5, rtol=1e-5)
+    assert stats.extra["hi_bits"] == 5
+
+    ref_sorted_vals, ref_sorted_idx = torch.sort(dense_raw, dim=-1, descending=True, stable=True)
+    tk_ids, tk_vals, tk_stats = head5.top_k_exact(x_2d, k=5, apply_softcap=True)
+    assert torch.equal(tk_ids, ref_sorted_idx[:, :5])
+    assert tk_ids[0, :2].tolist() == [23, 611]
+    assert torch.allclose(
+        tk_vals,
+        apply_logit_softcap(ref_sorted_vals[:, :5], GEMMA4_DEFAULT_SOFTCAP),
+        atol=1e-5,
+        rtol=1e-5,
+    )
+    assert tk_stats.extra["hi_bits"] == 5
+
+    # RotatedBitPlaneQ8LMHead(..., hi_bits=5) parity + save_transform / load_transform round-trip
+    if B == 4 and bound_mode == "v2":
+        lin = nn.Linear(D, V, bias=False)
+        with torch.no_grad():
+            lin.weight.copy_(head5.dequantize_q8())
+        rot5 = RotatedBitPlaneQ8LMHead.from_linear(
+            lin, group_size=128, softcap=GEMMA4_DEFAULT_SOFTCAP, seed_k=16, hi_bits=5
+        )
+        assert rot5.hi_bits == 5 and rot5.head.hi_bits == 5
+        rot_dense = rot5.forward_dense_q8(x_2d, apply_softcap=False)
+        rot_ids, rot_vals, rot_stats = rot5.argmax_exact(x_2d, apply_softcap=True)
+        assert torch.equal(rot_ids, rot_dense.argmax(dim=-1))
+        assert rot_stats.extra["hi_bits"] == 5
+        rot_tk_ids, _, _ = rot5.top_k_exact(x_2d, k=5, apply_softcap=True)
+        rot_ref_tk = torch.sort(rot_dense, dim=-1, descending=True, stable=True).indices[:, :5]
+        assert torch.equal(rot_tk_ids, rot_ref_tk)
+
+        # Save & reload preserving hi_bits=5 from metadata
+        t_path = tmp_path / "rot5_transform.safetensors"
+        save_info = rot5.save_transform(t_path)
+        assert save_info["metadata"]["hi_bits"] == "5"
+        reloaded = RotatedBitPlaneQ8LMHead.load_transform(t_path, linear=lin)
+        assert isinstance(reloaded, RotatedBitPlaneQ8LMHead)
+        assert reloaded.hi_bits == 5
+        rel_ids, rel_vals, _ = reloaded.argmax_exact(x_2d, apply_softcap=True)
+        assert torch.equal(rel_ids, rot_ids)
+        assert torch.allclose(rel_vals, rot_vals, atol=1e-5, rtol=1e-5)
+
+
+def _emulate_stage1_coalesced_u32_5bit_cpu(
+    head: BitPlaneQ8LMHead, x_1d: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Exact CPU emulation of _bitplane_stage1_coalesced_u32_5bit_kernel."""
+    assert head.hi_bits == 5 and head.q_hi_b4 is not None
+    q_hi_u32 = head.q_hi_packed.view(torch.int32)  # [V, D // 8]
+    V, d_u32 = q_hi_u32.shape
+    x_f32 = x_1d.to(torch.float32).contiguous()
+    x_grp_norms = _compute_group_l2_norms_conservative(x_f32, head.group_size, head.hidden_size)
+
+    k_offs = torch.arange(d_u32, dtype=torch.long)
+    blk_idx = k_offs >> 2
+    b4_shift = ((k_offs & 3) * 8).to(torch.int32)
+    b4_byte = (head.q_hi_b4[:, blk_idx] >> b4_shift.unsqueeze(0)) & 0xFF
+
+    dot8 = torch.zeros((V, d_u32), dtype=torch.float32)
+    for nib in range(8):
+        u4_nib = (q_hi_u32 >> (4 * nib)) & 0x0F
+        b4_nib = (b4_byte >> nib) & 1
+        q_nib = ((u4_nib | (b4_nib << 4)) - 16).to(torch.float32)
+        x_lane = x_f32[nib::8]
+        dot8 = dot8 + q_nib * x_lane.unsqueeze(0)
+
+    d_expanded = head.d[:, blk_idx].to(torch.float32)
+    s_hi = 8.0 * (d_expanded * dot8).sum(dim=-1)
+    err = torch.matmul(head.rho_lo.to(torch.float32), x_grp_norms)
+    return s_hi, err
+
+
+def _emulate_stage1_batched_tensorcore_5bit_cpu(
+    head: BitPlaneQ8LMHead, x_2d: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Exact CPU emulation of _bitplane_stage1_batched_tensorcore_5bit_kernel."""
+    assert head.hi_bits == 5 and head.q_hi_b4 is not None
+    x_f32 = x_2d.to(torch.float32).contiguous()
+    x_grp_norms = _compute_group_l2_norms_conservative(x_f32, head.group_size, head.hidden_size)
+    x_hat_norm, dx_norm = _compute_bf16_norm_bounds(x_f32)
+
+    q_hi = unpack_q_hi_5bit(head.q_hi_packed, head.q_hi_b4).to(torch.float32)  # [V, D]
+    blk_offs = torch.arange(head.hidden_size, dtype=torch.long) >> 5
+    d_full = head.d[:, blk_offs].to(torch.float32)  # [V, D]
+    w_hi_f32 = 8.0 * d_full * q_hi
+    w_hi_bf16 = w_hi_f32.to(torch.bfloat16)
+
+    dw = w_hi_f32 - w_hi_bf16.to(torch.float32)
+    w_norm = torch.sqrt((w_hi_f32 * w_hi_f32).sum(dim=-1))
+    dw_norm = torch.sqrt((dw * dw).sum(dim=-1))
+
+    x_bf16 = x_f32.to(torch.bfloat16)
+    s_hi = torch.matmul(x_bf16.to(torch.float32), w_hi_bf16.to(torch.float32).t())
+
+    err = torch.matmul(x_grp_norms, head.rho_lo.to(torch.float32).t())
+    err = err + 1.0001 * (
+        dx_norm.unsqueeze(-1) * w_norm.unsqueeze(0)
+        + x_hat_norm.unsqueeze(-1) * dw_norm.unsqueeze(0)
+    )
+    return s_hi, err
+
+
+def _emulate_stage2_sparse_5bit_cpu(
+    head: BitPlaneQ8LMHead, x_1d: torch.Tensor, rows: torch.Tensor
+) -> torch.Tensor:
+    """Exact CPU emulation of _bitplane_stage2_sparse_5bit_triton_kernel."""
+    assert head.hi_bits == 5 and head.q_hi_b4 is not None
+    x_f32 = x_1d.to(torch.float32).contiguous()
+    k_offs = torch.arange(head.hidden_size, dtype=torch.long)
+    byte_offs = k_offs >> 1
+    nibble_shift = ((k_offs & 1) * 4).to(torch.int32)
+    blk_offs = k_offs >> 5
+    bit_offs = (k_offs & 31).to(torch.int32)
+
+    out = torch.empty((rows.numel(),), dtype=torch.float32)
+    for i in range(rows.numel()):
+        r = int(rows[i].item())
+        packed = head.q_hi_packed[r, byte_offs].to(torch.int32)
+        u4 = (packed >> nibble_shift) & 0x0F
+        b4 = (head.q_hi_b4[r, blk_offs] >> bit_offs) & 1
+        q_hi = (u4 | (b4 << 4)) - 16
+        q_lo = head.q_lo[r, k_offs].to(torch.int32)
+        q_full = (8 * q_hi + q_lo).to(torch.float32)
+        d_val = head.d[r, blk_offs].to(torch.float32)
+        out[i] = (d_val * (q_full * x_f32)).sum()
+    return out
+
+
+def test_cpu_emulation_of_triton_5bit_stage1_u32_tensorcore_and_stage2_sparse() -> None:
+    """Verify exactness & certified pruning soundness of all 3 5-bit Triton kernel algorithms on CPU."""
+    gen = torch.Generator().manual_seed(51415)
+    V, D, B = 512, 256, 16
+    q = torch.randint(-128, 128, (V, D), generator=gen, dtype=torch.int8)
+    d = (torch.rand((V, D // 32), generator=gen) * 0.04 + 0.005).to(torch.float16)
+    # Plant zero-residual rows (q_lo == 0 everywhere!) to stress BF16 Tensor-Core rounding slack
+    q[77] = torch.full((D,), 120, dtype=torch.int8)   # 8 * 15 + 0 -> rho_lo == 0!
+    q[303] = torch.full((D,), -128, dtype=torch.int8)  # 8 * (-16) + 0 -> rho_lo == 0!
+
+    head = BitPlaneQ8LMHead.from_q8_0(q, d, group_size=128, softcap=None, seed_k=16, hi_bits=5)
+    x_2d = torch.randn((B, D), generator=gen, dtype=torch.float32) * 1.1
+    x_2d[0] = torch.full((D,), 0.35, dtype=torch.float32)
+    dense_exact = head.forward_dense_q8(x_2d, apply_softcap=False)
+
+    # 1. Emulated coalesced u32 5-bit Stage-1 kernel matches stage1_screen & certifies |exact - s_hi| <= err
+    s_u32, err_u32 = _emulate_stage1_coalesced_u32_5bit_cpu(head, x_2d[1])
+    s_ref, err_ref, _ = head.stage1_screen(x_2d[1])
+    assert torch.allclose(s_u32, s_ref, atol=1e-4, rtol=1e-4)
+    assert torch.equal(err_u32, err_ref)
+    assert torch.all((dense_exact[1] - s_u32).abs() <= err_u32 + 1e-4)
+
+    # 2. Emulated BF16 Tensor-Core 5-bit Stage-1 kernel certifies |exact - s_hi_tc| <= err_tc EVERYWHERE
+    s_tc, err_tc = _emulate_stage1_batched_tensorcore_5bit_cpu(head, x_2d)
+    tc_abs_err = (dense_exact - s_tc).abs()
+    assert torch.all(tc_abs_err <= err_tc + 1e-4), (
+        f"5-bit BF16 Tensor-Core upper bound violated! max excess={(tc_abs_err - err_tc).max().item()}"
+    )
+    assert float(dense_exact[0, 77].item()) <= float((s_tc[0, 77] + err_tc[0, 77] + 1e-5).item())
+    assert float(dense_exact[0, 303].item()) <= float((s_tc[0, 303] + err_tc[0, 303] + 1e-5).item())
+
+    # 3. Emulated fused sparse 5-bit Stage-2 kernel matches _stage2_exact_rows_1d
+    rows = torch.tensor([0, 17, 77, 128, 303, 511], dtype=torch.long)
+    s2_emu = _emulate_stage2_sparse_5bit_cpu(head, x_2d[2], rows)
+    s2_ref = head._stage2_exact_rows_1d(x_2d[2].reshape(head.n_blocks, 32), rows)
+    assert torch.allclose(s2_emu, s2_ref, atol=1e-5, rtol=1e-5)

@@ -63,6 +63,17 @@ MECHANIC_FAMILIES: Tuple[str, ...] = (
 
 VAL_SEED_OFFSET: int = 1_000_003
 
+DSL_SYSTEM_PROMPT: str = (
+    "You are a symbolic verifier for a 64x64 16-color grid POMDP. "
+    "From the state briefing and observed transitions below, synthesize verifiable symbolic rules "
+    "using ONLY these exact predicate schemas:\n"
+    "- @fluent(color=C, op=conserved|delta_pos|delta_neg, action=A)\n"
+    "- @latch_guard(action=A, require_color=C1, op=gt|eq, value=0, target_color=C2, effect=delta_pos|delta_neg|change|noop)\n"
+    "- @subgoal(x=X, y=Y, color=C, weight=1.0)\n"
+    "- @spatial_focus(y0=Y0, x0=X0, y1=Y1, x1=X1, weight=2.0)\n"
+    "Output ONLY 1-2 verified `@...` rules separated by spaces. Do not explain or output prose."
+)
+
 _ALLOWED_SPLITS: Tuple[str, str] = ("train", "val")
 _FORBIDDEN_TOKENS_SET = frozenset(t.lower() for t in DEFAULT_FORBIDDEN_SPLIT_TOKENS)
 
@@ -1077,13 +1088,83 @@ def _tokenize_to_ids(
     return ids
 
 
+def _resolve_chat_template_host(tokenizer: Any) -> Any:
+    """Returns `tokenizer` (or its wrapped `.tokenizer`) if it has a usable chat template."""
+    if tokenizer is None:
+        return None
+    if (
+        hasattr(tokenizer, "apply_chat_template")
+        and callable(tokenizer.apply_chat_template)
+        and getattr(tokenizer, "chat_template", None)
+    ):
+        return tokenizer
+    inner = getattr(tokenizer, "tokenizer", None)
+    if (
+        inner is not None
+        and hasattr(inner, "apply_chat_template")
+        and callable(inner.apply_chat_template)
+        and getattr(inner, "chat_template", None)
+    ):
+        return inner
+    return None
+
+
+def _prompt_already_has_bos(tokenizer: Any, prompt_text: str) -> bool:
+    """Checks whether `prompt_text` already begins with the tokenizer's BOS token."""
+    if tokenizer is None:
+        return False
+    inner = getattr(tokenizer, "tokenizer", None) or tokenizer
+    bos_tok = getattr(inner, "bos_token", None)
+    return bool(isinstance(bos_tok, str) and bos_tok and prompt_text.startswith(bos_tok))
+
+
+def format_episode_prompt(
+    episode: SyntheticCurriculumEpisode,
+    tokenizer: Any = None,
+    *,
+    include_dsl_instructions: bool = True,
+    use_chat_template: bool = True,
+) -> str:
+    """
+    Formats a `SyntheticCurriculumEpisode` into a bit-identical prompt string shared by both
+    training (`episodes_to_candidates` / `build_balanced_val_batches`) and live evaluation.
+
+    Prepends `DSL_SYSTEM_PROMPT` when `include_dsl_instructions=True`, and wraps the prompt
+    with `tokenizer.apply_chat_template(..., tokenize=False, add_generation_prompt=True)`
+    when `use_chat_template=True` and a chat template is configured (falling back cleanly to
+    `f"{body}\\nDSL Rules:\\n"` otherwise).
+    """
+    body = (
+        f"{DSL_SYSTEM_PROMPT}\n\n{episode.briefing_text}"
+        if include_dsl_instructions
+        else str(episode.briefing_text)
+    )
+    if use_chat_template:
+        host = _resolve_chat_template_host(tokenizer)
+        if host is not None:
+            try:
+                rendered = host.apply_chat_template(
+                    [{"role": "user", "content": body}],
+                    tokenize=False,
+                    add_generation_prompt=True,
+                )
+                if isinstance(rendered, str) and rendered:
+                    return rendered
+            except Exception:
+                pass
+        return f"{body}\nDSL Rules:\n"
+    return f"{body}\nDSL Rules:\n" if include_dsl_instructions else body
+
+
 def episodes_to_candidates(
     episodes: Sequence[SyntheticCurriculumEpisode],
     tokenizer: Any,
     *,
     include_negatives: bool = True,
-    max_prompt_tokens: int = 384,
+    max_prompt_tokens: int = 512,
     device: Optional[torch.device] = None,
+    include_dsl_instructions: bool = True,
+    use_chat_template: bool = True,
 ) -> List[CandidateCompletion]:
     """
     Converts `SyntheticCurriculumEpisode` objects directly into `CandidateCompletion` records
@@ -1097,9 +1178,16 @@ def episodes_to_candidates(
         expected_tag = _validate_split_and_source_tag(ep.split)
         src_tag = ep.source_tag if ep.source_tag == expected_tag else expected_tag
 
-        prompt_ids = _tokenize_to_ids(tokenizer, ep.briefing_text, add_special_tokens=True)
+        prompt_text = format_episode_prompt(
+            ep,
+            tokenizer,
+            include_dsl_instructions=include_dsl_instructions,
+            use_chat_template=use_chat_template,
+        )
+        add_bos = not _prompt_already_has_bos(tokenizer, prompt_text)
+        prompt_ids = _tokenize_to_ids(tokenizer, prompt_text, add_special_tokens=add_bos)
         if len(prompt_ids) > max_pt:
-            # Keep tail so CANDS + DSL schema cue + Best[0-9]: marker remain intact
+            # Keep tail so CANDS + DSL schema cue + Best[0-9]: / generation marker remain intact
             prompt_ids = prompt_ids[-max_pt:]
         if not prompt_ids:
             prompt_ids = [0]
@@ -1146,6 +1234,65 @@ def episodes_to_candidates(
     return candidates
 
 
+def build_balanced_val_batches(
+    val_episodes: Sequence[SyntheticCurriculumEpisode],
+    tokenizer: Any,
+    *,
+    max_per_family: int = 2,
+    max_prompt_tokens: int = 512,
+    device: Optional[torch.device] = None,
+    include_dsl_instructions: bool = True,
+    use_chat_template: bool = True,
+) -> List[torch.Tensor]:
+    """
+    Selects up to `max_per_family` episodes from each mechanic family present in `val_episodes`
+    and builds `(1, T)` full `(prompt + positive_completion)` token tensors using
+    `format_episode_prompt`, returning a balanced `List[torch.Tensor]` spanning all families.
+    """
+    cap = max(0, int(max_per_family))
+    if cap == 0 or not val_episodes:
+        return []
+
+    max_pt = max(1, int(max_prompt_tokens))
+    batches: List[torch.Tensor] = []
+    family_counts: Dict[str, int] = {}
+
+    for ep in val_episodes:
+        fam = str(ep.mechanic_family)
+        if family_counts.get(fam, 0) >= cap:
+            continue
+        if not ep.positive_dsl_completions:
+            continue
+
+        prompt_text = format_episode_prompt(
+            ep,
+            tokenizer,
+            include_dsl_instructions=include_dsl_instructions,
+            use_chat_template=use_chat_template,
+        )
+        add_bos = not _prompt_already_has_bos(tokenizer, prompt_text)
+        prompt_ids = _tokenize_to_ids(tokenizer, prompt_text, add_special_tokens=add_bos)
+        if len(prompt_ids) > max_pt:
+            prompt_ids = prompt_ids[-max_pt:]
+        if not prompt_ids:
+            prompt_ids = [0]
+
+        comp_ids = _tokenize_to_ids(
+            tokenizer, ep.positive_dsl_completions[0], add_special_tokens=False
+        )
+        if not comp_ids:
+            continue
+
+        full_ids = prompt_ids + comp_ids
+        if len(full_ids) < 2:
+            continue
+
+        batches.append(torch.tensor([full_ids], dtype=torch.long, device=device))
+        family_counts[fam] = family_counts.get(fam, 0) + 1
+
+    return batches
+
+
 def evaluate_dsl_completions_on_episodes(
     episodes: Sequence[SyntheticCurriculumEpisode],
     generated_texts: Sequence[str],
@@ -1176,6 +1323,12 @@ def evaluate_dsl_completions_on_episodes(
             "verified_rule_rate": 0.0,
             "episode_clean_pass_rate": 0.0,
             "mean_retrodiction_acc": 0.0,
+            "format_content_split": {
+                "format_parse_rate": 0.0,
+                "content_clean_pass_given_parsed": 0.0,
+                "content_verified_rule_rate_given_parsed": 0.0,
+                "end_to_end_clean_pass_rate": 0.0,
+            },
             "per_family": {},
             "per_episode": [],
         }
@@ -1262,6 +1415,19 @@ def evaluate_dsl_completions_on_episodes(
             "mean_retrodiction_acc": (sum(f_accs) / float(len(f_accs))) if f_accs else 0.0,
         }
 
+    parse_rate = float(num_parsed_ep) / float(n_ep)
+    verified_rule_rate = (
+        float(total_verified_rules) / float(total_parsed_rules)
+        if total_parsed_rules > 0
+        else 0.0
+    )
+    episode_clean_pass_rate = float(num_clean_pass) / float(n_ep)
+    content_clean_pass_given_parsed = (
+        float(num_clean_pass) / float(num_parsed_ep)
+        if num_parsed_ep > 0
+        else 0.0
+    )
+
     return {
         "num_episodes": int(n_ep),
         "num_parsed_episodes": int(num_parsed_ep),
@@ -1269,14 +1435,16 @@ def evaluate_dsl_completions_on_episodes(
         "total_parsed_rules": int(total_parsed_rules),
         "total_verified_rules": int(total_verified_rules),
         "total_rejected_rules": int(total_rejected_rules),
-        "parse_rate": float(num_parsed_ep) / float(n_ep),
-        "verified_rule_rate": (
-            float(total_verified_rules) / float(total_parsed_rules)
-            if total_parsed_rules > 0
-            else 0.0
-        ),
-        "episode_clean_pass_rate": float(num_clean_pass) / float(n_ep),
+        "parse_rate": parse_rate,
+        "verified_rule_rate": verified_rule_rate,
+        "episode_clean_pass_rate": episode_clean_pass_rate,
         "mean_retrodiction_acc": (sum(all_accs) / float(len(all_accs))) if all_accs else 0.0,
+        "format_content_split": {
+            "format_parse_rate": parse_rate,
+            "content_clean_pass_given_parsed": content_clean_pass_given_parsed,
+            "content_verified_rule_rate_given_parsed": verified_rule_rate,
+            "end_to_end_clean_pass_rate": episode_clean_pass_rate,
+        },
         "per_family": per_family,
         "per_episode": per_episode,
     }
@@ -1289,9 +1457,12 @@ __all__ = [
     "NUM_COLORS",
     "MECHANIC_FAMILIES",
     "VAL_SEED_OFFSET",
+    "DSL_SYSTEM_PROMPT",
     "SyntheticCurriculumEpisode",
     "SyntheticGridPOMDPCurriculum",
     "build_verifier_gated_curriculum_split",
+    "format_episode_prompt",
     "episodes_to_candidates",
+    "build_balanced_val_batches",
     "evaluate_dsl_completions_on_episodes",
 ]

@@ -696,3 +696,342 @@ def test_delta_only_safetensors_roundtrip_and_footprint_estimator(tmp_path: Path
         logits_a = model_a(x_ids).logits
         logits_b = model_b(x_ids).logits
     assert float((logits_a - logits_b).abs().max().item()) == 0.0
+
+
+def test_verifier_gated_autotuner_multibatch_evaluate_loss_and_rollback():
+    """
+    `VerifierGatedAutoTuner.evaluate_loss` and `tune_step` support multi-batch
+    `Sequence[torch.Tensor]` and `Sequence[Mapping]` validation sets with exact mean loss parity
+    and multi-batch non-regression rollback while preserving single-tensor/Mapping behavior.
+    """
+    model = _SyntheticLlamaCausalLM(vocab_size=64, d_model=32, num_layers=2, seed=515)
+    inject_stiefel_lora(
+        model,
+        StiefelLoRAConfig(rank=4, alpha=8.0, target_modules=("q_proj", "o_proj")),
+    )
+    tuner = VerifierGatedAutoTuner(model, lr=0.2, lr_a=0.1)
+
+    b0 = torch.tensor([[1, 2, 3, 4, 5, 6, 7]], dtype=torch.long)
+    b1 = torch.tensor([[8, 9, 10, 11, 12, 13, 14, 15, 16]], dtype=torch.long)
+    b2 = torch.tensor([[20, 21, 22, 23, 24]], dtype=torch.long)
+
+    # Single-tensor and single-mapping parity
+    loss_0 = tuner.evaluate_loss(b0)
+    loss_1 = tuner.evaluate_loss(b1)
+    loss_2 = tuner.evaluate_loss(b2)
+    assert tuner.evaluate_loss({"input_ids": b0}) == pytest.approx(loss_0, rel=1e-6, abs=1e-6)
+
+    # List and tuple of variable-length tensors return exact mean loss
+    expected_mean_3 = (loss_0 + loss_1 + loss_2) / 3.0
+    assert tuner.evaluate_loss([b0, b1, b2]) == pytest.approx(expected_mean_3, rel=1e-6, abs=1e-6)
+    assert tuner.evaluate_loss((b0, b1, b2)) == pytest.approx(expected_mean_3, rel=1e-6, abs=1e-6)
+
+    # 2-tuple of same-shape positive-ID batches is treated as a 2-batch sequence (mean loss)
+    b0_alt = torch.tensor([[10, 11, 12, 13, 14, 15, 16]], dtype=torch.long)
+    loss_0_alt = tuner.evaluate_loss(b0_alt)
+    assert tuner.evaluate_loss((b0, b0_alt)) == pytest.approx(
+        0.5 * (loss_0 + loss_0_alt), rel=1e-6, abs=1e-6
+    )
+
+    # Sequence of Mapping batches matches exact mean loss
+    map_batches = [{"input_ids": b0}, {"input_ids": b1}, {"input_ids": b2}]
+    assert tuner.evaluate_loss(map_batches) == pytest.approx(expected_mean_3, rel=1e-6, abs=1e-6)
+
+    # Empty validation sequence raises ValueError
+    with pytest.raises(ValueError, match="non-empty"):
+        tuner.evaluate_loss([])
+
+    # Multi-batch rollback in tune_step when adversarial multi-batch val set regresses
+    transitions = _build_arc3_transitions()
+    good_text = "@fluent(color=2, op=conserved) @fluent(color=3, op=delta_pos)"
+    prompt_ids = torch.tensor([1, 2, 3, 4], dtype=torch.long)
+    good_comp_ids = torch.tensor([10, 11, 12, 13, 14, 15], dtype=torch.long)
+    good_cand = CandidateCompletion(
+        prompt_ids=prompt_ids,
+        completion_ids=good_comp_ids,
+        completion_text=good_text,
+        transitions=transitions,
+        vision_margin=0.45,
+        source_tag="synthetic_train",
+    )
+
+    adv_val_batches = [
+        torch.cat([prompt_ids, torch.tensor([50, 51, 52, 53, 54, 55], dtype=torch.long)]).unsqueeze(0),
+        torch.cat([prompt_ids, torch.tensor([40, 41, 42, 43, 44, 45], dtype=torch.long)]).unsqueeze(0),
+    ]
+    snap_before = extract_stiefel_lora_state_dict(model)
+    rec_rb = tuner.tune_step(
+        [good_cand],
+        val_batch=adv_val_batches,
+        beta_kl=0.0,
+        max_val_regression=0.0,
+    )
+    assert rec_rb.rolled_back is True
+    assert rec_rb.updated is False
+    assert rec_rb.val_loss_before is not None and rec_rb.val_loss_after is not None
+    assert rec_rb.val_loss_after > rec_rb.val_loss_before
+
+    snap_after = extract_stiefel_lora_state_dict(model)
+    for k, v in snap_before.items():
+        assert float((snap_after[k] - v).abs().max().item()) == 0.0
+
+
+def _completion_mean_log_prob(
+    model: nn.Module,
+    prompt_ids: torch.Tensor,
+    comp_ids: torch.Tensor,
+) -> float:
+    with torch.no_grad(), adapters_enabled(model, True):
+        full_ids = torch.cat([prompt_ids, comp_ids], dim=0).unsqueeze(0)
+        logits = model(full_ids).logits.float()
+        lp = int(prompt_ids.numel())
+        lc = int(comp_ids.numel())
+        pred_logits = logits[:, lp - 1 : lp + lc - 1, :]
+        return float(
+            (-F.cross_entropy(pred_logits.reshape(-1, pred_logits.shape[-1]), comp_ids)).item()
+        )
+
+
+def test_layer_indices_selective_injection_and_preclip_layer_grad_norms():
+    """
+    Tests `StiefelLoRAConfig(layer_indices=...)` selective injection (including upper-Global-only
+    Gemma-4 filtering) and `StiefelLoRAStepManager.collect_layer_grad_norms()` pre-clip per-layer
+    L2 norm & lower-third-vs-upper-two-thirds spike reporting (arXiv:2611.27243v1).
+    """
+    # 1. Config round-trip serialization with layer_indices
+    cfg_rt = StiefelLoRAConfig(
+        rank=8,
+        alpha=16.0,
+        target_modules=("q_proj", "o_proj"),
+        only_global_layers=True,
+        layer_indices=[23, 29, 35, 41, 47, 53, 59],
+    )
+    cfg_reloaded = StiefelLoRAConfig.from_dict(cfg_rt.to_dict())
+    assert cfg_reloaded.layer_indices == (23, 29, 35, 41, 47, 53, 59)
+
+    # 2. Selective layer_indices injection on a 6-layer homogeneous backbone
+    llama6 = _SyntheticLlamaCausalLM(vocab_size=48, d_model=32, num_layers=6, seed=606)
+    inject_stiefel_lora(
+        llama6,
+        StiefelLoRAConfig(
+            rank=4,
+            alpha=8.0,
+            target_modules=("q_proj", "o_proj"),
+            only_global_layers=False,
+            layer_indices=[2, 4, 5],
+        ),
+    )
+    wrapped_names = [name for name, _ in iter_stiefel_lora_modules(llama6)]
+    assert len(wrapped_names) == 6  # 3 layers * (q_proj, o_proj)
+    for idx in (0, 1, 3):
+        attn = llama6.decoder_layers[idx].self_attn
+        assert not isinstance(attn.q_proj, StiefelLoRALinear)
+        assert not isinstance(attn.o_proj, StiefelLoRALinear)
+    for idx in (2, 4, 5):
+        attn = llama6.decoder_layers[idx].self_attn
+        assert isinstance(attn.q_proj, StiefelLoRALinear)
+        assert isinstance(attn.o_proj, StiefelLoRALinear)
+
+    # 3. Upper-Global-only filtering on a 12-layer heterogeneous Gemma-4-style model (Global at 5 & 11)
+    gemma12 = _SyntheticGemma4CausalLM(vocab_size=48, d_model=32, use_surgical_global=False, seed=612)
+    extra_layers = []
+    for idx in range(6, 12):
+        is_global = idx == 11
+        attn = _SimpleSelfAttn(32, num_heads=4, is_sliding=not is_global, k_eq_v=is_global)
+        extra_layers.append(_SimpleDecoderLayer(32, attn))
+    gemma12.language_model.layers.extend(extra_layers)
+    inject_stiefel_lora(
+        gemma12,
+        StiefelLoRAConfig(
+            rank=4,
+            alpha=8.0,
+            target_modules=("q_proj", "k_proj", "o_proj"),
+            only_global_layers=True,
+            layer_indices=[11],
+            skip_k_eq_v_k_proj=True,
+        ),
+    )
+    g12_names = [name for name, _ in iter_stiefel_lora_modules(gemma12)]
+    assert len(g12_names) == 2
+    assert all("layers.11." in n for n in g12_names)
+    assert not isinstance(gemma12.language_model.layers[5].self_attn.q_proj, StiefelLoRALinear)
+
+    # 4. Pre-clip per-layer grad norms & lower-third spike detection BEFORE clip_grad_norm_
+    spike_model = _SyntheticLlamaCausalLM(vocab_size=48, d_model=32, num_layers=6, seed=613)
+    inject_stiefel_lora(
+        spike_model,
+        StiefelLoRAConfig(
+            rank=4,
+            alpha=8.0,
+            target_modules=("q_proj",),
+            only_global_layers=False,
+            layer_indices=[0, 1, 4, 5],
+        ),
+    )
+    mgr = StiefelLoRAStepManager(spike_model, lr=1e-3, lr_a=1e-3, max_grad_norm=1.0)
+    mgr.zero_grad()
+
+    # Inject synthetic raw pre-clip gradients: lower-third layers (0, 1) spike at norm 50.0,
+    # upper-two-thirds layers (4, 5) sit at norm 2.0 (true ratio = 25.0).
+    for idx, target_norm in ((0, 50.0), (1, 50.0), (4, 2.0), (5, 2.0)):
+        mod = spike_model.decoder_layers[idx].self_attn.q_proj
+        assert isinstance(mod, StiefelLoRALinear)
+        mod.lora_A.grad = torch.zeros_like(mod.lora_A)
+        g_b = torch.zeros_like(mod.lora_B)
+        g_b[0, 0] = target_norm
+        mod.lora_B.grad = g_b
+
+    direct_norms = mgr.collect_layer_grad_norms()
+    assert direct_norms["layer_0"] == pytest.approx(50.0, rel=1e-5)
+    assert direct_norms["layer_1"] == pytest.approx(50.0, rel=1e-5)
+    assert direct_norms["layer_4"] == pytest.approx(2.0, rel=1e-5)
+    assert direct_norms["layer_5"] == pytest.approx(2.0, rel=1e-5)
+    assert direct_norms["lower_third_mean"] == pytest.approx(50.0, rel=1e-5)
+    assert direct_norms["upper_two_thirds_mean"] == pytest.approx(2.0, rel=1e-5)
+    assert direct_norms["lower_to_upper_ratio"] == pytest.approx(25.0, rel=1e-5)
+
+    # Calling step() with max_grad_norm=1.0 MUST preserve raw pre-clip spike in step_stats
+    step_stats = mgr.step()
+    lgn = step_stats["layer_grad_norms"]
+    assert lgn["layer_0"] == pytest.approx(50.0, rel=1e-5)
+    assert lgn["layer_5"] == pytest.approx(2.0, rel=1e-5)
+    assert lgn["lower_to_upper_ratio"] == pytest.approx(25.0, rel=1e-5)
+    # Meanwhile the actual gradient tensors were clipped to <= max_grad_norm
+    clipped_total = float(
+        torch.sqrt(sum(p.grad.detach().float().pow(2).sum() for p in mgr.all_trainable_params() if p.grad is not None)).item()
+    )
+    assert clipped_total <= 1.0 + 1e-4
+
+    # 5. SparseCoAdaptReceipt also populates layer_grad_norms
+    gemma_sparse = _SyntheticGemma4CausalLM(vocab_size=48, d_model=32, use_surgical_global=True, seed=614)
+    inject_stiefel_lora(
+        gemma_sparse,
+        StiefelLoRAConfig(
+            rank=4,
+            alpha=8.0,
+            target_modules=("q_proj", "o_proj"),
+            only_global_layers=True,
+            skip_k_eq_v_k_proj=True,
+        ),
+    )
+    sparse_tuner = SparseCoAdaptationTuner(gemma_sparse, sparse_req_depth=3, lr=1e-2, lr_a=1e-2)
+    sparse_rec = sparse_tuner.distill_step(torch.randint(0, 48, (1, 16)))
+    assert "layer_5" in sparse_rec.layer_grad_norms
+    assert sparse_rec.layer_grad_norms["layer_5"] > 0.0
+
+
+def test_verifier_gated_autotuner_apex_contrastive_asft_and_zero_leakage():
+    """
+    Tests APEX contrastive negative push (`apex_neg_weight=0.25`, arXiv:2612.28864v1),
+    ASFT stopgrad probability weighting (`use_asft_weighting=True`, arXiv:2611.38977v1),
+    strict zero-leakage exclusion of `leakage_blocked` candidates from negative updates,
+    and populated `layer_grad_norms` on `AutoTuneStepReceipt`.
+    """
+    transitions = _build_arc3_transitions()
+    good_text = (
+        "@fluent(color=2, op=conserved) "
+        "@fluent(color=3, op=delta_pos)"
+    )
+    bad_text = "@fluent(color=3, op=conserved) @fluent(color=2, op=delta_pos)"
+
+    prompt_ids = torch.tensor([1, 2, 3, 4], dtype=torch.long)
+    good_comp_ids = torch.tensor([10, 11, 12, 13, 14, 15], dtype=torch.long)
+    bad_comp_ids = torch.tensor([30, 31, 32, 33, 34, 35], dtype=torch.long)
+    leaked_comp_ids = torch.tensor([50, 51, 52, 53, 54, 55], dtype=torch.long)
+
+    good_cand = CandidateCompletion(
+        prompt_ids=prompt_ids,
+        completion_ids=good_comp_ids,
+        completion_text=good_text,
+        transitions=transitions,
+        vision_margin=0.45,
+        source_tag="synthetic_train",
+    )
+    bad_cand = CandidateCompletion(
+        prompt_ids=prompt_ids,
+        completion_ids=bad_comp_ids,
+        completion_text=bad_text,
+        transitions=transitions,
+        vision_margin=0.45,
+        source_tag="synthetic_train",
+    )
+    leaked_cand = CandidateCompletion(
+        prompt_ids=prompt_ids,
+        completion_ids=leaked_comp_ids,
+        completion_text=bad_text,
+        transitions=transitions,
+        vision_margin=0.45,
+        source_tag="arc3_eval",
+        game_id="arc3_secret_09",
+    )
+
+    # 1. APEX + ASFT pushes winner log-prob UP and rejected counterexample log-prob DOWN
+    model = _SyntheticLlamaCausalLM(vocab_size=64, d_model=32, num_layers=3, seed=707)
+    inject_stiefel_lora(
+        model,
+        StiefelLoRAConfig(
+            rank=6,
+            alpha=12.0,
+            target_modules=("q_proj", "o_proj"),
+            only_global_layers=False,
+        ),
+    )
+    tuner = VerifierGatedAutoTuner(
+        model,
+        lr=3e-2,
+        lr_a=2e-2,
+        held_out_game_ids=("arc3_secret_09",),
+    )
+
+    good_logp_before = _completion_mean_log_prob(model, prompt_ids, good_comp_ids)
+    bad_logp_before = _completion_mean_log_prob(model, prompt_ids, bad_comp_ids)
+
+    for _ in range(12):
+        rec = tuner.tune_step(
+            [good_cand, bad_cand],
+            beta_kl=0.01,
+            apex_neg_weight=0.25,
+            apex_beta=0.5,
+            use_asft_weighting=True,
+        )
+        assert rec.updated is True
+        assert rec.rolled_back is False
+        assert rec.num_accepted == 1
+        assert rec.num_rejected == 1
+        assert rec.apex_neg_loss > 0.0
+        assert rec.max_stiefel_error <= 1e-5
+        assert "layer_0" in rec.layer_grad_norms
+        assert "layer_1" in rec.layer_grad_norms
+        assert "layer_2" in rec.layer_grad_norms
+        assert "lower_third_mean" in rec.layer_grad_norms
+        assert "upper_two_thirds_mean" in rec.layer_grad_norms
+        assert "lower_to_upper_ratio" in rec.layer_grad_norms
+        assert rec.layer_grad_norms["layer_0"] > 0.0
+
+    good_logp_after = _completion_mean_log_prob(model, prompt_ids, good_comp_ids)
+    bad_logp_after = _completion_mean_log_prob(model, prompt_ids, bad_comp_ids)
+    assert good_logp_after > good_logp_before + 0.1
+    assert bad_logp_after < bad_logp_before - 0.05
+
+    # 2. Strict zero-leakage: `leakage_blocked` candidates MUST NEVER enter the APEX negative term
+    m_clean = _SyntheticLlamaCausalLM(vocab_size=64, d_model=32, num_layers=3, seed=808)
+    m_with_leak = _SyntheticLlamaCausalLM(vocab_size=64, d_model=32, num_layers=3, seed=808)
+    cfg = StiefelLoRAConfig(
+        rank=4, alpha=8.0, target_modules=("q_proj", "o_proj"), only_global_layers=False, seed=42
+    )
+    inject_stiefel_lora(m_clean, cfg)
+    inject_stiefel_lora(m_with_leak, cfg)
+
+    t_clean = VerifierGatedAutoTuner(m_clean, lr=2e-2, lr_a=1e-2, held_out_game_ids=("arc3_secret_09",))
+    t_leak = VerifierGatedAutoTuner(m_with_leak, lr=2e-2, lr_a=1e-2, held_out_game_ids=("arc3_secret_09",))
+
+    r_clean = t_clean.tune_step([good_cand], beta_kl=0.02, apex_neg_weight=0.25, use_asft_weighting=True)
+    r_leak = t_leak.tune_step([good_cand, leaked_cand], beta_kl=0.02, apex_neg_weight=0.25, use_asft_weighting=True)
+
+    assert r_clean.apex_neg_loss == 0.0
+    assert r_leak.num_leakage_blocked == 1
+    assert r_leak.apex_neg_loss == 0.0
+    state_clean = extract_stiefel_lora_state_dict(m_clean)
+    state_leak = extract_stiefel_lora_state_dict(m_with_leak)
+    for k, v in state_clean.items():
+        assert float((state_leak[k] - v).abs().max().item()) == 0.0

@@ -465,6 +465,7 @@ class RotatedBitPlaneQ8LMHead(nn.Module):
         self.head: BitPlaneQ8LMHead = head
         self.vocab_size: int = head.vocab_size
         self.hidden_size: int = head.hidden_size
+        self.hi_bits: Literal[4, 5] = head.hi_bits
         self.transform_mode: TransformMode = transform_mode
         self.mean_centered: bool = row_mean is not None
         self.pca_rank: int = int(pca_basis.shape[0]) if pca_basis is not None else 0
@@ -546,6 +547,7 @@ class RotatedBitPlaneQ8LMHead(nn.Module):
         bound_mode: Literal["v2", "v1"] = "v2",
         fp16_activations: bool = False,
         stage1_chunk_rows: int = 4096,
+        hi_bits: Literal[4, 5] = 4,
         precomputed_transform: Optional[Dict[str, Any]] = None,
     ) -> "RotatedBitPlaneQ8LMHead":
         """
@@ -633,6 +635,7 @@ class RotatedBitPlaneQ8LMHead(nn.Module):
             bound_mode=bound_mode,
             fp16_activations=fp16_activations,
             stage1_chunk_rows=stage1_chunk_rows,
+            hi_bits=hi_bits,
         )
         del q, d
         return cls(
@@ -651,6 +654,8 @@ class RotatedBitPlaneQ8LMHead(nn.Module):
     def from_linear(
         cls,
         linear: nn.Linear,
+        *,
+        hi_bits: Literal[4, 5] = 4,
         **kwargs: Any,
     ) -> "RotatedBitPlaneQ8LMHead":
         """Constructs a ``RotatedBitPlaneQ8LMHead`` from a bias-free ``nn.Linear`` without mutating it."""
@@ -658,7 +663,7 @@ class RotatedBitPlaneQ8LMHead(nn.Module):
             raise TypeError(f"Expected nn.Linear, got {type(linear).__name__}")
         if linear.bias is not None:
             raise ValueError("RotatedBitPlaneQ8LMHead requires bias=False nn.Linear")
-        return cls.from_weight(linear.weight.detach(), **kwargs)
+        return cls.from_weight(linear.weight.detach(), hi_bits=hi_bits, **kwargs)
 
     @torch.no_grad()
     def forward_dense_q8(
@@ -704,6 +709,7 @@ class RotatedBitPlaneQ8LMHead(nn.Module):
                 "mean_centered": self.mean_centered,
                 "pca_rank": self.pca_rank,
                 "transform_bytes": self.transform_bytes,
+                "hi_bits": int(self.head.hi_bits),
             }
         )
         return stats
@@ -968,6 +974,7 @@ class RotatedBitPlaneQ8LMHead(nn.Module):
             "seed": str(self.seed),
             "group_size": str(self.head.group_size),
             "bound_mode": str(self.head.bound_mode),
+            "hi_bits": str(self.head.hi_bits),
             "softcap": "none" if self.softcap is None else repr(float(self.softcap)),
             "max_block_size": str(
                 self.block_transform.max_block_size if self.block_transform is not None else 256
@@ -993,6 +1000,7 @@ class RotatedBitPlaneQ8LMHead(nn.Module):
         *,
         weight: Optional[torch.Tensor] = None,
         linear: Optional[nn.Linear] = None,
+        hi_bits: Optional[Literal[4, 5]] = None,
         **overrides: Any,
     ) -> Union["RotatedBitPlaneQ8LMHead", Dict[str, Any]]:
         """
@@ -1013,6 +1021,11 @@ class RotatedBitPlaneQ8LMHead(nn.Module):
         seed = int(overrides.pop("seed", int(metadata.get("seed", "20260404"))))
         group_size = int(overrides.pop("group_size", int(metadata.get("group_size", "256"))))
         bound_mode = str(overrides.pop("bound_mode", metadata.get("bound_mode", "v2")))
+        eff_hi_bits: Literal[4, 5] = (
+            hi_bits if hi_bits is not None else int(metadata.get("hi_bits", "4"))  # type: ignore[assignment]
+        )
+        if eff_hi_bits not in (4, 5):
+            raise ValueError(f"hi_bits must be 4 or 5, got {eff_hi_bits!r}")
         max_block_size = int(overrides.pop("max_block_size", int(metadata.get("max_block_size", "256"))))
         permute = bool(overrides.pop("permute", metadata.get("permute", "1") == "1"))
         double_hadamard = bool(overrides.pop("double_hadamard", metadata.get("double_hadamard", "0") == "1"))
@@ -1031,6 +1044,7 @@ class RotatedBitPlaneQ8LMHead(nn.Module):
             "seed": seed,
             "group_size": group_size,
             "bound_mode": bound_mode,
+            "hi_bits": int(eff_hi_bits),
             "softcap": softcap,
             "max_block_size": max_block_size,
             "permute": permute,
@@ -1059,6 +1073,7 @@ class RotatedBitPlaneQ8LMHead(nn.Module):
             group_size=group_size,
             softcap=softcap,
             bound_mode=bound_mode,  # type: ignore[arg-type]
+            hi_bits=eff_hi_bits,
             precomputed_transform=tensors,
             **overrides,
         )
@@ -1081,6 +1096,7 @@ class RotatedBitPlaneQ8LMHead(nn.Module):
         softcap: Optional[float] = GEMMA4_DEFAULT_SOFTCAP,
         seed_k: int = 64,
         bound_mode: Literal["v2", "v1"] = "v2",
+        hi_bits: Literal[4, 5] = 4,
         save_transform_path: Optional[Union[str, Path]] = None,
     ) -> Dict[str, Any]:
         """
@@ -1108,6 +1124,7 @@ class RotatedBitPlaneQ8LMHead(nn.Module):
             softcap=softcap,
             seed_k=seed_k,
             bound_mode=bound_mode,
+            hi_bits=hi_bits,
         )
         del q_u, d_u
         unrot_dense = unrot_head.forward_dense_q8(x_2d, apply_softcap=True)
@@ -1132,6 +1149,7 @@ class RotatedBitPlaneQ8LMHead(nn.Module):
             softcap=softcap,
             seed_k=seed_k,
             bound_mode=bound_mode,
+            hi_bits=hi_bits,
         )
         del w_f32
         if save_transform_path is not None:
@@ -1152,6 +1170,7 @@ class RotatedBitPlaneQ8LMHead(nn.Module):
             "hidden_size": hidden_dim,
             "batch_size": int(x_2d.shape[0]),
             "transform_mode": transform_mode,
+            "hi_bits": int(hi_bits),
             "mean_centered": bool(mean_center),
             "pca_rank": int(pca_rank),
             "transform_bytes": rot_transform_bytes,
