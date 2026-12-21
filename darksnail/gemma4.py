@@ -3589,7 +3589,7 @@ class SurgicalGemma4Attention(nn.Module):
                 idx_q = torch.arange(L_kv - seq_len, L_kv, device=hidden_states.device)
                 idx_k = torch.arange(L_kv, device=hidden_states.device)
                 scores.masked_fill_(idx_k.unsqueeze(0) > idx_q.unsqueeze(1), float("-inf"))
-            attn_weights = F.softmax(scores, dim=-1, dtype=torch.float32).nan_to_num_(0.0).to(v_exp.dtype)
+            attn_weights = F.softmax(scores, dim=-1, dtype=torch.float32).nan_to_num(0.0).to(v_exp.dtype)
             del scores
             out = torch.matmul(attn_weights, v_exp)
             out = out.transpose(1, 2).contiguous().view(batch_size, seq_len, -1)
@@ -3923,7 +3923,7 @@ class SurgicalGemma4Attention(nn.Module):
         is_all_neg_inf = (scores == float("-inf")).all(dim=-1, keepdim=True)
         scores.masked_fill_(is_all_neg_inf, 0.0)
 
-        attn_weights = F.softmax(scores, dim=-1, dtype=torch.float32).nan_to_num_(0.0).to(v_exp.dtype)
+        attn_weights = F.softmax(scores, dim=-1, dtype=torch.float32).nan_to_num(0.0).to(v_exp.dtype)
         out = torch.matmul(attn_weights, v_exp)
         out = out.transpose(1, 2).contiguous().view(batch_size, seq_len, -1)
         proj_out = self.o_proj(out)

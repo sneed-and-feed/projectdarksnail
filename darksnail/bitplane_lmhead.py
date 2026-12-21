@@ -145,10 +145,26 @@ def decompose_q8_nibbles(q: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
 
     Satisfies the lossless identity ``q == 16 * q_hi + q_lo`` for all ``q in [-128, 127]``,
     with ``q_lo in [-8, 7]`` for ``q <= 119`` and ``q_lo in [-8, 15]`` across all ``int8``.
+    Uses ``int16`` arithmetic (row-chunked for large matrices) to avoid multi-GiB ``int32`` spikes
+    on 262,144-vocab LM heads.
     """
-    q_i32 = q.to(torch.int32)
-    q_hi = torch.clamp(torch.div(q_i32 + 8, 16, rounding_mode="floor"), -8, 7)
-    q_lo = q_i32 - 16 * q_hi
+    if q.dim() == 2 and q.numel() > 16_777_216:
+        V, D = q.shape
+        q_hi_out = torch.empty((V, D), dtype=torch.int8, device=q.device)
+        q_lo_out = torch.empty((V, D), dtype=torch.int8, device=q.device)
+        chunk = max(1, 16_777_216 // max(1, D))
+        for start in range(0, V, chunk):
+            end = min(V, start + chunk)
+            qi = q[start:end].to(torch.int16)
+            hi = torch.clamp(torch.div(qi + 8, 16, rounding_mode="floor"), -8, 7)
+            lo = qi - 16 * hi
+            q_hi_out[start:end] = hi.to(torch.int8)
+            q_lo_out[start:end] = lo.to(torch.int8)
+        return q_hi_out, q_lo_out
+
+    q_i16 = q.to(torch.int16)
+    q_hi = torch.clamp(torch.div(q_i16 + 8, 16, rounding_mode="floor"), -8, 7)
+    q_lo = q_i16 - 16 * q_hi
     return q_hi.to(torch.int8), q_lo.to(torch.int8)
 
 
