@@ -19,6 +19,7 @@ strictly monotonic ``final_logit_softcapping = 30.0``).
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field
+import inspect
 import math
 import time
 from typing import Any, Callable, Dict, Iterator, List, Literal, Optional, Tuple
@@ -457,6 +458,116 @@ if HAS_TRITON:  # pragma: no cover - requires Triton + CUDA runtime
         tl.store(err_out_ptr + rows_i64, err_acc, mask=row_mask)
 
     @triton.jit
+    def _bitplane_stage1_coalesced_u32_fused_ub_kernel(
+        q_hi_u32_ptr,
+        d_ptr,
+        rho_lo_ptr,
+        x_ptr,
+        x_grp_norm_ptr,
+        s_hi_out_ptr,
+        ub_out_ptr,
+        V,
+        safety_eps,
+        D_U32: tl.constexpr,
+        N_BLK: tl.constexpr,
+        N_GRP: tl.constexpr,
+        BLOCK_V: tl.constexpr,
+        BLOCK_K_U32: tl.constexpr,
+        BLOCK_G: tl.constexpr,
+    ):
+        """
+        Fused Stage-1 + conservative Upper-Bound coalesced ``u32`` GEMV kernel (``hi_bits == 4``).
+
+        Supports 2D grid ``(cdiv(V, BLOCK_V), B)`` for ``B >= 1`` (optimal for ``B < 16``,
+        especially ``B == 1``), computing ``s_hi`` and
+        ``ub = s_hi + err + (safety_eps + 1e-5 * (|s_hi| + err))`` in a single pass with zero
+        intermediate DRAM round-trips for ``err`` or ``margin``.
+
+        STRICT MEMORY CONTRACT: Reads ONLY ``q_hi_u32``, ``d``, and ``rho_lo`` (NEVER ``q_lo``).
+        """
+        pid_v = tl.program_id(0)
+        pid_b = tl.program_id(1)
+        b_i64 = pid_b.to(tl.int64)
+        rows = pid_v * BLOCK_V + tl.arange(0, BLOCK_V)
+        row_mask = rows < V
+        rows_i64 = rows.to(tl.int64)
+        x_row_base = b_i64 * (D_U32 * 8)
+
+        s_acc = tl.zeros((BLOCK_V,), dtype=tl.float32)
+        for k_start in range(0, D_U32, BLOCK_K_U32):
+            k_offs = k_start + tl.arange(0, BLOCK_K_U32)
+            k_mask = k_offs < D_U32
+
+            words = tl.load(
+                q_hi_u32_ptr + rows_i64[:, None] * D_U32 + k_offs[None, :],
+                mask=row_mask[:, None] & k_mask[None, :],
+                other=0,
+            )
+            q0 = ((words & 0x0F) - 8).to(tl.float32)
+            q1 = (((words >> 4) & 0x0F) - 8).to(tl.float32)
+            q2 = (((words >> 8) & 0x0F) - 8).to(tl.float32)
+            q3 = (((words >> 12) & 0x0F) - 8).to(tl.float32)
+            q4 = (((words >> 16) & 0x0F) - 8).to(tl.float32)
+            q5 = (((words >> 20) & 0x0F) - 8).to(tl.float32)
+            q6 = (((words >> 24) & 0x0F) - 8).to(tl.float32)
+            q7 = (((words >> 28) & 0x0F) - 8).to(tl.float32)
+
+            x_base = x_row_base + k_offs.to(tl.int64) * 8
+            x0 = tl.load(x_ptr + x_base + 0, mask=k_mask, other=0.0).to(tl.float32)
+            x1 = tl.load(x_ptr + x_base + 1, mask=k_mask, other=0.0).to(tl.float32)
+            x2 = tl.load(x_ptr + x_base + 2, mask=k_mask, other=0.0).to(tl.float32)
+            x3 = tl.load(x_ptr + x_base + 3, mask=k_mask, other=0.0).to(tl.float32)
+            x4 = tl.load(x_ptr + x_base + 4, mask=k_mask, other=0.0).to(tl.float32)
+            x5 = tl.load(x_ptr + x_base + 5, mask=k_mask, other=0.0).to(tl.float32)
+            x6 = tl.load(x_ptr + x_base + 6, mask=k_mask, other=0.0).to(tl.float32)
+            x7 = tl.load(x_ptr + x_base + 7, mask=k_mask, other=0.0).to(tl.float32)
+
+            dot8 = (
+                q0 * x0[None, :]
+                + q1 * x1[None, :]
+                + q2 * x2[None, :]
+                + q3 * x3[None, :]
+                + q4 * x4[None, :]
+                + q5 * x5[None, :]
+                + q6 * x6[None, :]
+                + q7 * x7[None, :]
+            )
+
+            blk_idx = k_offs >> 2
+            d_val = tl.load(
+                d_ptr + rows_i64[:, None] * N_BLK + blk_idx[None, :],
+                mask=row_mask[:, None] & k_mask[None, :] & (blk_idx[None, :] < N_BLK),
+                other=0.0,
+            ).to(tl.float32)
+            s_acc += tl.sum(d_val * dot8, axis=1)
+
+        s_acc = 16.0 * s_acc
+
+        err_acc = tl.zeros((BLOCK_V,), dtype=tl.float32)
+        grp_offs = tl.arange(0, BLOCK_G)
+        x_grp_base = b_i64 * N_GRP
+        for g_start in range(0, N_GRP, BLOCK_G):
+            g_idx = g_start + grp_offs
+            g_mask = g_idx < N_GRP
+            rho = tl.load(
+                rho_lo_ptr + rows_i64[:, None] * N_GRP + g_idx[None, :],
+                mask=row_mask[:, None] & g_mask[None, :],
+                other=0.0,
+            ).to(tl.float32)
+            xn = tl.load(
+                x_grp_norm_ptr + x_grp_base + g_idx.to(tl.int64),
+                mask=g_mask,
+                other=0.0,
+            ).to(tl.float32)
+            err_acc += tl.sum(rho * xn[None, :], axis=1)
+
+        margin = (safety_eps + 1e-5 * (tl.abs(s_acc) + err_acc)).to(tl.float32)
+        ub = (s_acc + err_acc + margin).to(tl.float32)
+        out_offs = b_i64 * V + rows_i64
+        tl.store(s_hi_out_ptr + out_offs, s_acc, mask=row_mask)
+        tl.store(ub_out_ptr + out_offs, ub, mask=row_mask)
+
+    @triton.jit
     def _bitplane_stage1_batched_tensorcore_kernel(
         q_hi_ptr,
         d_ptr,
@@ -469,6 +580,7 @@ if HAS_TRITON:  # pragma: no cover - requires Triton + CUDA runtime
         err_out_ptr,
         B,
         V,
+        safety_eps,
         D: tl.constexpr,
         D_HALF: tl.constexpr,
         N_BLK: tl.constexpr,
@@ -476,6 +588,7 @@ if HAS_TRITON:  # pragma: no cover - requires Triton + CUDA runtime
         BLOCK_B: tl.constexpr,
         BLOCK_V: tl.constexpr,
         BLOCK_K: tl.constexpr,
+        FUSED_UB: tl.constexpr = False,
     ):
         """
         Batched Tensor-Core Stage-1 screening kernel for ``B >= 16``.
@@ -559,7 +672,12 @@ if HAS_TRITON:  # pragma: no cover - requires Triton + CUDA runtime
         dx_n = tl.load(dx_norm_ptr + b_offs_i64, mask=b_mask, other=0.0).to(tl.float32)
         err_acc += 1.0001 * (dx_n[:, None] * w_norm[None, :] + x_hat_n[:, None] * dw_norm[None, :])
 
-        tl.store(err_out_ptr + out_offs, err_acc, mask=out_mask)
+        if FUSED_UB:
+            margin = (safety_eps + 1e-5 * (tl.abs(acc) + err_acc)).to(tl.float32)
+            out_second = (acc + err_acc + margin).to(tl.float32)
+        else:
+            out_second = err_acc
+        tl.store(err_out_ptr + out_offs, out_second, mask=out_mask)
 
     @triton.jit
     def _bitplane_stage2_sparse_triton_kernel(
@@ -607,6 +725,66 @@ if HAS_TRITON:  # pragma: no cover - requires Triton + CUDA runtime
             q_full = (16 * q_hi + q_lo).to(tl.float32)
 
             x_val = tl.load(x_ptr + k_offs, mask=k_mask, other=0.0).to(tl.float32)
+            d_val = tl.load(
+                d_ptr + row * N_BLK + blk_offs,
+                mask=k_mask & (blk_offs < N_BLK),
+                other=0.0,
+            ).to(tl.float32)
+            acc += tl.sum(d_val * (q_full * x_val), axis=0)
+
+        tl.store(out_ptr + pid_i64, acc)
+
+    @triton.jit
+    def _bitplane_stage2_batched_sparse_triton_kernel(
+        q_hi_ptr,
+        q_lo_ptr,
+        d_ptr,
+        x_ptr,
+        batch_idx_ptr,
+        rows_ptr,
+        out_ptr,
+        D: tl.constexpr,
+        D_HALF: tl.constexpr,
+        N_BLK: tl.constexpr,
+        BLOCK_K: tl.constexpr,
+    ):
+        """
+        Batched fused Stage-2 sparse-pair exact ``Q8_0`` dot-product kernel (``hi_bits == 4``).
+
+        Evaluates all ``M`` flat ``(batch_idx[m], rows[m])`` pairs across the entire batch in
+        ONE single kernel launch of grid ``(M,)``.
+        """
+        pid = tl.program_id(0)
+        pid_i64 = pid.to(tl.int64)
+        b = tl.load(batch_idx_ptr + pid_i64).to(tl.int64)
+        row = tl.load(rows_ptr + pid_i64).to(tl.int64)
+
+        acc = 0.0
+        for k_start in range(0, D, BLOCK_K):
+            k_offs = k_start + tl.arange(0, BLOCK_K)
+            k_mask = k_offs < D
+            byte_offs = k_offs >> 1
+            nibble_shift = (k_offs & 1) * 4
+            blk_offs = k_offs >> 5
+
+            packed = tl.load(
+                q_hi_ptr + row * D_HALF + byte_offs,
+                mask=k_mask,
+                other=0,
+            ).to(tl.int32)
+            q_hi = ((packed >> nibble_shift) & 0x0F) - 8
+            q_lo = tl.load(
+                q_lo_ptr + row * D + k_offs,
+                mask=k_mask,
+                other=0,
+            ).to(tl.int32)
+            q_full = (16 * q_hi + q_lo).to(tl.float32)
+
+            x_val = tl.load(
+                x_ptr + b * D + k_offs,
+                mask=k_mask,
+                other=0.0,
+            ).to(tl.float32)
             d_val = tl.load(
                 d_ptr + row * N_BLK + blk_offs,
                 mask=k_mask & (blk_offs < N_BLK),
@@ -725,6 +903,126 @@ if HAS_TRITON:  # pragma: no cover - requires Triton + CUDA runtime
         tl.store(err_out_ptr + rows_i64, err_acc, mask=row_mask)
 
     @triton.jit
+    def _bitplane_stage1_coalesced_u32_5bit_fused_ub_kernel(
+        q_hi_u32_ptr,
+        q_hi_b4_ptr,
+        d_ptr,
+        rho_lo_ptr,
+        x_ptr,
+        x_grp_norm_ptr,
+        s_hi_out_ptr,
+        ub_out_ptr,
+        V,
+        safety_eps,
+        D_U32: tl.constexpr,
+        N_BLK: tl.constexpr,
+        N_GRP: tl.constexpr,
+        BLOCK_V: tl.constexpr,
+        BLOCK_K_U32: tl.constexpr,
+        BLOCK_G: tl.constexpr,
+    ):
+        """
+        Fused Stage-1 + conservative Upper-Bound coalesced ``u32`` 5-bit GEMV kernel.
+
+        Supports 2D grid ``(cdiv(V, BLOCK_V), B)`` for ``B >= 1`` (optimal for ``B < 16``,
+        especially ``B == 1``), computing ``s_hi`` and
+        ``ub = s_hi + err + (safety_eps + 1e-5 * (|s_hi| + err))`` in a single pass with zero
+        intermediate DRAM round-trips for ``err`` or ``margin``.
+
+        STRICT MEMORY CONTRACT: Reads ONLY ``q_hi_u32``, ``q_hi_b4``, ``d``, and ``rho_lo``
+        (NEVER ``q_lo``).
+        """
+        pid_v = tl.program_id(0)
+        pid_b = tl.program_id(1)
+        b_i64 = pid_b.to(tl.int64)
+        rows = pid_v * BLOCK_V + tl.arange(0, BLOCK_V)
+        row_mask = rows < V
+        rows_i64 = rows.to(tl.int64)
+        x_row_base = b_i64 * (D_U32 * 8)
+
+        s_acc = tl.zeros((BLOCK_V,), dtype=tl.float32)
+        for k_start in range(0, D_U32, BLOCK_K_U32):
+            k_offs = k_start + tl.arange(0, BLOCK_K_U32)
+            k_mask = k_offs < D_U32
+            blk_idx = k_offs >> 2
+            b4_shift = (k_offs & 3) * 8
+
+            words = tl.load(
+                q_hi_u32_ptr + rows_i64[:, None] * D_U32 + k_offs[None, :],
+                mask=row_mask[:, None] & k_mask[None, :],
+                other=0,
+            )
+            b4_words = tl.load(
+                q_hi_b4_ptr + rows_i64[:, None] * N_BLK + blk_idx[None, :],
+                mask=row_mask[:, None] & k_mask[None, :] & (blk_idx[None, :] < N_BLK),
+                other=0,
+            )
+            b4_byte = (b4_words >> b4_shift[None, :]) & 0xFF
+
+            q0 = (((words & 0x0F) | ((b4_byte & 1) << 4)) - 16).to(tl.float32)
+            q1 = ((((words >> 4) & 0x0F) | (((b4_byte >> 1) & 1) << 4)) - 16).to(tl.float32)
+            q2 = ((((words >> 8) & 0x0F) | (((b4_byte >> 2) & 1) << 4)) - 16).to(tl.float32)
+            q3 = ((((words >> 12) & 0x0F) | (((b4_byte >> 3) & 1) << 4)) - 16).to(tl.float32)
+            q4 = ((((words >> 16) & 0x0F) | (((b4_byte >> 4) & 1) << 4)) - 16).to(tl.float32)
+            q5 = ((((words >> 20) & 0x0F) | (((b4_byte >> 5) & 1) << 4)) - 16).to(tl.float32)
+            q6 = ((((words >> 24) & 0x0F) | (((b4_byte >> 6) & 1) << 4)) - 16).to(tl.float32)
+            q7 = ((((words >> 28) & 0x0F) | (((b4_byte >> 7) & 1) << 4)) - 16).to(tl.float32)
+
+            x_base = x_row_base + k_offs.to(tl.int64) * 8
+            x0 = tl.load(x_ptr + x_base + 0, mask=k_mask, other=0.0).to(tl.float32)
+            x1 = tl.load(x_ptr + x_base + 1, mask=k_mask, other=0.0).to(tl.float32)
+            x2 = tl.load(x_ptr + x_base + 2, mask=k_mask, other=0.0).to(tl.float32)
+            x3 = tl.load(x_ptr + x_base + 3, mask=k_mask, other=0.0).to(tl.float32)
+            x4 = tl.load(x_ptr + x_base + 4, mask=k_mask, other=0.0).to(tl.float32)
+            x5 = tl.load(x_ptr + x_base + 5, mask=k_mask, other=0.0).to(tl.float32)
+            x6 = tl.load(x_ptr + x_base + 6, mask=k_mask, other=0.0).to(tl.float32)
+            x7 = tl.load(x_ptr + x_base + 7, mask=k_mask, other=0.0).to(tl.float32)
+
+            dot8 = (
+                q0 * x0[None, :]
+                + q1 * x1[None, :]
+                + q2 * x2[None, :]
+                + q3 * x3[None, :]
+                + q4 * x4[None, :]
+                + q5 * x5[None, :]
+                + q6 * x6[None, :]
+                + q7 * x7[None, :]
+            )
+
+            d_val = tl.load(
+                d_ptr + rows_i64[:, None] * N_BLK + blk_idx[None, :],
+                mask=row_mask[:, None] & k_mask[None, :] & (blk_idx[None, :] < N_BLK),
+                other=0.0,
+            ).to(tl.float32)
+            s_acc += tl.sum(d_val * dot8, axis=1)
+
+        s_acc = 8.0 * s_acc
+
+        err_acc = tl.zeros((BLOCK_V,), dtype=tl.float32)
+        grp_offs = tl.arange(0, BLOCK_G)
+        x_grp_base = b_i64 * N_GRP
+        for g_start in range(0, N_GRP, BLOCK_G):
+            g_idx = g_start + grp_offs
+            g_mask = g_idx < N_GRP
+            rho = tl.load(
+                rho_lo_ptr + rows_i64[:, None] * N_GRP + g_idx[None, :],
+                mask=row_mask[:, None] & g_mask[None, :],
+                other=0.0,
+            ).to(tl.float32)
+            xn = tl.load(
+                x_grp_norm_ptr + x_grp_base + g_idx.to(tl.int64),
+                mask=g_mask,
+                other=0.0,
+            ).to(tl.float32)
+            err_acc += tl.sum(rho * xn[None, :], axis=1)
+
+        margin = (safety_eps + 1e-5 * (tl.abs(s_acc) + err_acc)).to(tl.float32)
+        ub = (s_acc + err_acc + margin).to(tl.float32)
+        out_offs = b_i64 * V + rows_i64
+        tl.store(s_hi_out_ptr + out_offs, s_acc, mask=row_mask)
+        tl.store(ub_out_ptr + out_offs, ub, mask=row_mask)
+
+    @triton.jit
     def _bitplane_stage1_batched_tensorcore_5bit_kernel(
         q_hi_ptr,
         q_hi_b4_ptr,
@@ -738,6 +1036,7 @@ if HAS_TRITON:  # pragma: no cover - requires Triton + CUDA runtime
         err_out_ptr,
         B,
         V,
+        safety_eps,
         D: tl.constexpr,
         D_HALF: tl.constexpr,
         N_BLK: tl.constexpr,
@@ -745,6 +1044,7 @@ if HAS_TRITON:  # pragma: no cover - requires Triton + CUDA runtime
         BLOCK_B: tl.constexpr,
         BLOCK_V: tl.constexpr,
         BLOCK_K: tl.constexpr,
+        FUSED_UB: tl.constexpr = False,
     ):
         """
         Batched Tensor-Core 5-bit Stage-1 screening kernel for ``B >= 16``.
@@ -837,7 +1137,12 @@ if HAS_TRITON:  # pragma: no cover - requires Triton + CUDA runtime
         dx_n = tl.load(dx_norm_ptr + b_offs_i64, mask=b_mask, other=0.0).to(tl.float32)
         err_acc += 1.0001 * (dx_n[:, None] * w_norm[None, :] + x_hat_n[:, None] * dw_norm[None, :])
 
-        tl.store(err_out_ptr + out_offs, err_acc, mask=out_mask)
+        if FUSED_UB:
+            margin = (safety_eps + 1e-5 * (tl.abs(acc) + err_acc)).to(tl.float32)
+            out_second = (acc + err_acc + margin).to(tl.float32)
+        else:
+            out_second = err_acc
+        tl.store(err_out_ptr + out_offs, out_second, mask=out_mask)
 
     @triton.jit
     def _bitplane_stage2_sparse_5bit_triton_kernel(
@@ -893,6 +1198,75 @@ if HAS_TRITON:  # pragma: no cover - requires Triton + CUDA runtime
             q_full = (8 * q_hi + q_lo).to(tl.float32)
 
             x_val = tl.load(x_ptr + k_offs, mask=k_mask, other=0.0).to(tl.float32)
+            d_val = tl.load(
+                d_ptr + row * N_BLK + blk_offs,
+                mask=k_mask & (blk_offs < N_BLK),
+                other=0.0,
+            ).to(tl.float32)
+            acc += tl.sum(d_val * (q_full * x_val), axis=0)
+
+        tl.store(out_ptr + pid_i64, acc)
+
+    @triton.jit
+    def _bitplane_stage2_batched_sparse_5bit_triton_kernel(
+        q_hi_ptr,
+        q_hi_b4_ptr,
+        q_lo_ptr,
+        d_ptr,
+        x_ptr,
+        batch_idx_ptr,
+        rows_ptr,
+        out_ptr,
+        D: tl.constexpr,
+        D_HALF: tl.constexpr,
+        N_BLK: tl.constexpr,
+        BLOCK_K: tl.constexpr,
+    ):
+        """
+        Batched fused Stage-2 sparse-pair exact ``Q8_0`` dot-product kernel (``hi_bits == 5``).
+
+        Evaluates all ``M`` flat ``(batch_idx[m], rows[m])`` pairs across the entire batch in
+        ONE single kernel launch of grid ``(M,)``.
+        """
+        pid = tl.program_id(0)
+        pid_i64 = pid.to(tl.int64)
+        b = tl.load(batch_idx_ptr + pid_i64).to(tl.int64)
+        row = tl.load(rows_ptr + pid_i64).to(tl.int64)
+
+        acc = 0.0
+        for k_start in range(0, D, BLOCK_K):
+            k_offs = k_start + tl.arange(0, BLOCK_K)
+            k_mask = k_offs < D
+            byte_offs = k_offs >> 1
+            nibble_shift = (k_offs & 1) * 4
+            blk_offs = k_offs >> 5
+            bit_offs = k_offs & 31
+
+            packed = tl.load(
+                q_hi_ptr + row * D_HALF + byte_offs,
+                mask=k_mask,
+                other=0,
+            ).to(tl.int32)
+            u4 = (packed >> nibble_shift) & 0x0F
+            b4_word = tl.load(
+                q_hi_b4_ptr + row * N_BLK + blk_offs,
+                mask=k_mask & (blk_offs < N_BLK),
+                other=0,
+            ).to(tl.int32)
+            b4 = (b4_word >> bit_offs) & 1
+            q_hi = (u4 | (b4 << 4)) - 16
+            q_lo = tl.load(
+                q_lo_ptr + row * D + k_offs,
+                mask=k_mask,
+                other=0,
+            ).to(tl.int32)
+            q_full = (8 * q_hi + q_lo).to(tl.float32)
+
+            x_val = tl.load(
+                x_ptr + b * D + k_offs,
+                mask=k_mask,
+                other=0.0,
+            ).to(tl.float32)
             d_val = tl.load(
                 d_ptr + row * N_BLK + blk_offs,
                 mask=k_mask & (blk_offs < N_BLK),
@@ -1414,6 +1788,62 @@ class BitPlaneQ8LMHead(nn.Module):
             num_warps=4,
         )
 
+    def _launch_stage1_coalesced_u32_fused_ub_batch(
+        self,
+        x_eval_2d: torch.Tensor,
+        x_grp_norms_2d: torch.Tensor,
+        s_hi_out_2d: torch.Tensor,
+        ub_out_2d: torch.Tensor,
+    ) -> None:  # pragma: no cover - requires CUDA + Triton
+        """Launches the fused Stage-1 + Upper-Bound coalesced u32 Triton kernel (4-bit or 5-bit)."""
+        q_hi_u32 = self.q_hi_packed.view(torch.int32)
+        d_u32 = self.hidden_size // 8
+        block_v = 16
+        block_k_u32 = 64
+        block_g = 32
+        B = int(x_eval_2d.shape[0])
+        grid = (triton.cdiv(self.vocab_size, block_v), B)
+        if self.hi_bits == 5:
+            assert self.q_hi_b4 is not None
+            _bitplane_stage1_coalesced_u32_5bit_fused_ub_kernel[grid](
+                q_hi_u32,
+                self.q_hi_b4,
+                self.d,
+                self.rho_lo,
+                x_eval_2d,
+                x_grp_norms_2d,
+                s_hi_out_2d,
+                ub_out_2d,
+                self.vocab_size,
+                float(self.safety_eps),
+                D_U32=d_u32,
+                N_BLK=self.n_blocks,
+                N_GRP=self.n_groups,
+                BLOCK_V=block_v,
+                BLOCK_K_U32=block_k_u32,
+                BLOCK_G=block_g,
+                num_warps=4,
+            )
+            return
+        _bitplane_stage1_coalesced_u32_fused_ub_kernel[grid](
+            q_hi_u32,
+            self.d,
+            self.rho_lo,
+            x_eval_2d,
+            x_grp_norms_2d,
+            s_hi_out_2d,
+            ub_out_2d,
+            self.vocab_size,
+            float(self.safety_eps),
+            D_U32=d_u32,
+            N_BLK=self.n_blocks,
+            N_GRP=self.n_groups,
+            BLOCK_V=block_v,
+            BLOCK_K_U32=block_k_u32,
+            BLOCK_G=block_g,
+            num_warps=4,
+        )
+
     def stage1_screen(
         self,
         x_1d: torch.Tensor,
@@ -1570,6 +2000,7 @@ class BitPlaneQ8LMHead(nn.Module):
                         err_out,
                         B,
                         self.vocab_size,
+                        0.0,
                         D=self.hidden_size,
                         D_HALF=self.hidden_size // 2,
                         N_BLK=self.n_blocks,
@@ -1577,6 +2008,7 @@ class BitPlaneQ8LMHead(nn.Module):
                         BLOCK_B=block_b,
                         BLOCK_V=block_v,
                         BLOCK_K=block_k,
+                        FUSED_UB=False,
                         num_warps=4,
                         num_stages=2,
                     )
@@ -1593,6 +2025,7 @@ class BitPlaneQ8LMHead(nn.Module):
                         err_out,
                         B,
                         self.vocab_size,
+                        0.0,
                         D=self.hidden_size,
                         D_HALF=self.hidden_size // 2,
                         N_BLK=self.n_blocks,
@@ -1600,6 +2033,7 @@ class BitPlaneQ8LMHead(nn.Module):
                         BLOCK_B=block_b,
                         BLOCK_V=block_v,
                         BLOCK_K=block_k,
+                        FUSED_UB=False,
                         num_warps=4,
                         num_stages=2,
                     )
@@ -1673,6 +2107,120 @@ class BitPlaneQ8LMHead(nn.Module):
             err_out = err_out + self.compute_fp16_activation_slack(x_f32)
 
         return s_hi_out, err_out, False, False
+
+    def _stage1_screen_and_ub_batch(
+        self,
+        x_2d: torch.Tensor,
+        *,
+        bound_mode: Optional[Literal["v2", "v1"]] = None,
+    ) -> Tuple[torch.Tensor, torch.Tensor, bool, bool]:
+        """
+        Internal batched Stage-1 screen returning ``(s_hi_2d, ub_2d, used_triton, use_tensorcore)``.
+
+        On CUDA + Triton with ``bound_mode == "v2"`` and ``not fp16_activations``, computes
+        ``margin = safety_eps + 1e-5 * (|s_hi| + err)`` and ``ub = s_hi + err + margin``
+        directly inside the fused Stage-1 Triton kernel (both ``B < 16`` coalesced ``u32`` GEMV
+        and ``B >= 16`` batched Tensor-Core paths), avoiding intermediate DRAM round-trips.
+
+        STRICT MEMORY CONTRACT: NEVER reads ``self.q_lo``.
+        """
+        if x_2d.dim() != 2 or x_2d.shape[-1] != self.hidden_size:
+            raise ValueError(
+                f"Expected 2D tensor [B, {self.hidden_size}], got shape {tuple(x_2d.shape)}"
+            )
+        mode = self.bound_mode if bound_mode is None else bound_mode
+        if mode not in ("v2", "v1"):
+            raise ValueError(f"Unsupported bound_mode={mode!r}")
+
+        B = int(x_2d.shape[0])
+        x_f32 = x_2d.to(device=self.q_hi_packed.device, dtype=torch.float32).contiguous()
+        if B == 0:
+            empty = torch.empty((0, self.vocab_size), dtype=torch.float32, device=x_f32.device)
+            return empty, empty.clone(), False, False
+
+        if (
+            HAS_TRITON
+            and x_f32.is_cuda
+            and self.q_hi_packed.is_cuda
+            and mode == "v2"
+            and not self.fp16_activations
+        ):  # pragma: no cover - requires CUDA + Triton
+            x_grp_norms = _compute_group_l2_norms_conservative(
+                x_f32, self.group_size, self.hidden_size
+            )
+            s_hi_out = torch.empty((B, self.vocab_size), dtype=torch.float32, device=x_f32.device)
+            ub_out = torch.empty((B, self.vocab_size), dtype=torch.float32, device=x_f32.device)
+            if B >= 16:
+                x_hat_norm, dx_norm = _compute_bf16_norm_bounds(x_f32)
+                block_b = 16
+                block_v = 64
+                block_k = 64
+                grid = (triton.cdiv(self.vocab_size, block_v), triton.cdiv(B, block_b))
+                if self.hi_bits == 5:
+                    assert self.q_hi_b4 is not None
+                    _bitplane_stage1_batched_tensorcore_5bit_kernel[grid](
+                        self.q_hi_packed,
+                        self.q_hi_b4,
+                        self.d,
+                        self.rho_lo,
+                        x_f32,
+                        x_grp_norms,
+                        x_hat_norm,
+                        dx_norm,
+                        s_hi_out,
+                        ub_out,
+                        B,
+                        self.vocab_size,
+                        float(self.safety_eps),
+                        D=self.hidden_size,
+                        D_HALF=self.hidden_size // 2,
+                        N_BLK=self.n_blocks,
+                        N_GRP=self.n_groups,
+                        BLOCK_B=block_b,
+                        BLOCK_V=block_v,
+                        BLOCK_K=block_k,
+                        FUSED_UB=True,
+                        num_warps=4,
+                        num_stages=2,
+                    )
+                else:
+                    _bitplane_stage1_batched_tensorcore_kernel[grid](
+                        self.q_hi_packed,
+                        self.d,
+                        self.rho_lo,
+                        x_f32,
+                        x_grp_norms,
+                        x_hat_norm,
+                        dx_norm,
+                        s_hi_out,
+                        ub_out,
+                        B,
+                        self.vocab_size,
+                        float(self.safety_eps),
+                        D=self.hidden_size,
+                        D_HALF=self.hidden_size // 2,
+                        N_BLK=self.n_blocks,
+                        N_GRP=self.n_groups,
+                        BLOCK_B=block_b,
+                        BLOCK_V=block_v,
+                        BLOCK_K=block_k,
+                        FUSED_UB=True,
+                        num_warps=4,
+                        num_stages=2,
+                    )
+                return s_hi_out, ub_out, True, True
+
+            self._launch_stage1_coalesced_u32_fused_ub_batch(
+                x_f32, x_grp_norms, s_hi_out, ub_out
+            )
+            return s_hi_out, ub_out, True, False
+
+        s_hi_2d, err_2d, used_tri, used_tc = self._stage1_screen_batch_impl(
+            x_f32, bound_mode=mode
+        )
+        margin_2d = self.safety_eps + 1e-5 * (s_hi_2d.abs() + err_2d)
+        ub_2d = s_hi_2d + err_2d + margin_2d
+        return s_hi_2d, ub_2d, used_tri, used_tc
 
     def stage1_screen_batch(
         self,
@@ -1783,6 +2331,92 @@ class BitPlaneQ8LMHead(nn.Module):
         blk_dots = (q_blk * x_blk_1d.unsqueeze(0)).sum(dim=-1)  # [S, n_blk]
         return (blk_dots * d_sub).sum(dim=-1)
 
+    def _stage2_exact_pairs_batch(
+        self,
+        x_blk_3d: torch.Tensor,
+        batch_idx: torch.Tensor,
+        row_idx: torch.Tensor,
+    ) -> torch.Tensor:
+        """
+        Batched Stage-2 exact ``Q8_0`` dot product for flat ``(batch_idx[m], row_idx[m])`` pairs.
+
+        Accepts ``x_blk_3d`` of shape ``[B, n_blocks, 32]`` (or ``[B, D]``) plus 1D integer
+        index tensors ``batch_idx`` and ``row_idx`` of length ``M``, returning ``float32[M]``.
+        On CUDA + Triton, launches ONE single ``_bitplane_stage2_batched_sparse_*_triton_kernel``
+        over grid ``(M,)``; on CPU / non-Triton, runs a vectorized chunked PyTorch fallback.
+        """
+        m_pairs = int(row_idx.numel())
+        if m_pairs == 0:
+            return torch.empty((0,), dtype=torch.float32, device=x_blk_3d.device)
+
+        if (
+            HAS_TRITON
+            and x_blk_3d.is_cuda
+            and batch_idx.is_cuda
+            and row_idx.is_cuda
+            and self.q_hi_packed.is_cuda
+        ):  # pragma: no cover - requires CUDA + Triton
+            x_2d = x_blk_3d.reshape(-1, self.hidden_size).contiguous()
+            b_i32 = batch_idx.to(torch.int32).contiguous()
+            r_i32 = row_idx.to(torch.int32).contiguous()
+            out = torch.empty((m_pairs,), dtype=torch.float32, device=x_2d.device)
+            if self.hi_bits == 5:
+                assert self.q_hi_b4 is not None
+                _bitplane_stage2_batched_sparse_5bit_triton_kernel[(m_pairs,)](
+                    self.q_hi_packed,
+                    self.q_hi_b4,
+                    self.q_lo,
+                    self.d,
+                    x_2d,
+                    b_i32,
+                    r_i32,
+                    out,
+                    D=self.hidden_size,
+                    D_HALF=self.hidden_size // 2,
+                    N_BLK=self.n_blocks,
+                    BLOCK_K=256,
+                    num_warps=4,
+                )
+            else:
+                _bitplane_stage2_batched_sparse_triton_kernel[(m_pairs,)](
+                    self.q_hi_packed,
+                    self.q_lo,
+                    self.d,
+                    x_2d,
+                    b_i32,
+                    r_i32,
+                    out,
+                    D=self.hidden_size,
+                    D_HALF=self.hidden_size // 2,
+                    N_BLK=self.n_blocks,
+                    BLOCK_K=256,
+                    num_warps=4,
+                )
+            return out
+
+        x_blk = (
+            x_blk_3d.reshape(-1, self.n_blocks, Q8_BLOCK_SIZE)
+            if x_blk_3d.dim() != 3
+            else x_blk_3d
+        )
+        b_long = batch_idx.to(torch.long)
+        r_long = row_idx.to(torch.long)
+        hi_step = 16 if self.hi_bits == 4 else 8
+        out = torch.empty((m_pairs,), dtype=torch.float32, device=x_blk.device)
+        chunk = max(1, self.stage1_chunk_rows)
+        for start in range(0, m_pairs, chunk):
+            end = min(m_pairs, start + chunk)
+            r_c = r_long[start:end]
+            b_c = b_long[start:end]
+            q_hi_sub = self._unpack_q_hi(r_c).to(torch.int16)
+            q_exact = (hi_step * q_hi_sub + self.q_lo[r_c].to(torch.int16)).to(torch.float32)
+            q_blk = q_exact.reshape(end - start, self.n_blocks, Q8_BLOCK_SIZE)
+            d_sub = self.d[r_c].to(torch.float32)  # [C, n_blk]
+            x_sub = x_blk[b_c]  # [C, n_blk, 32]
+            blk_dots = (q_blk * x_sub).sum(dim=-1)  # [C, n_blk]
+            out[start:end] = (blk_dots * d_sub).sum(dim=-1)
+        return out
+
     def _build_stats(
         self,
         *,
@@ -1839,10 +2473,15 @@ class BitPlaneQ8LMHead(nn.Module):
         seed_k: Optional[int] = None,
         bound_mode: Optional[Literal["v2", "v1"]] = None,
         apply_softcap: bool = True,
+        collect_stats: bool = True,
     ) -> Tuple[torch.Tensor, torch.Tensor, BitPlaneStats]:
         """
         Computes exact greedy argmax over the lossless ``Q8_0`` vocabulary using 2-Stage
         Bit-Plane pruning with guaranteed first-index tie-breaking.
+
+        Fully vectorized across the batch with ZERO Python ``for b in range(B)`` loops and
+        ZERO ``.item()`` host syncs. Set ``collect_stats=False`` during timed decode loops to
+        skip per-token telemetry transfers while still returning a valid aggregate ``BitPlaneStats``.
 
         Returns:
             ``(token_ids, best_logits, stats)`` matching ``x.shape[:-1]``.
@@ -1851,17 +2490,17 @@ class BitPlaneQ8LMHead(nn.Module):
             raise ValueError(f"Expected last dim {self.hidden_size}, got {x.shape[-1]}")
 
         orig_shape = x.shape[:-1]
-        x_2d = x.reshape(-1, self.hidden_size).to(device=self.q_hi_packed.device, dtype=torch.float32)
-        B = x_2d.shape[0]
+        x_2d = x.reshape(-1, self.hidden_size).to(
+            device=self.q_hi_packed.device, dtype=torch.float32
+        ).contiguous()
+        B = int(x_2d.shape[0])
         eff_seed_k = min(self.vocab_size, max(1, int(self.seed_k if seed_k is None else seed_k)))
         eff_mode = self.bound_mode if bound_mode is None else bound_mode
-
-        token_ids = torch.empty((B,), dtype=torch.long, device=x_2d.device)
-        best_logits = torch.empty((B,), dtype=torch.float32, device=x_2d.device)
-        survivors_per_token: List[int] = []
-        stage2_rows_per_token: List[int] = []
+        dev = x_2d.device
 
         if B == 0:
+            token_ids = torch.empty((0,), dtype=torch.long, device=dev)
+            best_logits = torch.empty((0,), dtype=torch.float32, device=dev)
             stats = self._build_stats(
                 batch_size=0,
                 survivors_per_token=[],
@@ -1875,17 +2514,14 @@ class BitPlaneQ8LMHead(nn.Module):
             return token_ids.reshape(orig_shape), best_logits.reshape(orig_shape), stats
 
         t0 = time.perf_counter()
-        s_hi_2d, err_2d, used_tri, used_tc = self._stage1_screen_batch_impl(
+        s_hi_2d, ub_2d, used_tri, used_tc = self._stage1_screen_and_ub_batch(
             x_2d, bound_mode=eff_mode
         )
-        # Conservative FP32 reassociation slack + user safety_eps
-        margin_2d = self.safety_eps + 1e-5 * (s_hi_2d.abs() + err_2d)
-        ub_2d = s_hi_2d + err_2d + margin_2d
 
         # Pick top-seed_k rows by Stage-1 score to establish a tight exact lower bound
         if eff_seed_k >= self.vocab_size:
             seed_idx_2d = (
-                torch.arange(self.vocab_size, device=x_2d.device, dtype=torch.long)
+                torch.arange(self.vocab_size, device=dev, dtype=torch.long)
                 .unsqueeze(0)
                 .expand(B, self.vocab_size)
             )
@@ -1898,44 +2534,128 @@ class BitPlaneQ8LMHead(nn.Module):
 
         t2 = time.perf_counter()
         x_blk_3d = x_2d.reshape(B, self.n_blocks, Q8_BLOCK_SIZE)
-        for b in range(B):
-            xb_blk = x_blk_3d[b]
-            seed_idx = seed_idx_2d[b]
-            seed_exact = self._stage2_exact_rows_1d(xb_blk, seed_idx)
+
+        if B == 1:
+            # Fast 1D decode path: avoids scatter_reduce_ / broadcasting overhead on single-token decode
+            seed_idx = seed_idx_2d[0]
+            seed_exact = self._stage2_exact_rows_1d(x_blk_3d[0], seed_idx)
             best_exact = seed_exact.max()
+            surv_mask_1d = ~(ub_2d[0] < best_exact)
+            r_idx = torch.nonzero(surv_mask_1d, as_tuple=False).squeeze(-1)
+            if r_idx.numel() == 0:
+                r_idx = seed_idx.sort().values
+            surv_exact = self._stage2_exact_rows_1d(x_blk_3d[0], r_idx)
+            best_local = torch.argmax(surv_exact)
+            token_ids = r_idx[best_local].unsqueeze(0)
+            best_logits = surv_exact[best_local].unsqueeze(0)
+            b_idx = torch.zeros_like(r_idx)
+            surv_mask = surv_mask_1d.unsqueeze(0)
+        else:
+            # 1. Evaluate all B * eff_seed_k seed pairs in ONE single batched Stage-2 call
+            seed_b_idx = (
+                torch.arange(B, device=dev, dtype=torch.int32)
+                .unsqueeze(1)
+                .expand(B, eff_seed_k)
+                .reshape(-1)
+            )
+            seed_r_idx = seed_idx_2d.to(torch.int32).reshape(-1)
+            seed_exact_2d = self._stage2_exact_pairs_batch(
+                x_blk_3d, seed_b_idx, seed_r_idx
+            ).reshape(B, eff_seed_k)
+            best_exact = seed_exact_2d.max(dim=-1).values  # [B]
 
-            # Strict `<` pruning preserves exact first-index tie-breaking!
-            # Rows with ub < best_exact are provably strictly below best_exact and pruned.
-            pruned_mask = ub_2d[b] < best_exact
-            surv_idx = torch.nonzero(~pruned_mask, as_tuple=False).squeeze(-1)
-            if surv_idx.numel() == 0:
-                # Defensive fallback (only possible on NaN inputs)
-                surv_idx = seed_idx.sort().values
+            # 2. Strict `<` pruning preserves exact first-index tie-breaking!
+            #    Branchless empty-row safeguard (only triggers on NaN / degenerate inputs)
+            surv_mask = ~(ub_2d < best_exact.unsqueeze(1))  # [B, V]
+            empty_b = ~surv_mask.any(dim=1)  # [B]
+            surv_mask.scatter_(
+                1,
+                seed_idx_2d,
+                surv_mask.gather(1, seed_idx_2d) | empty_b.unsqueeze(1),
+            )
 
-            # surv_idx is strictly ascending from torch.nonzero; evaluate exact Stage-2 on survivors
-            surv_exact = self._stage2_exact_rows_1d(xb_blk, surv_idx)
-            # torch.argmax returns the FIRST index attaining the maximum -> exact first-index tie-break
-            best_local = int(torch.argmax(surv_exact).item())
-            token_ids[b] = surv_idx[best_local]
-            best_logits[b] = surv_exact[best_local]
-            survivors_per_token.append(int(surv_idx.numel()))
-            stage2_rows_per_token.append(int(torch.unique(torch.cat([seed_idx, surv_idx])).numel()))
+            # ONE single torch.nonzero across the entire batch -> [M_surv, 2] of (b, r)
+            nz = torch.nonzero(surv_mask, as_tuple=False)
+            b_idx = nz[:, 0]  # torch.long [M_surv]
+            r_idx = nz[:, 1]  # torch.long [M_surv]
+
+            # 3. Evaluate ALL M_surv survivor pairs in ONE single batched Stage-2 call
+            surv_exact = self._stage2_exact_pairs_batch(x_blk_3d, b_idx, r_idx)
+
+            # 4. Bit-exact first-index tie-breaking argmax reduction on GPU (ZERO Python loops!)
+            max_per_b = torch.full((B,), -float("inf"), device=dev, dtype=torch.float32)
+            max_per_b.scatter_reduce_(0, b_idx, surv_exact, reduce="amax", include_self=True)
+            is_max = surv_exact == max_per_b[b_idx]
+            cand_r = torch.where(is_max, r_idx, torch.full_like(r_idx, self.vocab_size))
+            best_r = torch.full((B,), self.vocab_size, device=dev, dtype=torch.long)
+            best_r.scatter_reduce_(0, b_idx, cand_r, reduce="amin", include_self=True)
+
+            # Defensive NaN fallback (if all survivors of a row are NaN, best_r == vocab_size)
+            valid_best = best_r < self.vocab_size
+            fallback_r = seed_idx_2d.amin(dim=1)
+            token_ids = torch.where(valid_best, best_r, fallback_r)
+            best_logits = torch.where(
+                valid_best, max_per_b, torch.full_like(max_per_b, float("nan"))
+            )
         t3 = time.perf_counter()
         stage2_ms = (t3 - t2) * 1000.0
 
         if apply_softcap:
             best_logits = apply_logit_softcap(best_logits, self.softcap)
 
-        stats = self._build_stats(
-            batch_size=B,
-            survivors_per_token=survivors_per_token,
-            stage2_rows_per_token=stage2_rows_per_token,
-            stage1_ms=stage1_ms,
-            stage2_ms=stage2_ms,
-            used_triton=used_tri,
-            bound_mode=eff_mode,
-            use_tensorcore_stage1=used_tc,
-        )
+        if collect_stats:
+            surv_counts = torch.bincount(b_idx, minlength=B)
+            # Exact distinct union |surv_mask[b] U seed_idx_2d[b]| without torch.unique
+            seed_not_in_surv = (~surv_mask.gather(1, seed_idx_2d)).sum(dim=1)
+            stage2_counts = surv_counts + seed_not_in_surv
+            counts_pair = torch.stack([surv_counts, stage2_counts], dim=0).tolist()
+            stats = self._build_stats(
+                batch_size=B,
+                survivors_per_token=counts_pair[0],
+                stage2_rows_per_token=counts_pair[1],
+                stage1_ms=stage1_ms,
+                stage2_ms=stage2_ms,
+                used_triton=used_tri,
+                bound_mode=eff_mode,
+                use_tensorcore_stage1=used_tc,
+            )
+        else:
+            total_surv = int(r_idx.numel())
+            avg_surv = float(total_surv) / max(1, B)
+            prune_rate = 1.0 - (float(total_surv) / float(max(1, B * self.vocab_size)))
+            s1_bytes = self.stage1_nbytes
+            row_q8_bytes = self.hidden_size + 2 * self.n_blocks
+            s2_bytes_avg = avg_surv * float(row_q8_bytes)
+            dram_ratio = float(self.full_q8_total_nbytes) / max(
+                1.0, float(s1_bytes) + s2_bytes_avg
+            )
+            stats = BitPlaneStats(
+                vocab_size=self.vocab_size,
+                hidden_size=self.hidden_size,
+                batch_size=B,
+                survivors=int(round(avg_surv)),
+                total_survivors=total_surv,
+                survivors_per_token=[],
+                prune_rate=float(prune_rate),
+                stage1_ms=float(stage1_ms),
+                stage2_ms=float(stage2_ms),
+                total_ms=float(stage1_ms + stage2_ms),
+                dram_reduction_ratio=float(dram_ratio),
+                q_hi_bytes=self.q_hi_nbytes,
+                full_q8_weight_bytes=self.full_q8_weight_nbytes,
+                full_q8_total_bytes=self.full_q8_total_nbytes,
+                stage1_bytes_per_token=s1_bytes,
+                stage2_bytes_avg_per_token=s2_bytes_avg,
+                bound_mode=eff_mode,
+                used_triton=used_tri,
+                softcap=self.softcap,
+                extra={
+                    "stage2_eval_rows_per_token": [],
+                    "use_tensorcore_stage1": bool(used_tc),
+                    "hi_bits": int(self.hi_bits),
+                    "collect_stats": False,
+                },
+            )
         return token_ids.reshape(orig_shape), best_logits.reshape(orig_shape), stats
 
     @torch.no_grad()
@@ -1991,11 +2711,9 @@ class BitPlaneQ8LMHead(nn.Module):
             )
 
         t0 = time.perf_counter()
-        s_hi_2d, err_2d, used_tri, used_tc = self._stage1_screen_batch_impl(
+        s_hi_2d, ub_2d, used_tri, used_tc = self._stage1_screen_and_ub_batch(
             x_2d, bound_mode=eff_mode
         )
-        margin_2d = self.safety_eps + 1e-5 * (s_hi_2d.abs() + err_2d)
-        ub_2d = s_hi_2d + err_2d + margin_2d
 
         if eff_seed_k >= self.vocab_size:
             seed_idx_2d = (
@@ -2092,15 +2810,38 @@ class BitPlaneQ8LMHead(nn.Module):
         batch_size = int(x_in.reshape(-1, self.hidden_size).shape[0])
         is_cuda = bool(x_in.is_cuda and torch.cuda.is_available())
 
+        use_fast_argmax_stats = False
         if head_fn is not None:
             run_once = head_fn
+            run_stats = head_fn
         elif mode == "argmax":
-            run_once = lambda inp: self.argmax_exact(  # noqa: E731
-                inp,
-                seed_k=seed_k,
-                bound_mode=bound_mode,
-                apply_softcap=apply_softcap,
+            supports_collect_stats = (
+                "collect_stats" in inspect.signature(self.argmax_exact).parameters
             )
+            if supports_collect_stats:
+                use_fast_argmax_stats = True
+                run_once = lambda inp: self.argmax_exact(  # noqa: E731
+                    inp,
+                    seed_k=seed_k,
+                    bound_mode=bound_mode,
+                    apply_softcap=apply_softcap,
+                    collect_stats=False,
+                )
+                run_stats = lambda inp: self.argmax_exact(  # noqa: E731
+                    inp,
+                    seed_k=seed_k,
+                    bound_mode=bound_mode,
+                    apply_softcap=apply_softcap,
+                    collect_stats=True,
+                )
+            else:
+                run_once = lambda inp: self.argmax_exact(  # noqa: E731
+                    inp,
+                    seed_k=seed_k,
+                    bound_mode=bound_mode,
+                    apply_softcap=apply_softcap,
+                )
+                run_stats = run_once
         else:
             run_once = lambda inp: self.top_k_exact(  # noqa: E731
                 inp,
@@ -2109,6 +2850,7 @@ class BitPlaneQ8LMHead(nn.Module):
                 bound_mode=bound_mode,
                 apply_softcap=apply_softcap,
             )
+            run_stats = run_once
 
         # Warmup iterations (excluded from timing)
         last_stats: Optional[BitPlaneStats] = None
@@ -2131,6 +2873,12 @@ class BitPlaneQ8LMHead(nn.Module):
                 t0 = time.perf_counter()
                 _, _, last_stats = run_once(x_in)
                 latencies_ms.append((time.perf_counter() - t0) * 1000.0)
+
+        # Populate exact prune_rate / survivors / dram_reduction_ratio via 1 untimed pass
+        if use_fast_argmax_stats:
+            _, _, last_stats = run_stats(x_in)
+            if is_cuda:  # pragma: no cover - requires CUDA runtime
+                torch.cuda.synchronize(target_device)
 
         assert last_stats is not None
         arr = np.asarray(latencies_ms, dtype=np.float64)

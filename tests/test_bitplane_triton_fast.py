@@ -171,7 +171,10 @@ def test_stage1_screen_and_norm_helper_have_zero_item_sync_calls() -> None:
         BitPlaneQ8LMHead.compute_fp16_activation_slack,
         BitPlaneQ8LMHead.stage1_screen,
         BitPlaneQ8LMHead._stage1_screen_batch_impl,
+        BitPlaneQ8LMHead._stage1_screen_and_ub_batch,
         BitPlaneQ8LMHead.stage1_screen_batch,
+        BitPlaneQ8LMHead._stage2_exact_pairs_batch,
+        BitPlaneQ8LMHead.argmax_exact,
     ):
         src = inspect.getsource(fn)
         # Dedent class methods before parsing
@@ -184,6 +187,19 @@ def test_stage1_screen_and_norm_helper_have_zero_item_sync_calls() -> None:
             and node.func.attr == "item"
         ]
         assert not item_calls, f"Forbidden .item() GPU->CPU sync found in {fn.__qualname__}"
+
+    # AST guard: argmax_exact must have ZERO Python `for` loops and ZERO `torch.unique` calls
+    argmax_tree = ast.parse(textwrap.dedent(inspect.getsource(BitPlaneQ8LMHead.argmax_exact)))
+    for_loops = [node for node in ast.walk(argmax_tree) if isinstance(node, ast.For)]
+    assert not for_loops, "BitPlaneQ8LMHead.argmax_exact must have zero Python for-loops"
+    unique_calls = [
+        node
+        for node in ast.walk(argmax_tree)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr == "unique"
+    ]
+    assert not unique_calls, "BitPlaneQ8LMHead.argmax_exact must not call torch.unique"
 
 
 # ============================================================================
@@ -508,6 +524,14 @@ def test_triton_kernels_ast_constexpr_and_stage1_no_q_lo_contract() -> None:
             "BLOCK_K_U32",
             "BLOCK_G",
         },
+        "_bitplane_stage1_coalesced_u32_fused_ub_kernel": {
+            "D_U32",
+            "N_BLK",
+            "N_GRP",
+            "BLOCK_V",
+            "BLOCK_K_U32",
+            "BLOCK_G",
+        },
         "_bitplane_stage1_batched_tensorcore_kernel": {
             "D",
             "D_HALF",
@@ -516,6 +540,7 @@ def test_triton_kernels_ast_constexpr_and_stage1_no_q_lo_contract() -> None:
             "BLOCK_B",
             "BLOCK_V",
             "BLOCK_K",
+            "FUSED_UB",
         },
         "_bitplane_stage1_triton_kernel": {
             "D_HALF",
@@ -531,6 +556,14 @@ def test_triton_kernels_ast_constexpr_and_stage1_no_q_lo_contract() -> None:
             "BLOCK_K_U32",
             "BLOCK_G",
         },
+        "_bitplane_stage1_coalesced_u32_5bit_fused_ub_kernel": {
+            "D_U32",
+            "N_BLK",
+            "N_GRP",
+            "BLOCK_V",
+            "BLOCK_K_U32",
+            "BLOCK_G",
+        },
         "_bitplane_stage1_batched_tensorcore_5bit_kernel": {
             "D",
             "D_HALF",
@@ -539,6 +572,7 @@ def test_triton_kernels_ast_constexpr_and_stage1_no_q_lo_contract() -> None:
             "BLOCK_B",
             "BLOCK_V",
             "BLOCK_K",
+            "FUSED_UB",
         },
     }
     expected_stage2 = {
@@ -548,7 +582,19 @@ def test_triton_kernels_ast_constexpr_and_stage1_no_q_lo_contract() -> None:
             "N_BLK",
             "BLOCK_K",
         },
+        "_bitplane_stage2_batched_sparse_triton_kernel": {
+            "D",
+            "D_HALF",
+            "N_BLK",
+            "BLOCK_K",
+        },
         "_bitplane_stage2_sparse_5bit_triton_kernel": {
+            "D",
+            "D_HALF",
+            "N_BLK",
+            "BLOCK_K",
+        },
+        "_bitplane_stage2_batched_sparse_5bit_triton_kernel": {
             "D",
             "D_HALF",
             "N_BLK",
@@ -605,14 +651,34 @@ def test_triton_kernels_ast_constexpr_and_stage1_no_q_lo_contract() -> None:
         )
         assert has_tl_dot, f"{tc_name} must call tl.dot"
 
-    # Verify all 3 5-bit kernels explicitly accept q_hi_b4_ptr
+    # Verify all 5 5-bit kernels explicitly accept q_hi_b4_ptr
     for k5_name in (
         "_bitplane_stage1_coalesced_u32_5bit_kernel",
+        "_bitplane_stage1_coalesced_u32_5bit_fused_ub_kernel",
         "_bitplane_stage1_batched_tensorcore_5bit_kernel",
         "_bitplane_stage2_sparse_5bit_triton_kernel",
+        "_bitplane_stage2_batched_sparse_5bit_triton_kernel",
     ):
         arg_names_5 = [a.arg for a in kernels[k5_name].args.args]
         assert "q_hi_b4_ptr" in arg_names_5, f"{k5_name} must accept q_hi_b4_ptr"
+
+    # Verify fused Stage-1+UB kernels accept safety_eps and ub_out_ptr
+    for kf_name in (
+        "_bitplane_stage1_coalesced_u32_fused_ub_kernel",
+        "_bitplane_stage1_coalesced_u32_5bit_fused_ub_kernel",
+    ):
+        arg_names_f = [a.arg for a in kernels[kf_name].args.args]
+        assert "safety_eps" in arg_names_f, f"{kf_name} must accept safety_eps"
+        assert "ub_out_ptr" in arg_names_f, f"{kf_name} must accept ub_out_ptr"
+
+    # Verify batched Stage-2 sparse kernels accept batch_idx_ptr and rows_ptr
+    for kb_name in (
+        "_bitplane_stage2_batched_sparse_triton_kernel",
+        "_bitplane_stage2_batched_sparse_5bit_triton_kernel",
+    ):
+        arg_names_b = [a.arg for a in kernels[kb_name].args.args]
+        assert "batch_idx_ptr" in arg_names_b, f"{kb_name} must accept batch_idx_ptr"
+        assert "rows_ptr" in arg_names_b, f"{kb_name} must accept rows_ptr"
 
     # When Triton IS installed, confirm all kernels compiled into JITFunction objects
     if HAS_TRITON:  # pragma: no cover - requires Triton runtime
@@ -975,3 +1041,277 @@ def test_cpu_emulation_of_triton_5bit_stage1_u32_tensorcore_and_stage2_sparse() 
     s2_emu = _emulate_stage2_sparse_5bit_cpu(head, x_2d[2], rows)
     s2_ref = head._stage2_exact_rows_1d(x_2d[2].reshape(head.n_blocks, 32), rows)
     assert torch.allclose(s2_emu, s2_ref, atol=1e-5, rtol=1e-5)
+
+
+# ============================================================================
+# 8. Pillar 1: Batched Zero-Loop Stage-2, Fused Stage-1+UB, Tie-Breaking &
+#    collect_stats=False Fast Decode Path
+# ============================================================================
+
+
+@pytest.mark.parametrize("B", [1, 16, 64])
+@pytest.mark.parametrize("hi_bits", [4, 5])
+@pytest.mark.parametrize("collect_stats", [True, False])
+def test_batched_argmax_exact_parity_collect_stats_modes(
+    B: int, hi_bits: int, collect_stats: bool
+) -> None:
+    """Verify exact Q8_0 argmax parity for B in {1, 16, 64}, hi_bits in {4, 5}, collect_stats in {True, False}."""
+    gen = torch.Generator().manual_seed(7000 + B * 13 + hi_bits)
+    V, D = 512, 128
+    lin = nn.Linear(D, V, bias=False)
+    with torch.no_grad():
+        lin.weight.copy_(torch.randn((V, D), generator=gen, dtype=torch.float32) * 0.06)
+
+    head = BitPlaneQ8LMHead.from_linear(
+        lin,
+        group_size=64,
+        softcap=GEMMA4_DEFAULT_SOFTCAP,
+        seed_k=16,
+        hi_bits=hi_bits,  # type: ignore[arg-type]
+    )
+    x_2d = torch.randn((B, D), generator=gen, dtype=torch.float32) * 0.9
+
+    dense_raw = head.forward_dense_q8(x_2d, apply_softcap=False)
+    dense_cap = apply_logit_softcap(dense_raw, GEMMA4_DEFAULT_SOFTCAP)
+    ref_ids = dense_raw.argmax(dim=-1)
+    ref_vals_cap = dense_cap.gather(1, ref_ids.unsqueeze(-1)).squeeze(-1)
+    ref_vals_raw = dense_raw.gather(1, ref_ids.unsqueeze(-1)).squeeze(-1)
+
+    got_ids, got_vals, stats = head.argmax_exact(
+        x_2d, apply_softcap=True, collect_stats=collect_stats
+    )
+    assert got_ids.shape == (B,)
+    assert got_vals.shape == (B,)
+    assert got_ids.dtype == torch.long
+    assert torch.equal(got_ids, ref_ids)
+    assert torch.allclose(got_vals, ref_vals_cap, atol=1e-5, rtol=1e-5)
+
+    # Also check apply_softcap=False parity
+    got_ids_raw, got_vals_raw, _ = head.argmax_exact(
+        x_2d, apply_softcap=False, collect_stats=collect_stats
+    )
+    assert torch.equal(got_ids_raw, ref_ids)
+    assert torch.allclose(got_vals_raw, ref_vals_raw, atol=1e-5, rtol=1e-5)
+
+    # Validate BitPlaneStats contract for both collect_stats modes
+    assert stats.batch_size == B
+    assert stats.vocab_size == V
+    assert stats.extra["hi_bits"] == hi_bits
+    assert 0.0 <= stats.prune_rate <= 1.0
+    assert stats.dram_reduction_ratio > 0.0
+    if collect_stats:
+        assert len(stats.survivors_per_token) == B
+        assert sum(stats.survivors_per_token) == stats.total_survivors
+        assert all(s >= 1 for s in stats.survivors_per_token)
+        s2_rows = stats.extra["stage2_eval_rows_per_token"]
+        assert len(s2_rows) == B
+        assert all(r >= s for r, s in zip(s2_rows, stats.survivors_per_token))
+    else:
+        assert stats.survivors_per_token == []
+        assert stats.extra["stage2_eval_rows_per_token"] == []
+        assert stats.extra.get("collect_stats") is False
+        assert stats.total_survivors >= B
+
+    # Parity between collect_stats=True and collect_stats=False + seed_k >= V edge case
+    if B == 16 and collect_stats:
+        ids_fast, vals_fast, stats_fast = head.argmax_exact(
+            x_2d, apply_softcap=True, collect_stats=False
+        )
+        assert torch.equal(ids_fast, got_ids)
+        assert torch.equal(vals_fast, got_vals)
+        assert stats_fast.total_survivors == stats.total_survivors
+
+        ids_all, vals_all, _ = head.argmax_exact(
+            x_2d, seed_k=V, apply_softcap=True, collect_stats=False
+        )
+        assert torch.equal(ids_all, ref_ids)
+        assert torch.allclose(vals_all, ref_vals_cap, atol=1e-5, rtol=1e-5)
+
+
+@pytest.mark.parametrize("hi_bits", [4, 5])
+@pytest.mark.parametrize("collect_stats", [True, False])
+def test_batched_argmax_vectorized_explicit_first_index_tie_breaking(
+    hi_bits: int, collect_stats: bool
+) -> None:
+    """
+    Construct multiple vocab rows with identical weights so they tie exactly for the max logit
+    across a batch of tokens; verify the vectorized scatter_reduce_ reduction picks the exact
+    SMALLEST (first) vocab index for every tied batch element.
+    """
+    gen = torch.Generator().manual_seed(9090 + hi_bits)
+    V, D, B = 512, 128, 32
+    q = torch.randint(-60, 60, (V, D), generator=gen, dtype=torch.int8)
+    d = torch.full((V, D // 32), 0.02, dtype=torch.float16)
+
+    # Tie group A: identical max-positive rows at indices 7, 193, 488 -> MUST pick 7
+    row_a = torch.full((D,), 112, dtype=torch.int8)
+    q[7] = row_a
+    q[193] = row_a
+    q[488] = row_a
+
+    # Tie group B: identical max-negative rows at indices 0, 55, 400 -> MUST pick 0 on negative x
+    row_b = torch.full((D,), -112, dtype=torch.int8)
+    q[0] = row_b
+    q[55] = row_b
+    q[400] = row_b
+
+    # Tie group C: identical alternating rows at indices 120 and 301 -> MUST pick 120
+    row_c = torch.where(
+        (torch.arange(D) % 2) == 0,
+        torch.full((D,), 119, dtype=torch.int8),
+        torch.full((D,), -119, dtype=torch.int8),
+    )
+    q[120] = row_c
+    q[301] = row_c
+
+    head = BitPlaneQ8LMHead.from_q8_0(
+        q,
+        d,
+        group_size=64,
+        softcap=GEMMA4_DEFAULT_SOFTCAP,
+        seed_k=16,
+        hi_bits=hi_bits,  # type: ignore[arg-type]
+    )
+
+    x_2d = torch.randn((B, D), generator=gen, dtype=torch.float32) * 0.5
+    # Trigger Tie Group A on rows 0, 5, 17
+    x_2d[0] = torch.full((D,), 0.4, dtype=torch.float32)
+    x_2d[5] = torch.full((D,), 0.75, dtype=torch.float32)
+    x_2d[17] = torch.full((D,), 0.25, dtype=torch.float32)
+    # Trigger Tie Group B on rows 2, 19
+    x_2d[2] = torch.full((D,), -0.6, dtype=torch.float32)
+    x_2d[19] = torch.full((D,), -0.35, dtype=torch.float32)
+    # Trigger Tie Group C on rows 9, 31
+    x_alt = torch.where(
+        (torch.arange(D) % 2) == 0,
+        torch.full((D,), 0.5, dtype=torch.float32),
+        torch.full((D,), -0.5, dtype=torch.float32),
+    )
+    x_2d[9] = x_alt
+    x_2d[31] = x_alt * 1.4
+
+    dense_raw = head.forward_dense_q8(x_2d, apply_softcap=False)
+    ref_ids = dense_raw.argmax(dim=-1)
+    assert ref_ids[[0, 5, 17]].tolist() == [7, 7, 7]
+    assert ref_ids[[2, 19]].tolist() == [0, 0]
+    assert ref_ids[[9, 31]].tolist() == [120, 120]
+
+    got_ids, got_vals, _ = head.argmax_exact(
+        x_2d, apply_softcap=False, collect_stats=collect_stats
+    )
+    assert torch.equal(got_ids, ref_ids)
+    assert got_ids[[0, 5, 17]].tolist() == [7, 7, 7]
+    assert got_ids[[2, 19]].tolist() == [0, 0]
+    assert got_ids[[9, 31]].tolist() == [120, 120]
+    ref_vals = dense_raw.gather(1, ref_ids.unsqueeze(-1)).squeeze(-1)
+    assert torch.allclose(got_vals, ref_vals, atol=1e-5, rtol=1e-5)
+
+
+@pytest.mark.parametrize("hi_bits", [4, 5])
+def test_stage2_exact_pairs_batch_and_fused_ub_cpu_emulation(hi_bits: int) -> None:
+    """
+    Verify:
+      1. _stage2_exact_pairs_batch matches dense Q8_0 across arbitrary (b, r) pairs (including
+         chunked execution and empty inputs),
+      2. CPU mathematical emulation of _bitplane_stage1_coalesced_u32[_5bit]_fused_ub_kernel
+         matches _stage1_screen_and_ub_batch and strictly upper-bounds exact Q8_0 logits.
+    """
+    gen = torch.Generator().manual_seed(6060 + hi_bits)
+    V, D, B = 256, 128, 6
+    q = torch.randint(-127, 128, (V, D), generator=gen, dtype=torch.int8)
+    d = (torch.rand((V, D // 32), generator=gen) * 0.04 + 0.005).to(torch.float16)
+    # Include zero-residual rows to stress exactness of fused UB margin
+    q[11] = torch.full((D,), 112 if hi_bits == 4 else 120, dtype=torch.int8)
+    q[200] = torch.full((D,), -128, dtype=torch.int8)
+
+    head = BitPlaneQ8LMHead.from_q8_0(
+        q,
+        d,
+        group_size=64,
+        softcap=None,
+        seed_k=8,
+        stage1_chunk_rows=7,  # force multi-chunk path in _stage2_exact_pairs_batch
+        hi_bits=hi_bits,  # type: ignore[arg-type]
+    )
+    x_2d = torch.randn((B, D), generator=gen, dtype=torch.float32) * 1.2
+    dense_exact = head.forward_dense_q8(x_2d, apply_softcap=False)
+
+    # 1. _stage2_exact_pairs_batch exactness (non-empty & empty)
+    batch_idx = torch.tensor([0, 0, 1, 2, 2, 3, 4, 5, 5, 1, 0], dtype=torch.int32)
+    row_idx = torch.tensor([0, 11, 200, 11, 255, 73, 42, 0, 199, 11, 200], dtype=torch.int32)
+    x_blk_3d = x_2d.reshape(B, head.n_blocks, 32)
+    got_pairs = head._stage2_exact_pairs_batch(x_blk_3d, batch_idx, row_idx)
+    ref_pairs = dense_exact[batch_idx.to(torch.long), row_idx.to(torch.long)]
+    assert got_pairs.shape == (row_idx.numel(),)
+    assert torch.allclose(got_pairs, ref_pairs, atol=1e-5, rtol=1e-5)
+
+    # 2D [B, D] input accepted as well
+    got_pairs_2d = head._stage2_exact_pairs_batch(x_2d, batch_idx, row_idx)
+    assert torch.equal(got_pairs_2d, got_pairs)
+
+    # Empty pairs
+    empty_out = head._stage2_exact_pairs_batch(
+        x_blk_3d,
+        torch.empty((0,), dtype=torch.int32),
+        torch.empty((0,), dtype=torch.int32),
+    )
+    assert empty_out.shape == (0,)
+
+    # 2. Fused Stage-1 + UB CPU emulation matches _stage1_screen_and_ub_batch & never prunes exact
+    s_hi_batch, ub_batch, _, _ = head._stage1_screen_and_ub_batch(x_2d)
+    for b in range(B):
+        if hi_bits == 4:
+            s_emu, err_emu = _emulate_stage1_coalesced_u32_cpu(head, x_2d[b])
+        else:
+            s_emu, err_emu = _emulate_stage1_coalesced_u32_5bit_cpu(head, x_2d[b])
+        margin_emu = head.safety_eps + 1e-5 * (s_emu.abs() + err_emu)
+        ub_emu = s_emu + err_emu + margin_emu
+        assert torch.allclose(s_emu, s_hi_batch[b], atol=1e-4, rtol=1e-4)
+        assert torch.allclose(ub_emu, ub_batch[b], atol=1e-4, rtol=1e-4)
+        assert torch.all(ub_emu >= dense_exact[b]), (
+            f"Fused UB pruned true logit! min slack={(ub_emu - dense_exact[b]).min().item()}"
+        )
+
+
+def test_benchmark_decode_latency_uses_collect_stats_false_in_timed_loop(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify benchmark_decode_latency runs timed iters with collect_stats=False + 1 untimed True pass."""
+    gen = torch.Generator().manual_seed(4141)
+    V, D = 256, 128
+    lin = nn.Linear(D, V, bias=False)
+    with torch.no_grad():
+        lin.weight.copy_(torch.randn((V, D), generator=gen) * 0.05)
+
+    head = BitPlaneQ8LMHead.from_linear(lin, group_size=64, softcap=30.0, hi_bits=5)
+    x = torch.randn((8, D), generator=gen, dtype=torch.float32)
+
+    recorded_flags: List[bool] = []
+    orig_argmax = head.argmax_exact
+
+    def _spy_argmax(
+        inp: torch.Tensor,
+        *,
+        seed_k=None,
+        bound_mode=None,
+        apply_softcap: bool = True,
+        collect_stats: bool = True,
+    ):
+        recorded_flags.append(bool(collect_stats))
+        return orig_argmax(
+            inp,
+            seed_k=seed_k,
+            bound_mode=bound_mode,
+            apply_softcap=apply_softcap,
+            collect_stats=collect_stats,
+        )
+
+    monkeypatch.setattr(head, "argmax_exact", _spy_argmax)
+    res = head.benchmark_decode_latency(x, warmup=2, iters=4, mode="argmax")
+
+    # 2 warmup (False) + 4 timed iters (False) + 1 untimed stats pass (True)
+    assert recorded_flags == [False, False, False, False, False, False, True]
+    assert res["hi_bits"] == 5
+    assert 0.0 <= res["prune_rate"] <= 1.0
+    assert res["survivors"] >= 1
+    assert res["dram_reduction_ratio"] > 0.0

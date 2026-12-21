@@ -1035,3 +1035,467 @@ def test_verifier_gated_autotuner_apex_contrastive_asft_and_zero_leakage():
     state_leak = extract_stiefel_lora_state_dict(m_with_leak)
     for k, v in state_clean.items():
         assert float((state_leak[k] - v).abs().max().item()) == 0.0
+
+
+def test_per_layer_gradient_clipping_preserves_quiet_layers_and_raw_telemetry():
+    """
+    Per-layer gradient clipping clips spiky layers independently (e.g. 100.0 -> 1.0)
+    while completely preserving quiet layers (e.g. 0.5 -> 0.5) and reporting raw pre-clip
+    gradient norms in `layer_grad_norms`.
+    """
+    import math
+
+    model = _SyntheticLlamaCausalLM(vocab_size=48, d_model=32, num_layers=2, seed=901)
+    inject_stiefel_lora(
+        model,
+        StiefelLoRAConfig(
+            rank=4,
+            alpha=8.0,
+            target_modules=("q_proj",),
+            only_global_layers=False,
+        ),
+    )
+    extra_param = nn.Parameter(torch.zeros(4, 4))
+
+    # Case 1: per_layer_max_grad_norm=1.0 with global clip disabled (max_grad_norm=0.0)
+    mgr = StiefelLoRAStepManager(
+        model,
+        lr=1e-3,
+        lr_a=1e-3,
+        max_grad_norm=0.0,
+        per_layer_max_grad_norm=1.0,
+        extra_euclidean_params=[extra_param],
+    )
+    mgr.zero_grad()
+
+    mod0 = model.decoder_layers[0].self_attn.q_proj
+    mod1 = model.decoder_layers[1].self_attn.q_proj
+    assert isinstance(mod0, StiefelLoRALinear) and isinstance(mod1, StiefelLoRALinear)
+
+    mod0.lora_A.grad = torch.zeros_like(mod0.lora_A)
+    g0 = torch.zeros_like(mod0.lora_B)
+    g0[0, 0] = 100.0
+    mod0.lora_B.grad = g0
+
+    mod1.lora_A.grad = torch.zeros_like(mod1.lora_A)
+    g1 = torch.zeros_like(mod1.lora_B)
+    g1[0, 0] = 0.5
+    mod1.lora_B.grad = g1
+
+    g_extra = torch.zeros_like(extra_param)
+    g_extra[0, 0] = 50.0
+    extra_param.grad = g_extra
+
+    stats = mgr.step()
+
+    # Raw pre-clip telemetry preserves true unclipped spike norms
+    assert stats["layer_grad_norms"]["layer_0"] == pytest.approx(100.0, rel=1e-5)
+    assert stats["layer_grad_norms"]["layer_1"] == pytest.approx(0.5, rel=1e-5)
+
+    # Layer 0 and extra_param clipped independently to 1.0; layer 1's 0.5 grad untouched!
+    norm0_after = float(
+        math.sqrt(
+            float(mod0.lora_A.grad.pow(2).sum().item())
+            + float(mod0.lora_B.grad.pow(2).sum().item())
+        )
+    )
+    norm1_after = float(
+        math.sqrt(
+            float(mod1.lora_A.grad.pow(2).sum().item())
+            + float(mod1.lora_B.grad.pow(2).sum().item())
+        )
+    )
+    extra_after = float(torch.linalg.norm(extra_param.grad).item())
+
+    assert abs(norm0_after - 1.0) < 1e-5
+    assert abs(norm1_after - 0.5) < 1e-5
+    assert abs(extra_after - 1.0) < 1e-5
+
+    # Case 2: per_layer_max_grad_norm=1.0 BEFORE global max_grad_norm=1.0 prevents 100x squashing
+    mgr_both = StiefelLoRAStepManager(
+        model, lr=1e-3, lr_a=1e-3, max_grad_norm=1.0, per_layer_max_grad_norm=1.0
+    )
+    mgr_both.zero_grad()
+    mod0.lora_A.grad = torch.zeros_like(mod0.lora_A)
+    g0b = torch.zeros_like(mod0.lora_B)
+    g0b[0, 0] = 100.0
+    mod0.lora_B.grad = g0b
+    mod1.lora_A.grad = torch.zeros_like(mod1.lora_A)
+    g1b = torch.zeros_like(mod1.lora_B)
+    g1b[0, 0] = 0.5
+    mod1.lora_B.grad = g1b
+
+    stats_both = mgr_both.step()
+    assert stats_both["layer_grad_norms"]["layer_0"] == pytest.approx(100.0, rel=1e-5)
+    assert stats_both["layer_grad_norms"]["layer_1"] == pytest.approx(0.5, rel=1e-5)
+    norm0_b = float(torch.linalg.norm(mod0.lora_B.grad).item())
+    norm1_b = float(torch.linalg.norm(mod1.lora_B.grad).item())
+    # Ratio stays 0.5 (not 0.005) and total norm is clipped to 1.0
+    assert (norm1_b / norm0_b) == pytest.approx(0.5, rel=1e-5)
+    assert math.hypot(norm0_b, norm1_b) == pytest.approx(1.0, rel=1e-5)
+
+
+def test_cosine_lr_schedule_and_exact_rollback_restoration():
+    """
+    Tests cosine LR schedule on Euclidean param groups + Riemannian `lr_a` and verifies
+    exact restoration of weights, `step_count`, and optimizer LRs on rollback.
+    """
+    import math
+
+    model = _SyntheticLlamaCausalLM(vocab_size=48, d_model=32, num_layers=2, seed=902)
+    inject_stiefel_lora(
+        model,
+        StiefelLoRAConfig(rank=4, alpha=8.0, target_modules=("q_proj", "o_proj")),
+    )
+    extra_p = nn.Parameter(torch.ones(4, 4))
+    base_lr = 1e-2
+    base_lr_a = 2e-2
+    base_extra_lr = 5e-3
+    T = 4
+    min_ratio = 0.1
+
+    mgr = StiefelLoRAStepManager(
+        model,
+        lr=base_lr,
+        lr_a=base_lr_a,
+        extra_euclidean_params=[extra_p],
+        extra_lr=base_extra_lr,
+        cosine_total_steps=T,
+        min_lr_ratio=min_ratio,
+    )
+
+    x_ids = torch.randint(0, 48, (2, 8))
+    targets = torch.randint(0, 48, (2, 8))
+
+    def _run_step():
+        mgr.zero_grad()
+        logits = model(x_ids).logits
+        loss = F.cross_entropy(logits.view(-1, 48), targets.view(-1)) + 0.01 * extra_p.pow(2).sum()
+        loss.backward()
+        return mgr.step()
+
+    def _expected_mult(step_idx: int) -> float:
+        return min_ratio + 0.5 * (1.0 - min_ratio) * (1.0 + math.cos(math.pi * min(step_idx, T) / T))
+
+    # Step 0 and Step 1
+    s0 = _run_step()
+    assert s0["lr_multiplier"] == pytest.approx(_expected_mult(0), rel=1e-6)
+    assert s0["eff_lr"] == pytest.approx(base_lr * _expected_mult(0), rel=1e-6)
+    assert s0["eff_lr_a"] == pytest.approx(base_lr_a * _expected_mult(0), rel=1e-6)
+    assert mgr.euclidean_optimizer.param_groups[1]["lr"] == pytest.approx(
+        base_extra_lr * _expected_mult(0), rel=1e-6
+    )
+
+    s1 = _run_step()
+    assert s1["lr_multiplier"] == pytest.approx(_expected_mult(1), rel=1e-6)
+    assert mgr.step_count == 2
+
+    # Snapshot at step_count == 2
+    snap = mgr.snapshot_state()
+    lr_g0_snap = mgr.euclidean_optimizer.param_groups[0]["lr"]
+    lr_g1_snap = mgr.euclidean_optimizer.param_groups[1]["lr"]
+    weights_snap = extract_stiefel_lora_state_dict(model)
+    extra_snap = extra_p.detach().clone()
+
+    # Advance 2 steps past snapshot (step 2 & step 3)
+    s2 = _run_step()
+    assert s2["lr_multiplier"] == pytest.approx(_expected_mult(2), rel=1e-6)  # midpoint = 0.55
+    s3 = _run_step()
+    assert s3["lr_multiplier"] == pytest.approx(_expected_mult(3), rel=1e-6)
+    assert mgr.step_count == 4
+
+    # Rollback to snapshot and verify bit-exact restoration of weights, step_count, and LRs
+    mgr.restore_state(snap)
+    assert mgr.step_count == 2
+    assert mgr.euclidean_optimizer.param_groups[0]["lr"] == pytest.approx(lr_g0_snap, rel=1e-12)
+    assert mgr.euclidean_optimizer.param_groups[1]["lr"] == pytest.approx(lr_g1_snap, rel=1e-12)
+    assert float((extra_p.detach() - extra_snap).abs().max().item()) == 0.0
+    cur_weights = extract_stiefel_lora_state_dict(model)
+    for k, v in weights_snap.items():
+        assert float((cur_weights[k] - v).abs().max().item()) == 0.0
+
+    # Continue from restored step_count == 2 through T and beyond (clamped at min_lr_ratio)
+    s2_replay = _run_step()
+    assert s2_replay["lr_multiplier"] == pytest.approx(_expected_mult(2), rel=1e-6)
+    _run_step()  # step 3
+    s4 = _run_step()  # step 4 == T
+    s5 = _run_step()  # step 5 > T (clamped)
+    assert s4["lr_multiplier"] == pytest.approx(min_ratio, rel=1e-6)
+    assert s5["lr_multiplier"] == pytest.approx(min_ratio, rel=1e-6)
+    assert s5["eff_lr"] == pytest.approx(base_lr * min_ratio, rel=1e-6)
+    assert s5["eff_lr_a"] == pytest.approx(base_lr_a * min_ratio, rel=1e-6)
+
+
+def test_sparse_coadaptation_joint_router_frozen_start_grad_accum_and_per_layer_clip():
+    """
+    Tests `SparseCoAdaptationTuner` with:
+      - `joint_router=True` starting from completely frozen router parameters,
+      - inspectable `router_param_count` / `router_params`,
+      - `grad_accum_steps=2` micro-batch accumulation in `co_adapt(...)`,
+      - forwarded `per_layer_max_grad_norm=1.0` and `cosine_total_steps`.
+    """
+    # 1. Real SurgicalGemma4Attention with router parameters initially frozen
+    gemma = _SyntheticGemma4CausalLM(vocab_size=48, d_model=32, use_surgical_global=True, seed=903)
+    inject_stiefel_lora(
+        gemma,
+        StiefelLoRAConfig(
+            rank=4,
+            alpha=8.0,
+            target_modules=("q_proj", "o_proj"),
+            only_global_layers=True,
+            skip_k_eq_v_k_proj=True,
+        ),
+    )
+    global_attn = gemma.language_model.layers[5].self_attn
+    # Confirm router parameters were frozen by inject_stiefel_lora / caller freeze
+    for p in global_attn.router.parameters():
+        p.requires_grad_(False)
+    assert all(not p.requires_grad for p in global_attn.router.parameters())
+
+    tuner = SparseCoAdaptationTuner(
+        gemma,
+        sparse_req_depth=3,
+        lr=2e-2,
+        lr_a=2e-2,
+        router_lr=1e-2,
+        joint_router=True,
+        per_layer_max_grad_norm=1.0,
+        cosine_total_steps=6,
+        min_lr_ratio=0.1,
+    )
+    assert tuner.router_param_count > 0
+    assert tuner.router_param_count == len(tuner.router_params)
+    assert all(p.requires_grad for p in tuner.router_params)
+    assert tuner.step_manager.per_layer_max_grad_norm == 1.0
+    assert tuner.step_manager.cosine_total_steps == 6
+
+    batches = [torch.randint(0, 48, (1, 20)) for _ in range(4)]
+    receipts = tuner.co_adapt(batches, grad_accum_steps=2)
+    assert len(receipts) == 2
+    assert tuner.step_manager.step_count == 2
+    for r in receipts:
+        assert r.updated is True
+        assert r.rolled_back is False
+        assert r.joint_router is True
+        assert r.max_stiefel_error <= 1e-5
+        assert "layer_5" in r.layer_grad_norms
+
+    # Explicit num_steps with grad_accum_steps=2 performs exact num_steps optimizer updates
+    receipts_fixed = tuner.co_adapt(batches[:2], num_steps=3, grad_accum_steps=2)
+    assert len(receipts_fixed) == 3
+    assert tuner.step_manager.step_count == 5
+
+    # 2. Mock block-sparse attention with router: verify frozen router unfreezes AND updates
+    class _MockBlockSparseAttn(nn.Module):
+        def __init__(self, d_model: int):
+            super().__init__()
+            self.q_proj = nn.Linear(d_model, d_model, bias=False)
+            self.o_proj = nn.Linear(d_model, d_model, bias=False)
+            self.router = nn.Linear(d_model, d_model, bias=False)
+            self.surgical_req_depth = 0
+            self.last_aux_loss = None
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            q = self.q_proj(x)
+            if self.surgical_req_depth and self.surgical_req_depth > 0:
+                gate = torch.sigmoid(self.router(x))
+                self.last_aux_loss = (gate - 0.5).pow(2).mean()
+                return self.o_proj(q * gate)
+            self.last_aux_loss = None
+            return self.o_proj(q)
+
+    mock_model = _SyntheticLlamaCausalLM(vocab_size=32, d_model=16, num_layers=1, seed=904)
+    mock_model.decoder_layers[0].self_attn = _MockBlockSparseAttn(16)
+    inject_stiefel_lora(
+        mock_model,
+        StiefelLoRAConfig(rank=4, alpha=8.0, target_modules=("q_proj", "o_proj"), only_global_layers=False),
+    )
+    # Explicitly freeze router before constructing SparseCoAdaptationTuner
+    router_w = mock_model.decoder_layers[0].self_attn.router.weight
+    router_w.requires_grad_(False)
+    router_before = router_w.detach().clone()
+
+    mock_tuner = SparseCoAdaptationTuner(
+        mock_model,
+        sparse_req_depth=2,
+        lr=2e-2,
+        router_lr=5e-2,
+        joint_router=True,
+        per_layer_max_grad_norm=1.0,
+    )
+    assert mock_tuner.router_param_count == 1
+    assert router_w.requires_grad is True
+
+    mock_batches = [torch.randint(0, 32, (1, 10)), torch.randint(0, 32, (1, 10))]
+    recs = mock_tuner.co_adapt(mock_batches, num_steps=2, grad_accum_steps=2)
+    assert len(recs) == 2
+    assert all(r.updated and r.aux_loss > 0.0 for r in recs)
+    assert float((router_w.detach() - router_before).abs().max().item()) > 1e-4
+
+
+def test_collect_on_policy_candidates_and_apex_self_play_integration():
+    """
+    Tests `VerifierGatedAutoTuner.collect_on_policy_candidates` on a mock CausalLM with
+    `.generate(...)` and gradient checkpointing, verifying rollout decoding, pad/eos stripping,
+    deduplication, training/checkpointing state restoration, greedy fallback, telemetry counts,
+    and seamless feeding into `tune_step(..., apex_neg_weight=0.25)`.
+    """
+    transitions = _build_arc3_transitions()
+    valid_rule_text = "@fluent(color=2, op=conserved) @fluent(color=3, op=delta_pos)"
+    invalid_rule_text = "@fluent(color=3, op=conserved) @fluent(color=2, op=delta_pos)"
+
+    class _MockTokenizer:
+        pad_token_id = 0
+        eos_token_id = 1
+
+        def __init__(self):
+            self.id_to_text = {
+                (10, 11, 12, 13): valid_rule_text,
+                (20, 21, 22, 23): invalid_rule_text,
+            }
+
+        def decode(self, ids, skip_special_tokens: bool = True) -> str:
+            cleaned = [int(i) for i in ids if not (skip_special_tokens and int(i) in (0, 1))]
+            return self.id_to_text.get(tuple(cleaned), "")
+
+    class _MockGenerativeCausalLM(_SyntheticLlamaCausalLM):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self._gc_enabled = False
+            self.generate_calls = []
+            self.should_raise = False
+
+        @property
+        def is_gradient_checkpointing(self) -> bool:
+            return self._gc_enabled
+
+        def gradient_checkpointing_enable(self) -> None:
+            self._gc_enabled = True
+
+        def gradient_checkpointing_disable(self) -> None:
+            self._gc_enabled = False
+
+        def generate(self, **kwargs):
+            # Must be in eval mode with gradient checkpointing disabled during generation
+            assert not self.training
+            assert not self.is_gradient_checkpointing
+            self.generate_calls.append(dict(kwargs))
+            if self.should_raise:
+                raise RuntimeError("simulated_generate_failure")
+
+            input_ids = kwargs["input_ids"]
+            n_ret = int(kwargs.get("num_return_sequences", 1))
+            prompt = input_ids[0].detach().cpu().tolist()
+            # Row 0: valid rule + EOS + PAD
+            # Row 1: invalid rule + EOS + PAD
+            # Row 2: duplicate of valid rule (tests deduplication)
+            pool = [
+                prompt + [10, 11, 12, 13, 1, 0],
+                prompt + [20, 21, 22, 23, 1, 0],
+                prompt + [10, 11, 12, 13, 1, 0],
+            ]
+            rows = [pool[i % len(pool)] for i in range(n_ret)]
+            return torch.tensor(rows, dtype=torch.long, device=input_ids.device)
+
+    model = _MockGenerativeCausalLM(vocab_size=64, d_model=32, num_layers=2, seed=905)
+    inject_stiefel_lora(
+        model,
+        StiefelLoRAConfig(rank=4, alpha=8.0, target_modules=("q_proj", "o_proj")),
+    )
+    model.train()
+    model.gradient_checkpointing_enable()
+
+    tuner = VerifierGatedAutoTuner(
+        model,
+        lr=2e-2,
+        lr_a=2e-2,
+        per_layer_max_grad_norm=1.0,
+        cosine_total_steps=10,
+        min_lr_ratio=0.1,
+    )
+    assert tuner.step_manager.per_layer_max_grad_norm == 1.0
+    assert tuner.step_manager.cosine_total_steps == 10
+
+    tokenizer = _MockTokenizer()
+    episode = SimpleNamespace(
+        episode_id="ep_001",
+        transitions=transitions,
+        source_tag="synthetic_train",
+        split="train",
+    )
+
+    def _encode_prompt(ep, tok):
+        return [2, 3, 4, 5]
+
+    candidates, telemetry = tuner.collect_on_policy_candidates(
+        [episode],
+        tokenizer,
+        encode_prompt_fn=_encode_prompt,
+        num_samples=3,
+        temperature=0.6,
+        top_p=0.9,
+        max_new_tokens=16,
+    )
+
+    # Training mode & gradient checkpointing cleanly restored after generate()
+    assert model.training is True
+    assert model.is_gradient_checkpointing is True
+
+    # Verify generate kwargs
+    assert len(model.generate_calls) == 1
+    gcall = model.generate_calls[0]
+    assert gcall["do_sample"] is True
+    assert gcall["temperature"] == pytest.approx(0.6)
+    assert gcall["top_p"] == pytest.approx(0.9)
+    assert gcall["num_return_sequences"] == 3
+    assert gcall["use_cache"] is True
+    assert gcall["pad_token_id"] == 0
+
+    # Verify telemetry & deduplicated CandidateCompletion fields
+    assert telemetry["num_episodes"] == 1
+    assert telemetry["num_rollouts"] == 3
+    assert telemetry["num_unique_rollouts"] == 2
+    assert telemetry["num_on_policy_verified"] == 1
+    assert telemetry["num_on_policy_rejected"] == 1
+    assert telemetry["on_policy_verify_rate"] == pytest.approx(0.5)
+
+    assert len(candidates) == 2
+    assert candidates[0].completion_ids.tolist() == [10, 11, 12, 13]
+    assert candidates[1].completion_ids.tolist() == [20, 21, 22, 23]
+    assert all(c.vision_margin == 0.5 and c.game_id is None for c in candidates)
+
+    # Seamless feeding into VerifierGatedAutoTuner.tune_step with APEX negative push
+    rec = tuner.tune_step(candidates, beta_kl=0.01, apex_neg_weight=0.25, apex_beta=0.5)
+    assert rec.updated is True
+    assert rec.rolled_back is False
+    assert rec.num_accepted == 1
+    assert rec.num_rejected == 1
+    assert rec.apex_neg_loss > 0.0
+    assert rec.max_stiefel_error <= 1e-5
+
+    # Greedy mode (temperature=0.0) cleanly forces do_sample=False and num_return_sequences=1
+    greedy_cands, greedy_tel = tuner.collect_on_policy_candidates(
+        [episode],
+        tokenizer,
+        encode_prompt_fn=_encode_prompt,
+        num_samples=3,
+        temperature=0.0,
+        max_new_tokens=16,
+    )
+    greedy_call = model.generate_calls[-1]
+    assert greedy_call["do_sample"] is False
+    assert greedy_call["temperature"] is None
+    assert greedy_call["top_p"] is None
+    assert greedy_call["num_return_sequences"] == 1
+    assert greedy_tel["num_rollouts"] == 1
+    assert greedy_tel["num_on_policy_verified"] == 1
+    assert len(greedy_cands) == 1
+
+    # Exception safety: training & gradient checkpointing still restored on error
+    model.should_raise = True
+    with pytest.raises(RuntimeError, match="simulated_generate_failure"):
+        tuner.collect_on_policy_candidates(
+            [episode], tokenizer, encode_prompt_fn=_encode_prompt, num_samples=2
+        )
+    assert model.training is True
+    assert model.is_gradient_checkpointing is True

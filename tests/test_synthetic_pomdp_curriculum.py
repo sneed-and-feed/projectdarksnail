@@ -22,6 +22,7 @@ from darksnail.arc3_system2 import (
     verify_hypothesis_retrodiction,
 )
 from darksnail.auto_finetune import (
+    CandidateCompletion,
     DEFAULT_FORBIDDEN_SPLIT_TOKENS,
     StiefelLoRAConfig,
     VerifierGatedAutoTuner,
@@ -40,6 +41,7 @@ from darksnail.synthetic_pomdp_curriculum import (
     episodes_to_candidates,
     evaluate_dsl_completions_on_episodes,
     format_episode_prompt,
+    merge_on_policy_and_offline_candidates,
 )
 
 
@@ -495,6 +497,8 @@ def test_dsl_system_prompt_schema_and_zero_leakage() -> None:
         assert predicate in DSL_SYSTEM_PROMPT
 
     assert "Output ONLY" in DSL_SYSTEM_PROMPT
+    assert "integer IDs" in DSL_SYSTEM_PROMPT
+    assert "A6(x,y)" in DSL_SYSTEM_PROMPT
     assert estimate_token_count(DSL_SYSTEM_PROMPT) <= 180
 
     # Zero forbidden split tokens or leaked ARC-3 game IDs
@@ -801,3 +805,255 @@ def test_enable_thinking_head_tail_truncation_and_masked_val_labels() -> None:
     assert rec.updated is True
     assert rec.val_loss_before is not None and rec.val_loss_after is not None
     assert rec.val_loss_after < rec.val_loss_before
+
+
+# ============================================================================
+# 6. Weighted Training Curriculum & On-Policy/Offline Candidate Mixing
+# ============================================================================
+
+
+def test_weighted_family_curriculum_oversampling_and_uniform_val() -> None:
+    """
+    Verifies weighted training oversampling (`family_weights`) in
+    `build_verifier_gated_curriculum_split` while keeping validation strictly uniform,
+    disjoint, zero-leakage, and 100% strictly retrodiction-verified.
+    """
+    weights = {"latch_guard": 2.0, "spatial_focus_hud": 1.5}
+    splits = build_verifier_gated_curriculum_split(
+        n_train=70,
+        n_val=25,
+        seed=20260404,
+        render_blueprints=False,
+        family_weights=weights,
+    )
+    train_eps = splits["train"]
+    val_eps = splits["val"]
+
+    assert len(train_eps) == 70
+    assert len(val_eps) == 25
+
+    train_counts: Dict[str, int] = {fam: 0 for fam in MECHANIC_FAMILIES}
+    val_counts: Dict[str, int] = {fam: 0 for fam in MECHANIC_FAMILIES}
+    for ep in train_eps:
+        train_counts[ep.mechanic_family] += 1
+    for ep in val_eps:
+        val_counts[ep.mechanic_family] += 1
+
+    # Every family gets >= 1 in train; oversampled families strictly exceed baseline families
+    assert all(cnt >= 1 for cnt in train_counts.values())
+    assert sum(train_counts.values()) == 70
+    for base_fam in ("fluent_conservation", "fluent_delta", "cavity_subgoal"):
+        assert train_counts["latch_guard"] > train_counts["spatial_focus_hud"] > train_counts[base_fam]
+
+    # Validation split remains strictly uniformly balanced (25 / 5 = 5 per family)
+    for fam in MECHANIC_FAMILIES:
+        assert val_counts[fam] == 5, f"Expected 5 val episodes for {fam}, got {val_counts[fam]}"
+
+    # 100% unique IDs and strictly disjoint train/val IDs & frame hashes
+    train_ids = {ep.episode_id for ep in train_eps}
+    val_ids = {ep.episode_id for ep in val_eps}
+    assert len(train_ids) == 70
+    assert len(val_ids) == 25
+    assert train_ids.isdisjoint(val_ids)
+
+    train_sigs = {(_grid_digest(ep.frames[0]), _grid_digest(ep.frames[-1])) for ep in train_eps}
+    val_sigs = {(_grid_digest(ep.frames[0]), _grid_digest(ep.frames[-1])) for ep in val_eps}
+    assert train_sigs.isdisjoint(val_sigs)
+
+    # 100% zero leakage + 100% strict positive verification & hard-negative rejection
+    forbidden = {t.lower() for t in DEFAULT_FORBIDDEN_SPLIT_TOKENS}
+    for ep in train_eps + val_eps:
+        tokens = set(re.split(r"[^a-z0-9]+", f"{ep.source_tag} {ep.split} {ep.episode_id}".lower()))
+        assert not (tokens & forbidden)
+        for pos_text in ep.positive_dsl_completions:
+            parsed = parse_dsl_hypotheses(pos_text)
+            assert len(parsed) >= 1
+            for rule in parsed:
+                ok, acc, support = verify_hypothesis_retrodiction(
+                    rule, ep.transitions, strict_retrodiction=True
+                )
+                assert ok is True and acc == pytest.approx(1.0) and support >= 1
+        for neg_text in ep.hard_negative_dsl_completions:
+            parsed = parse_dsl_hypotheses(neg_text)
+            assert len(parsed) >= 1
+            assert any(
+                (not ok) or (acc < 1.0)
+                for ok, acc, _ in (
+                    verify_hypothesis_retrodiction(r, ep.transitions, strict_retrodiction=True)
+                    for r in parsed
+                )
+            )
+
+    # Extreme weights still guarantee >= 1 episode per family when n_train >= 5
+    extreme = build_verifier_gated_curriculum_split(
+        n_train=10,
+        n_val=5,
+        seed=20260404,
+        render_blueprints=False,
+        family_weights={"latch_guard": 100.0, "fluent_conservation": 0.01},
+    )
+    ext_counts: Dict[str, int] = {fam: 0 for fam in MECHANIC_FAMILIES}
+    for ep in extreme["train"]:
+        ext_counts[ep.mechanic_family] += 1
+    assert sum(ext_counts.values()) == 10
+    assert all(cnt >= 1 for cnt in ext_counts.values())
+    assert ext_counts["latch_guard"] == 6
+
+    # Invalid weights raise ValueError
+    with pytest.raises(ValueError):
+        build_verifier_gated_curriculum_split(
+            n_train=10, n_val=5, render_blueprints=False, family_weights={"unknown_fam": 2.0}
+        )
+    with pytest.raises(ValueError):
+        build_verifier_gated_curriculum_split(
+            n_train=10, n_val=5, render_blueprints=False, family_weights={"latch_guard": 0.0}
+        )
+
+
+def test_merge_on_policy_and_offline_candidates_priority_dedup_and_zero_leakage() -> None:
+    """
+    Verifies `merge_on_policy_and_offline_candidates`:
+      1. Exact `(prompt_ids_tuple, completion_text.strip())` deduplication.
+      2. All unique on-policy candidates placed strictly FIRST (winners & real failures).
+      3. Total negatives capped at `max_total_negatives` while preserving all unique positives.
+      4. Zero-leakage preservation (excludes forbidden split/source_tag or non-None `game_id`).
+      5. Clean end-to-end integration with `VerifierGatedAutoTuner.tune_step`.
+    """
+    splits = build_verifier_gated_curriculum_split(
+        n_train=5,
+        n_val=0,
+        seed=20260410,
+        render_blueprints=False,
+    )
+    train_eps = splits["train"]
+    tok = _ByteModTokenizer(vocab_size=96)
+    offline = episodes_to_candidates(
+        train_eps,
+        tok,
+        include_negatives=True,
+        max_prompt_tokens=64,
+    )
+
+    ep0 = train_eps[0]
+    ep1 = train_eps[1]
+    p0_ids = encode_episode_prompt_ids(ep0, tok, max_prompt_tokens=64, preserve_head_tail=False)
+    p1_ids = encode_episode_prompt_ids(ep1, tok, max_prompt_tokens=64, preserve_head_tail=False)
+
+    # On-policy winner duplicating offline positive (with extra whitespace to test .strip() dedup)
+    on_policy_pos_dup = CandidateCompletion(
+        prompt_ids=torch.tensor(p0_ids, dtype=torch.long),
+        completion_ids=torch.tensor(tok.encode(ep0.positive_dsl_completions[0]), dtype=torch.long),
+        completion_text=f"  {ep0.positive_dsl_completions[0]}  ",
+        transitions=ep0.transitions,
+        vision_margin=0.40,
+        source_tag="synthetic_pomdp_train_on_policy",
+        split="train",
+        game_id=None,
+    )
+    # Real on-policy model failure (prefix/wrong-syntax failure)
+    fail_text = "@fluent(color=c7, op=conserved, action=A3)"
+    on_policy_fail_1 = CandidateCompletion(
+        prompt_ids=torch.tensor(p1_ids, dtype=torch.long),
+        completion_ids=torch.tensor(tok.encode(fail_text), dtype=torch.long),
+        completion_text=fail_text,
+        transitions=ep1.transitions,
+        vision_margin=0.05,
+        source_tag="synthetic_pomdp_train_on_policy",
+        split="train",
+        game_id=None,
+    )
+    # Exact duplicate of on-policy failure (should be deduplicated)
+    on_policy_fail_dup = CandidateCompletion(
+        prompt_ids=list(p1_ids),
+        completion_ids=tok.encode(fail_text),
+        completion_text=f" {fail_text}\n",
+        transitions=ep1.transitions,
+        vision_margin=0.05,
+        source_tag="synthetic_pomdp_train_on_policy",
+        split="train",
+        game_id=None,
+    )
+    # Leakage-tagged candidates that MUST be excluded
+    leak_split = CandidateCompletion(
+        prompt_ids=p0_ids,
+        completion_ids=tok.encode(ep0.positive_dsl_completions[0]),
+        completion_text="@fluent(color=1, op=conserved, action=1)",
+        transitions=ep0.transitions,
+        vision_margin=0.5,
+        source_tag="synthetic_pomdp_train",
+        split="test",
+        game_id=None,
+    )
+    leak_game = CandidateCompletion(
+        prompt_ids=p0_ids,
+        completion_ids=tok.encode(ep0.positive_dsl_completions[0]),
+        completion_text="@fluent(color=2, op=conserved, action=1)",
+        transitions=ep0.transitions,
+        vision_margin=0.5,
+        source_tag="synthetic_pomdp_train",
+        split="train",
+        game_id="ls20",
+    )
+
+    on_policy = [on_policy_pos_dup, on_policy_fail_1, on_policy_fail_dup, leak_split, leak_game]
+    merged = merge_on_policy_and_offline_candidates(
+        on_policy,
+        offline,
+        max_total_negatives=4,
+    )
+
+    # On-policy unique candidates come strictly FIRST
+    assert merged[0] is on_policy_pos_dup
+    assert merged[1] is on_policy_fail_1
+
+    # Zero duplicate `(prompt_ids_tuple, completion_text.strip())` pairs
+    keys = [
+        (
+            tuple(int(x) for x in (c.prompt_ids.tolist() if isinstance(c.prompt_ids, torch.Tensor) else c.prompt_ids)),
+            c.completion_text.strip(),
+        )
+        for c in merged
+    ]
+    assert len(keys) == len(set(keys))
+
+    # Zero leakage in merged output
+    forbidden = {t.lower() for t in DEFAULT_FORBIDDEN_SPLIT_TOKENS}
+    for cand in merged:
+        assert cand.game_id is None
+        toks = set(re.split(r"[^a-z0-9]+", f"{cand.source_tag} {cand.split}".lower()))
+        assert not (toks & forbidden)
+
+    # All unique positives preserved (same total as offline unique positives), negatives capped at 4
+    expected_pos_count = sum(len(ep.positive_dsl_completions) for ep in train_eps)
+    model = _TinyCausalLM(vocab_size=96, d_model=32, num_layers=2, seed=55)
+    inject_stiefel_lora(
+        model,
+        StiefelLoRAConfig(
+            rank=4,
+            alpha=8.0,
+            target_modules=("q_proj", "o_proj"),
+            only_global_layers=False,
+            adapter_dtype="float32",
+            seed=2026,
+        ),
+    )
+    tuner = VerifierGatedAutoTuner(model, lr=2e-2, lr_a=1e-2, strict_leakage_raise=True)
+    rec = tuner.tune_step(
+        merged,
+        beta_kl=0.02,
+        apex_neg_weight=0.25,
+        max_negatives=4,
+        strict_retrodiction=True,
+    )
+    assert rec.updated is True
+    assert rec.num_leakage_blocked == 0
+    assert rec.num_accepted == expected_pos_count
+    assert rec.num_rejected == 4
+
+    # max_total_negatives=0 keeps only verified positives
+    pos_only = merge_on_policy_and_offline_candidates(on_policy, offline, max_total_negatives=0)
+    assert len(pos_only) == expected_pos_count
+    assert pos_only[0] is on_policy_pos_dup
+
+    with pytest.raises(ValueError):
+        merge_on_policy_and_offline_candidates(on_policy, offline, max_total_negatives=-1)

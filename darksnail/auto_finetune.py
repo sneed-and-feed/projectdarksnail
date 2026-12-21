@@ -53,6 +53,7 @@ from pathlib import Path
 import re
 from typing import (
     Any,
+    Callable,
     Dict,
     Iterable,
     Iterator,
@@ -933,7 +934,9 @@ class StiefelLoRAStepManager:
       - Riemannian tangent-projected landing + exact row-Stiefel retraction on `lora_A`:
             grad_riem = G - sym(G A_t^T) A_t
             A_{t+1} = retract(A_t - lr_A * grad_riem - landing_lambda * (A_t A_t^T - I_r) A_t)
-      - Global gradient norm clipping and exact `max_stiefel_error` telemetry after every step.
+      - Optional independent per-layer gradient clipping before global gradient norm clipping,
+        optional cosine LR schedule across Euclidean + Riemannian learning rates, snapshot/rollback
+        support, and exact `max_stiefel_error` telemetry after every step.
     """
 
     def __init__(
@@ -947,6 +950,9 @@ class StiefelLoRAStepManager:
         weight_decay: float = 0.0,
         landing_lambda: float = 1.0 / 3.0,
         max_grad_norm: float = 1.0,
+        per_layer_max_grad_norm: Optional[float] = None,
+        cosine_total_steps: Optional[int] = None,
+        min_lr_ratio: float = 0.1,
         extra_euclidean_params: Optional[Sequence[nn.Parameter]] = None,
         extra_lr: Optional[float] = None,
     ):
@@ -958,6 +964,15 @@ class StiefelLoRAStepManager:
         self.weight_decay = float(weight_decay)
         self.landing_lambda = float(landing_lambda)
         self.max_grad_norm = float(max_grad_norm)
+        self.per_layer_max_grad_norm: Optional[float] = (
+            None if per_layer_max_grad_norm is None else float(per_layer_max_grad_norm)
+        )
+        self.cosine_total_steps: Optional[int] = (
+            None if cosine_total_steps is None else int(cosine_total_steps)
+        )
+        self.min_lr_ratio = float(min_lr_ratio)
+        if not (0.0 <= self.min_lr_ratio <= 1.0):
+            raise ValueError(f"min_lr_ratio must be in [0.0, 1.0], got {min_lr_ratio}.")
         self.step_count: int = 0
 
         self.adapter_modules: List[Tuple[str, StiefelLoRALinear]] = list(
@@ -1000,6 +1015,20 @@ class StiefelLoRAStepManager:
                 }
             )
         self.euclidean_optimizer = torch.optim.AdamW(param_groups)
+        self._base_group_lrs: List[float] = [
+            float(g["lr"]) for g in self.euclidean_optimizer.param_groups
+        ]
+
+    def _cosine_lr_multiplier(self, step: Optional[int] = None) -> float:
+        """Computes cosine decay multiplier in `[min_lr_ratio, 1.0]` for `step_count`."""
+        if self.cosine_total_steps is None or self.cosine_total_steps <= 0:
+            return 1.0
+        s = self.step_count if step is None else int(step)
+        t_total = float(self.cosine_total_steps)
+        progress = min(max(float(s), 0.0), t_total) / t_total
+        return self.min_lr_ratio + 0.5 * (1.0 - self.min_lr_ratio) * (
+            1.0 + math.cos(math.pi * progress)
+        )
 
     def all_trainable_params(self) -> List[nn.Parameter]:
         return self.a_params + self.b_params + self.extra_params
@@ -1088,20 +1117,25 @@ class StiefelLoRAStepManager:
             weights[f"{name}.lora_A"] = mod.lora_A.detach().clone()
             weights[f"{name}.lora_B"] = mod.lora_B.detach().clone()
         extra_weights = [p.detach().clone() for p in self.extra_params]
+        raw_sd = self.euclidean_optimizer.state_dict()
         opt_state = {
             "state": {
                 k: {
                     sk: (sv.clone() if isinstance(sv, torch.Tensor) else sv)
                     for sk, sv in v.items()
                 }
-                for k, v in self.euclidean_optimizer.state_dict()["state"].items()
+                for k, v in raw_sd["state"].items()
             },
-            "param_groups": [dict(g) for g in self.euclidean_optimizer.state_dict()["param_groups"]],
+            "param_groups": [
+                {gk: (list(gv) if isinstance(gv, list) else gv) for gk, gv in g.items()}
+                for g in raw_sd["param_groups"]
+            ],
         }
         return {
             "weights": weights,
             "extra_weights": extra_weights,
             "opt_state": opt_state,
+            "group_lrs": [float(g["lr"]) for g in self.euclidean_optimizer.param_groups],
             "step_count": int(self.step_count),
         }
 
@@ -1115,7 +1149,24 @@ class StiefelLoRAStepManager:
         for p, saved in zip(self.extra_params, snapshot.get("extra_weights", [])):
             p.data.copy_(saved.to(device=p.device, dtype=p.dtype))
         if "opt_state" in snapshot:
-            self.euclidean_optimizer.load_state_dict(snapshot["opt_state"])
+            raw_opt = snapshot["opt_state"]
+            opt_copy = {
+                "state": {
+                    k: {
+                        sk: (sv.clone() if isinstance(sv, torch.Tensor) else sv)
+                        for sk, sv in v.items()
+                    }
+                    for k, v in raw_opt["state"].items()
+                },
+                "param_groups": [
+                    {gk: (list(gv) if isinstance(gv, list) else gv) for gk, gv in g.items()}
+                    for g in raw_opt["param_groups"]
+                ],
+            }
+            self.euclidean_optimizer.load_state_dict(opt_copy)
+        if "group_lrs" in snapshot:
+            for g, saved_lr in zip(self.euclidean_optimizer.param_groups, snapshot["group_lrs"]):
+                g["lr"] = float(saved_lr)
         self.step_count = int(snapshot.get("step_count", self.step_count))
 
     @torch.no_grad()
@@ -1123,11 +1174,35 @@ class StiefelLoRAStepManager:
         """
         Executes one combined optimization step:
           1. Captures raw pre-clip per-layer adapter gradient norms (`collect_layer_grad_norms`).
-          2. Clips global gradient norm across `lora_A`, `lora_B`, and optional extra params.
-          3. Steps Euclidean AdamW on `lora_B` (and extra params).
-          4. Steps Riemannian tangent-projected landing + exact row-Stiefel retraction on `lora_A`.
+          2. Optionally clips gradients independently per decoder layer (`per_layer_max_grad_norm`)
+             and separately on `extra_params`, BEFORE the optional global gradient clip.
+          3. Optionally applies cosine LR scaling to Euclidean param groups and `lr_a`.
+          4. Steps Euclidean AdamW on `lora_B` (and extra params).
+          5. Steps Riemannian tangent-projected landing + exact row-Stiefel retraction on `lora_A`.
         """
         layer_grad_norms = self.collect_layer_grad_norms()
+
+        if self.per_layer_max_grad_norm is not None and self.per_layer_max_grad_norm > 0.0:
+            per_layer_groups: Dict[Any, List[nn.Parameter]] = {}
+            for name, mod in self.adapter_modules:
+                match = _LAYER_INDEX_RE.search(name)
+                key: Any = int(match.group(1)) if match is not None else name
+                grp = per_layer_groups.setdefault(key, [])
+                if mod.lora_A.grad is not None:
+                    grp.append(mod.lora_A)
+                if mod.lora_B.grad is not None:
+                    grp.append(mod.lora_B)
+            for grp_params in per_layer_groups.values():
+                if grp_params:
+                    torch.nn.utils.clip_grad_norm_(
+                        grp_params, max_norm=self.per_layer_max_grad_norm
+                    )
+            extra_with_grad = [p for p in self.extra_params if p.grad is not None]
+            if extra_with_grad:
+                torch.nn.utils.clip_grad_norm_(
+                    extra_with_grad, max_norm=self.per_layer_max_grad_norm
+                )
+
         params_with_grad = [p for p in self.all_trainable_params() if p.grad is not None]
         if params_with_grad:
             if self.max_grad_norm > 0.0:
@@ -1142,6 +1217,14 @@ class StiefelLoRAStepManager:
                 )
         else:
             grad_norm = 0.0
+
+        lr_mult = self._cosine_lr_multiplier()
+        if self.cosine_total_steps is not None and self.cosine_total_steps > 0:
+            for group, base_lr in zip(self.euclidean_optimizer.param_groups, self._base_group_lrs):
+                group["lr"] = base_lr * lr_mult
+            eff_lr_a = self.lr_a * lr_mult
+        else:
+            eff_lr_a = self.lr_a
 
         num_b_updated = sum(1 for p in self.b_params if p.grad is not None)
         num_extra_updated = sum(1 for p in self.extra_params if p.grad is not None)
@@ -1169,7 +1252,7 @@ class StiefelLoRAStepManager:
                 defect = (A_f @ A_f.t()) - eye
                 landing = self.landing_lambda * (defect @ A_f)
 
-                A_cand = A_f - self.lr_a * grad_riem - landing
+                A_cand = A_f - eff_lr_a * grad_riem - landing
                 A_retracted = retract_row_stiefel(A_cand)
                 A_param.data.copy_(A_retracted.to(device=A_param.device, dtype=A_param.dtype))
                 num_a_updated += 1
@@ -1181,6 +1264,9 @@ class StiefelLoRAStepManager:
         return {
             "step": float(self.step_count),
             "grad_norm": grad_norm,
+            "lr_multiplier": float(lr_mult),
+            "eff_lr": float(self.euclidean_optimizer.param_groups[0]["lr"]),
+            "eff_lr_a": float(eff_lr_a),
             "max_stiefel_error": max_err,
             "mean_stiefel_error": mean_err,
             "num_a_updated": float(num_a_updated),
@@ -1285,6 +1371,9 @@ class VerifierGatedAutoTuner:
         weight_decay: float = 0.0,
         landing_lambda: float = 1.0 / 3.0,
         max_grad_norm: float = 1.0,
+        per_layer_max_grad_norm: Optional[float] = None,
+        cosine_total_steps: Optional[int] = None,
+        min_lr_ratio: float = 0.1,
         held_out_game_ids: Optional[Sequence[str]] = None,
         forbidden_source_tags: Optional[Sequence[str]] = None,
         strict_leakage_raise: bool = False,
@@ -1300,6 +1389,9 @@ class VerifierGatedAutoTuner:
                 weight_decay=weight_decay,
                 landing_lambda=landing_lambda,
                 max_grad_norm=max_grad_norm,
+                per_layer_max_grad_norm=per_layer_max_grad_norm,
+                cosine_total_steps=cosine_total_steps,
+                min_lr_ratio=min_lr_ratio,
             )
         )
         self.held_out_game_ids: set = {str(g).strip().lower() for g in (held_out_game_ids or [])}
@@ -1921,6 +2013,216 @@ class VerifierGatedAutoTuner:
         self.history.append(receipt)
         return receipt
 
+    @torch.no_grad()
+    def collect_on_policy_candidates(
+        self,
+        episodes: Sequence[Any],
+        tokenizer: Any,
+        *,
+        encode_prompt_fn: Callable[[Any, Any], Sequence[int]],
+        num_samples: int = 2,
+        temperature: float = 0.6,
+        top_p: float = 0.9,
+        max_new_tokens: int = 64,
+        pad_token_id: Optional[int] = None,
+        min_retrodiction_acc: float = 1.0,
+        strict_retrodiction: bool = True,
+    ) -> Tuple[List[CandidateCompletion], Dict[str, Any]]:
+        """
+        Generates live on-policy `K`-sample rollouts via `model.generate(...)` for each
+        duck-typed episode (`.transitions`, `.source_tag`, `.split`, optional `.episode_id`),
+        decodes & deduplicates per episode, wraps them into `CandidateCompletion` objects,
+        and scores them via strict retrodiction to produce on-policy self-play telemetry.
+
+        Safely saves/restores `model.training` and gradient checkpointing state in `try/finally`.
+        """
+        k_samples = int(num_samples)
+        if k_samples <= 0:
+            raise ValueError(f"num_samples must be > 0, got {num_samples}.")
+        max_new = int(max_new_tokens)
+        if max_new <= 0:
+            raise ValueError(f"max_new_tokens must be > 0, got {max_new_tokens}.")
+        temp = float(temperature)
+        if temp < 0.0:
+            raise ValueError(f"temperature must be >= 0.0, got {temperature}.")
+
+        episode_list = list(episodes)
+        if not episode_list:
+            return [], {
+                "num_episodes": 0,
+                "num_rollouts": 0,
+                "num_unique_rollouts": 0,
+                "num_on_policy_verified": 0,
+                "num_on_policy_rejected": 0,
+                "on_policy_verify_rate": 0.0,
+            }
+
+        eff_pad_id = pad_token_id
+        cfg = getattr(self.model, "config", None)
+        text_cfg = getattr(cfg, "text_config", None) if cfg is not None else None
+        gen_cfg = getattr(self.model, "generation_config", None)
+        for src_obj in (tokenizer, gen_cfg, cfg, text_cfg):
+            if eff_pad_id is not None:
+                break
+            if src_obj is not None:
+                eff_pad_id = getattr(src_obj, "pad_token_id", None)
+        for src_obj in (tokenizer, gen_cfg, cfg, text_cfg):
+            if eff_pad_id is not None:
+                break
+            if src_obj is not None:
+                eff_pad_id = getattr(src_obj, "eos_token_id", None)
+        if isinstance(eff_pad_id, (list, tuple)):
+            eff_pad_id = eff_pad_id[0] if eff_pad_id else None
+        eff_pad_id_int: Optional[int] = int(eff_pad_id) if eff_pad_id is not None else None
+
+        eos_ids: set = set()
+        for src_obj in (tokenizer, gen_cfg, cfg, text_cfg):
+            if src_obj is None:
+                continue
+            raw_eos = getattr(src_obj, "eos_token_id", None)
+            if isinstance(raw_eos, (list, tuple, set)):
+                for item in raw_eos:
+                    if item is not None:
+                        eos_ids.add(int(item))
+            elif raw_eos is not None:
+                eos_ids.add(int(raw_eos))
+
+        was_training = bool(self.model.training)
+        gc_was_enabled = bool(getattr(self.model, "is_gradient_checkpointing", False))
+        if not gc_was_enabled:
+            for sub in (
+                self.model,
+                getattr(self.model, "model", None),
+                getattr(self.model, "language_model", None),
+            ):
+                if sub is not None and bool(getattr(sub, "gradient_checkpointing", False)):
+                    gc_was_enabled = True
+                    break
+
+        dev = _get_module_device(self.model)
+        candidates: List[CandidateCompletion] = []
+        num_rollouts = 0
+        num_unique_rollouts = 0
+
+        # Use sampling when temperature > 0.0; fall back cleanly to greedy decoding otherwise.
+        do_sample = temp > 0.0
+        eff_num_samples = k_samples if do_sample else 1
+
+        try:
+            if gc_was_enabled and callable(getattr(self.model, "gradient_checkpointing_disable", None)):
+                self.model.gradient_checkpointing_disable()
+            self.model.eval()
+
+            with adapters_enabled(self.model, True):
+                for ep in episode_list:
+                    prompt_seq = encode_prompt_fn(ep, tokenizer)
+                    prompt_ids_1d = _to_1d_long_tensor(prompt_seq, dev)
+                    prompt_len = int(prompt_ids_1d.numel())
+                    inp_t = prompt_ids_1d.unsqueeze(0)
+                    attn_t = torch.ones_like(inp_t, dtype=torch.long)
+
+                    gen_kwargs: Dict[str, Any] = {
+                        "input_ids": inp_t,
+                        "attention_mask": attn_t,
+                        "max_new_tokens": max_new,
+                        "do_sample": do_sample,
+                        "num_return_sequences": eff_num_samples,
+                        "use_cache": True,
+                    }
+                    if do_sample:
+                        gen_kwargs["temperature"] = temp
+                        gen_kwargs["top_p"] = float(top_p)
+                    else:
+                        gen_kwargs["temperature"] = None
+                        gen_kwargs["top_p"] = None
+                    if eff_pad_id_int is not None:
+                        gen_kwargs["pad_token_id"] = eff_pad_id_int
+
+                    out_ids = self.model.generate(**gen_kwargs)
+                    if hasattr(out_ids, "sequences"):
+                        out_ids = out_ids.sequences
+                    if isinstance(out_ids, torch.Tensor) and out_ids.dim() == 1:
+                        out_ids = out_ids.unsqueeze(0)
+
+                    seen_texts: set = set()
+                    ep_transitions = getattr(ep, "transitions", ())
+                    ep_source_tag = str(getattr(ep, "source_tag", "synthetic"))
+                    ep_split = str(getattr(ep, "split", "train"))
+                    ep_game_id = getattr(ep, "game_id", None)
+                    prompt_cpu = prompt_ids_1d.detach().cpu()
+
+                    for row_idx in range(int(out_ids.shape[0])):
+                        num_rollouts += 1
+                        raw_gen = [
+                            int(tok)
+                            for tok in out_ids[row_idx, prompt_len:].detach().cpu().tolist()
+                        ]
+                        # Strip trailing pad tokens first
+                        if eff_pad_id_int is not None:
+                            while raw_gen and raw_gen[-1] == eff_pad_id_int:
+                                raw_gen.pop()
+                        # Truncate at first EOS token (and strip any trailing EOS/pad)
+                        if eos_ids:
+                            for cut_idx, tok in enumerate(raw_gen):
+                                if tok in eos_ids:
+                                    raw_gen = raw_gen[:cut_idx]
+                                    break
+                        if eff_pad_id_int is not None:
+                            while raw_gen and raw_gen[-1] == eff_pad_id_int:
+                                raw_gen.pop()
+
+                        try:
+                            decoded = tokenizer.decode(raw_gen, skip_special_tokens=True)
+                        except TypeError:
+                            decoded = tokenizer.decode(raw_gen)
+                        completion_text = str(decoded).strip()
+
+                        if completion_text in seen_texts:
+                            continue
+                        seen_texts.add(completion_text)
+                        num_unique_rollouts += 1
+
+                        candidates.append(
+                            CandidateCompletion(
+                                prompt_ids=prompt_cpu,
+                                completion_ids=torch.tensor(raw_gen, dtype=torch.long),
+                                completion_text=completion_text,
+                                transitions=ep_transitions,
+                                vision_margin=0.5,
+                                source_tag=ep_source_tag,
+                                split=ep_split,
+                                game_id=ep_game_id,
+                            )
+                        )
+        finally:
+            if gc_was_enabled and callable(getattr(self.model, "gradient_checkpointing_enable", None)):
+                try:
+                    self.model.gradient_checkpointing_enable(
+                        gradient_checkpointing_kwargs={"use_reentrant": False}
+                    )
+                except TypeError:
+                    self.model.gradient_checkpointing_enable()
+            self.model.train(was_training)
+
+        scored = self.score_candidates(
+            candidates,
+            min_retrodiction_acc=min_retrodiction_acc,
+            strict_retrodiction=strict_retrodiction,
+        )
+        num_verified = sum(1 for sc in scored if sc.accepted)
+        num_rejected = len(scored) - num_verified
+        verify_rate = float(num_verified) / float(len(scored)) if scored else 0.0
+
+        telemetry: Dict[str, Any] = {
+            "num_episodes": len(episode_list),
+            "num_rollouts": num_rollouts,
+            "num_unique_rollouts": num_unique_rollouts,
+            "num_on_policy_verified": num_verified,
+            "num_on_policy_rejected": num_rejected,
+            "on_policy_verify_rate": verify_rate,
+        }
+        return candidates, telemetry
+
 
 # ============================================================================
 # 5. Automated Loop 2 — Sparse-Attention-Aware Co-Adaptation Tuner
@@ -1951,10 +2253,11 @@ def _discover_router_modules(model: nn.Module) -> List[nn.Module]:
     routers: List[nn.Module] = []
     seen_ids: set = set()
     for mod in model.modules():
-        router = getattr(mod, "router", None)
-        if isinstance(router, nn.Module) and id(router) not in seen_ids:
-            seen_ids.add(id(router))
-            routers.append(router)
+        for attr in ("router", "block_router", "topology_router"):
+            router = getattr(mod, attr, None)
+            if isinstance(router, nn.Module) and id(router) not in seen_ids:
+                seen_ids.add(id(router))
+                routers.append(router)
     return routers
 
 
@@ -1980,6 +2283,9 @@ class SparseCoAdaptationTuner:
         weight_decay: float = 0.0,
         landing_lambda: float = 1.0 / 3.0,
         max_grad_norm: float = 1.0,
+        per_layer_max_grad_norm: Optional[float] = None,
+        cosine_total_steps: Optional[int] = None,
+        min_lr_ratio: float = 0.1,
         joint_router: bool = False,
         distill_mode: Literal["logits", "hidden"] = "logits",
         temperature: float = 1.0,
@@ -2000,16 +2306,23 @@ class SparseCoAdaptationTuner:
         self.routers: List[nn.Module] = _discover_router_modules(model)
 
         router_params: List[nn.Parameter] = []
+        seen_param_ids: set = set()
         if self.joint_router:
             for router in self.routers:
                 for p in router.parameters():
-                    p.requires_grad_(True)
-                    router_params.append(p)
+                    if id(p) in seen_param_ids:
+                        continue
+                    if p.is_floating_point() or p.is_complex():
+                        p.requires_grad_(True)
+                        seen_param_ids.add(id(p))
+                        router_params.append(p)
         else:
             for router in self.routers:
                 for p in router.parameters():
                     if p.requires_grad:
                         p.requires_grad_(False)
+
+        self.router_params: List[nn.Parameter] = router_params
 
         self.step_manager = (
             step_manager
@@ -2021,17 +2334,27 @@ class SparseCoAdaptationTuner:
                 weight_decay=weight_decay,
                 landing_lambda=landing_lambda,
                 max_grad_norm=max_grad_norm,
-                extra_euclidean_params=router_params if self.joint_router else None,
+                per_layer_max_grad_norm=per_layer_max_grad_norm,
+                cosine_total_steps=cosine_total_steps,
+                min_lr_ratio=min_lr_ratio,
+                extra_euclidean_params=self.router_params if self.joint_router else None,
                 extra_lr=router_lr,
             )
         )
         self.history: List[SparseCoAdaptReceipt] = []
+
+    @property
+    def router_param_count(self) -> int:
+        """Number of discovered trainable router parameter tensors managed under `joint_router`."""
+        return len(self.router_params)
 
     def _compute_distill_loss(
         self,
         teacher_out: Any,
         student_out: Any,
         attention_mask: Optional[torch.Tensor] = None,
+        *,
+        chunk_tokens: int = 512,
     ) -> torch.Tensor:
         if self.distill_mode == "hidden":
             t_hid = _extract_last_hidden(teacher_out)
@@ -2047,25 +2370,52 @@ class SparseCoAdaptationTuner:
                 return (diff_sq * mask).sum() / mask.sum().clamp(min=1.0)
             return diff_sq.mean()
 
-        t_logits = _extract_logits(teacher_out).detach().float()
-        s_logits = _extract_logits(student_out).float()
-        T = self.temperature
-        log_p_t = F.log_softmax(t_logits / T, dim=-1)
-        p_t = log_p_t.exp()
-        log_p_s = F.log_softmax(s_logits / T, dim=-1)
-        kl_per_tok = (p_t * (log_p_t - log_p_s)).sum(dim=-1) * (T * T)
+        # Token-chunked forward-KL prevents 32 GiB float32 [1, S, 262144] OOM spikes at S=2048..4096
+        t_logits_raw = _extract_logits(teacher_out).detach()
+        s_logits_raw = _extract_logits(student_out)
+        T = float(self.temperature)
+        inv_T = 1.0 / T
+        scale_T2 = T * T
+        seq_len = int(s_logits_raw.shape[1]) if s_logits_raw.dim() >= 2 else 1
+        step_sz = max(1, int(chunk_tokens))
 
-        if attention_mask is not None and attention_mask.dim() == 2:
-            mask = attention_mask.to(device=kl_per_tok.device, dtype=torch.float32)
-            return (kl_per_tok * mask).sum() / mask.sum().clamp(min=1.0)
-        return kl_per_tok.mean()
+        if s_logits_raw.dim() < 3 or seq_len <= step_sz:
+            t_logits = t_logits_raw.float()
+            s_logits = s_logits_raw.float()
+            log_p_t = F.log_softmax(t_logits * inv_T, dim=-1)
+            log_p_s = F.log_softmax(s_logits * inv_T, dim=-1)
+            kl_per_tok = (log_p_t.exp() * (log_p_t - log_p_s)).sum(dim=-1) * scale_T2
+            if attention_mask is not None and attention_mask.dim() == 2:
+                mask = attention_mask.to(device=kl_per_tok.device, dtype=torch.float32)
+                return (kl_per_tok * mask).sum() / mask.sum().clamp(min=1.0)
+            return kl_per_tok.mean()
+
+        kl_sum = torch.zeros((), device=s_logits_raw.device, dtype=torch.float32)
+        tok_denom = 0.0
+        has_mask = attention_mask is not None and attention_mask.dim() == 2
+        for t0 in range(0, seq_len, step_sz):
+            t1 = min(seq_len, t0 + step_sz)
+            t_c = t_logits_raw[:, t0:t1, :].float()
+            s_c = s_logits_raw[:, t0:t1, :].float()
+            log_p_t = F.log_softmax(t_c * inv_T, dim=-1)
+            log_p_s = F.log_softmax(s_c * inv_T, dim=-1)
+            kl_c = (log_p_t.exp() * (log_p_t - log_p_s)).sum(dim=-1) * scale_T2
+            if has_mask:
+                m_c = attention_mask[:, t0:t1].to(device=kl_c.device, dtype=torch.float32)  # type: ignore[index]
+                kl_sum = kl_sum + (kl_c * m_c).sum()
+                tok_denom += float(m_c.sum().item())
+            else:
+                kl_sum = kl_sum + kl_c.sum()
+                tok_denom += float(kl_c.numel())
+            del t_c, s_c, log_p_t, log_p_s, kl_c
+        return kl_sum / max(tok_denom, 1.0)
 
     def _collect_router_aux_loss(self, device: torch.device) -> torch.Tensor:
         aux_terms: List[torch.Tensor] = []
         if not self.joint_router or self.router_aux_weight <= 0.0:
             return torch.zeros((), device=device, dtype=torch.float32)
         for mod in self.model.modules():
-            for attr in ("last_aux_loss", "aux_loss"):
+            for attr in ("last_aux_loss", "aux_loss", "current_penalty"):
                 val = getattr(mod, attr, None)
                 if isinstance(val, torch.Tensor) and val.requires_grad and torch.isfinite(val).all():
                     aux_terms.append(val.float().mean())
@@ -2149,6 +2499,10 @@ class SparseCoAdaptationTuner:
             aux_loss = self._collect_router_aux_loss(device=kl_loss.device)
             total_loss = kl_loss + self.router_aux_weight * aux_loss
             total_loss.backward()
+        kl_loss_val = float(kl_loss.detach().item())
+        aux_loss_val = float(aux_loss.detach().item())
+        total_loss_val = float(total_loss.detach().item())
+        del teacher_out, student_out, kl_loss, aux_loss, total_loss
 
         step_stats = self.step_manager.step()
         layer_grad_norms = dict(step_stats.get("layer_grad_norms", {}))
@@ -2181,9 +2535,116 @@ class SparseCoAdaptationTuner:
             sparse_req_depth=r_depth,
             distill_mode=self.distill_mode,
             joint_router=self.joint_router,
-            kl_loss=float(kl_loss.detach().item()),
-            aux_loss=float(aux_loss.detach().item()),
-            total_loss=float(total_loss.detach().item()),
+            kl_loss=kl_loss_val,
+            aux_loss=aux_loss_val,
+            total_loss=total_loss_val,
+            val_kl_before=val_kl_before,
+            val_kl_after=val_kl_after,
+            max_stiefel_error=self.step_manager.max_stiefel_error(),
+            grad_norm=float(step_stats["grad_norm"]),
+            reason=reason,
+            layer_grad_norms=layer_grad_norms,
+        )
+        self.history.append(receipt)
+        return receipt
+
+    def _distill_accum_step(
+        self,
+        micro_batches: Sequence[Tuple[torch.Tensor, Optional[torch.Tensor]]],
+        *,
+        sparse_req_depth: Optional[int] = None,
+        val_input_ids: Optional[torch.Tensor] = None,
+        val_attention_mask: Optional[torch.Tensor] = None,
+        max_val_regression: float = 1e-4,
+    ) -> SparseCoAdaptReceipt:
+        """
+        Runs one gradient-accumulated dense-teacher -> sparse-student distillation step across
+        `micro_batches`, calling `.backward()` immediately per micro-batch to keep peak VRAM
+        bounded on long-context (4096+ token) documents.
+        """
+        if not micro_batches:
+            raise ValueError("micro_batches must be non-empty.")
+
+        dev = _get_module_device(self.model)
+        r_depth = int(self.sparse_req_depth if sparse_req_depth is None else sparse_req_depth)
+        need_hidden = self.distill_mode == "hidden"
+
+        val_kl_before: Optional[float] = None
+        snapshot: Optional[Dict[str, Any]] = None
+        if val_input_ids is not None:
+            val_kl_before = self.evaluate_sparse_vs_dense_kl(
+                val_input_ids, attention_mask=val_attention_mask, sparse_req_depth=r_depth
+            )
+            snapshot = self.step_manager.snapshot_state()
+
+        self.step_manager.zero_grad(set_to_none=True)
+        accum_n = float(len(micro_batches))
+        kl_total_val = 0.0
+        aux_total_val = 0.0
+        total_loss_val = 0.0
+
+        for raw_ids, raw_mask in micro_batches:
+            ids = raw_ids.to(device=dev, dtype=torch.long)
+            if ids.dim() == 1:
+                ids = ids.unsqueeze(0)
+            mask = raw_mask.to(device=dev) if isinstance(raw_mask, torch.Tensor) else None
+
+            # 1. Dense teacher pass (zero extra model copy in VRAM!)
+            with torch.no_grad(), adapters_enabled(self.model, False), surgical_depth_override(self.model, 0):
+                teacher_out = _forward_model(
+                    self.model, ids, attention_mask=mask, output_hidden_states=need_hidden
+                )
+
+            # 2. Sparse student pass with Stiefel-LoRA adapters enabled + immediate backward
+            with adapters_enabled(self.model, True), surgical_depth_override(self.model, r_depth):
+                student_out = _forward_model(
+                    self.model, ids, attention_mask=mask, output_hidden_states=need_hidden
+                )
+                kl_loss = self._compute_distill_loss(teacher_out, student_out, attention_mask=mask)
+                aux_loss = self._collect_router_aux_loss(device=kl_loss.device)
+                micro_total = kl_loss + self.router_aux_weight * aux_loss
+                (micro_total / accum_n).backward()
+
+                kl_total_val += float(kl_loss.detach().item()) / accum_n
+                aux_total_val += float(aux_loss.detach().item()) / accum_n
+                total_loss_val += float(micro_total.detach().item()) / accum_n
+
+            del teacher_out, student_out, kl_loss, aux_loss, micro_total
+
+        step_stats = self.step_manager.step()
+        layer_grad_norms = dict(step_stats.get("layer_grad_norms", {}))
+
+        val_kl_after: Optional[float] = None
+        rolled_back = False
+        updated = True
+        reason = "ok"
+
+        if val_input_ids is not None and val_kl_before is not None and snapshot is not None:
+            val_kl_after = self.evaluate_sparse_vs_dense_kl(
+                val_input_ids, attention_mask=val_attention_mask, sparse_req_depth=r_depth
+            )
+            if (
+                math.isnan(val_kl_after)
+                or math.isinf(val_kl_after)
+                or val_kl_after > (val_kl_before + float(max_val_regression))
+            ):
+                self.step_manager.restore_state(snapshot)
+                rolled_back = True
+                updated = False
+                reason = (
+                    f"val_kl_regression_rollback({val_kl_after:.6f}>"
+                    f"{val_kl_before:.6f}+{float(max_val_regression):.6f})"
+                )
+
+        receipt = SparseCoAdaptReceipt(
+            updated=updated,
+            rolled_back=rolled_back,
+            sparse_req_depth=r_depth,
+            distill_mode=self.distill_mode,
+            joint_router=self.joint_router,
+            kl_loss=kl_total_val,
+            aux_loss=aux_total_val,
+            total_loss=total_loss_val,
             val_kl_before=val_kl_before,
             val_kl_after=val_kl_after,
             max_stiefel_error=self.step_manager.max_stiefel_error(),
@@ -2203,30 +2664,70 @@ class SparseCoAdaptationTuner:
         val_input_ids: Optional[torch.Tensor] = None,
         val_attention_mask: Optional[torch.Tensor] = None,
         max_val_regression: float = 1e-4,
+        grad_accum_steps: int = 1,
     ) -> List[SparseCoAdaptReceipt]:
-        """Runs a multi-step sparse co-adaptation distillation loop over `batches`."""
+        """
+        Runs a multi-step sparse co-adaptation distillation loop over `batches`.
+
+        When `grad_accum_steps > 1`, accumulates gradients across `grad_accum_steps`
+        micro-batches (calling `.backward()` per micro-batch) before each optimizer step,
+        enabling long-context (4096-token) distillation without OOM.
+        """
+        grad_accum = int(grad_accum_steps)
+        if grad_accum < 1:
+            raise ValueError(f"grad_accum_steps must be >= 1, got {grad_accum_steps}.")
+
         receipts: List[SparseCoAdaptReceipt] = []
         batch_list = list(batches)
         if not batch_list:
             return receipts
-        total = len(batch_list) if num_steps is None else int(num_steps)
-        for step_idx in range(total):
-            item = batch_list[step_idx % len(batch_list)]
+
+        def _unpack(item: Union[torch.Tensor, Mapping[str, torch.Tensor]]) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
             if isinstance(item, Mapping):
-                ids = item["input_ids"]
-                mask = item.get("attention_mask", None)
-            else:
-                ids = item
-                mask = None
-            receipt = self.distill_step(
-                ids,
-                attention_mask=mask,
-                sparse_req_depth=sparse_req_depth,
-                val_input_ids=val_input_ids,
-                val_attention_mask=val_attention_mask,
-                max_val_regression=max_val_regression,
-            )
-            receipts.append(receipt)
+                return item["input_ids"], item.get("attention_mask", None)
+            return item, None
+
+        if grad_accum == 1:
+            total = len(batch_list) if num_steps is None else int(num_steps)
+            for step_idx in range(total):
+                ids, mask = _unpack(batch_list[step_idx % len(batch_list)])
+                receipt = self.distill_step(
+                    ids,
+                    attention_mask=mask,
+                    sparse_req_depth=sparse_req_depth,
+                    val_input_ids=val_input_ids,
+                    val_attention_mask=val_attention_mask,
+                    max_val_regression=max_val_regression,
+                )
+                receipts.append(receipt)
+            return receipts
+
+        if num_steps is None:
+            for start in range(0, len(batch_list), grad_accum):
+                chunk = [_unpack(item) for item in batch_list[start : start + grad_accum]]
+                receipt = self._distill_accum_step(
+                    chunk,
+                    sparse_req_depth=sparse_req_depth,
+                    val_input_ids=val_input_ids,
+                    val_attention_mask=val_attention_mask,
+                    max_val_regression=max_val_regression,
+                )
+                receipts.append(receipt)
+        else:
+            total = int(num_steps)
+            for step_idx in range(total):
+                chunk = [
+                    _unpack(batch_list[(step_idx * grad_accum + k) % len(batch_list)])
+                    for k in range(grad_accum)
+                ]
+                receipt = self._distill_accum_step(
+                    chunk,
+                    sparse_req_depth=sparse_req_depth,
+                    val_input_ids=val_input_ids,
+                    val_attention_mask=val_attention_mask,
+                    max_val_regression=max_val_regression,
+                )
+                receipts.append(receipt)
         return receipts
 
 

@@ -722,10 +722,12 @@ class RotatedBitPlaneQ8LMHead(nn.Module):
         seed_k: Optional[int] = None,
         bound_mode: Optional[Literal["v2", "v1"]] = None,
         apply_softcap: bool = True,
+        collect_stats: bool = True,
     ) -> Tuple[torch.Tensor, torch.Tensor, BitPlaneStats]:
         """
         Computes 100% exact first-index greedy argmax over the rotated Q8_0 vocabulary,
         restoring exact ``<mu, x>`` and optional rank-``r`` PCA terms prior to ``softcap``.
+        Uses zero-loop batched Stage-2 GPU kernels and exact GPU first-index tie-breaking.
         """
         if x.shape[-1] != self.hidden_size:
             raise ValueError(f"Expected last dim {self.hidden_size}, got {x.shape[-1]}")
@@ -733,6 +735,7 @@ class RotatedBitPlaneQ8LMHead(nn.Module):
         orig_shape = x.shape[:-1]
         x_2d = x.reshape(-1, self.hidden_size).to(device=self.head.d.device, dtype=torch.float32)
         B = x_2d.shape[0]
+        dev = x_2d.device
         x_rot = self.transform_input(x_2d)
         mean_shift = self._compute_mean_shift(x_2d)
 
@@ -743,6 +746,7 @@ class RotatedBitPlaneQ8LMHead(nn.Module):
                 seed_k=seed_k,
                 bound_mode=bound_mode,
                 apply_softcap=False,
+                collect_stats=collect_stats,
             )
             best_logits = best_logits + mean_shift
             if apply_softcap:
@@ -750,14 +754,28 @@ class RotatedBitPlaneQ8LMHead(nn.Module):
             stats = self._annotate_stats(stats)
             return token_ids.reshape(orig_shape), best_logits.reshape(orig_shape), stats
 
-        # General path with exact float32 PCA split (uses batched Tensor-Core Stage-1 when B >= 16 on CUDA)
+        # General path with exact float32 PCA split (zero Python loops, batched GPU Stage-2!)
         eff_seed_k = min(self.vocab_size, max(1, int(self.head.seed_k if seed_k is None else seed_k)))
         eff_mode = self.head.bound_mode if bound_mode is None else bound_mode
+        pca_bytes = int(self.pca_coeffs.numel() * self.pca_coeffs.element_size()) if self.pca_coeffs is not None else 0
 
-        token_ids = torch.empty((B,), dtype=torch.long, device=x_2d.device)
-        best_logits = torch.empty((B,), dtype=torch.float32, device=x_2d.device)
-        survivors_per_token: List[int] = []
-        stage2_rows_per_token: List[int] = []
+        if B == 0:
+            stats = self.head._build_stats(
+                batch_size=0,
+                survivors_per_token=[],
+                stage2_rows_per_token=[],
+                stage1_ms=0.0,
+                stage2_ms=0.0,
+                used_triton=False,
+                bound_mode=eff_mode,
+                use_tensorcore_stage1=False,
+            )
+            stats = self._annotate_stats(stats, extra_stage1_bytes=pca_bytes)
+            return (
+                torch.empty(orig_shape, dtype=torch.long, device=dev),
+                torch.empty(orig_shape, dtype=torch.float32, device=dev),
+                stats,
+            )
 
         t0 = time.perf_counter()
         s_hi_2d, err_2d, used_tri, used_tc = self.head._stage1_screen_batch_impl(
@@ -770,7 +788,7 @@ class RotatedBitPlaneQ8LMHead(nn.Module):
         ub_2d = s_hi_tot_2d + err_2d + margin_2d
         if eff_seed_k >= self.vocab_size:
             seed_idx_2d = (
-                torch.arange(self.vocab_size, device=x_2d.device, dtype=torch.long)
+                torch.arange(self.vocab_size, device=dev, dtype=torch.long)
                 .unsqueeze(0)
                 .expand(B, self.vocab_size)
             )
@@ -783,43 +801,120 @@ class RotatedBitPlaneQ8LMHead(nn.Module):
 
         t2 = time.perf_counter()
         x_blk_3d = x_rot.reshape(B, self.head.n_blocks, Q8_BLOCK_SIZE)
-        for b in range(B):
-            xb_blk = x_blk_3d[b]
-            s_pca = s_pca_2d[b]
-            ub = ub_2d[b]
-            seed_idx = seed_idx_2d[b]
 
-            seed_exact = self.head._stage2_exact_rows_1d(xb_blk, seed_idx) + s_pca[seed_idx]
+        if B == 1:
+            seed_idx = seed_idx_2d[0]
+            s_pca_1d = s_pca_2d[0]
+            seed_exact = self.head._stage2_exact_rows_1d(x_blk_3d[0], seed_idx) + s_pca_1d[seed_idx]
             best_exact = seed_exact.max()
+            surv_mask_1d = ~(ub_2d[0] < best_exact)
+            r_idx = torch.nonzero(surv_mask_1d, as_tuple=False).squeeze(-1)
+            if r_idx.numel() == 0:
+                r_idx = seed_idx.sort().values
+            surv_exact = self.head._stage2_exact_rows_1d(x_blk_3d[0], r_idx) + s_pca_1d[r_idx]
+            best_local = torch.argmax(surv_exact)
+            token_ids = r_idx[best_local].unsqueeze(0)
+            best_logits = (surv_exact[best_local] + mean_shift[0]).unsqueeze(0)
+            b_idx = torch.zeros_like(r_idx)
+            surv_mask = surv_mask_1d.unsqueeze(0)
+        else:
+            seed_b_idx = (
+                torch.arange(B, device=dev, dtype=torch.int32)
+                .unsqueeze(1)
+                .expand(B, eff_seed_k)
+                .reshape(-1)
+            )
+            seed_r_idx = seed_idx_2d.to(torch.int32).reshape(-1)
+            seed_exact_2d = (
+                self.head._stage2_exact_pairs_batch(x_blk_3d, seed_b_idx, seed_r_idx).reshape(B, eff_seed_k)
+                + s_pca_2d.gather(1, seed_idx_2d)
+            )
+            best_exact = seed_exact_2d.max(dim=-1).values
 
-            pruned_mask = ub < best_exact
-            surv_idx = torch.nonzero(~pruned_mask, as_tuple=False).squeeze(-1)
-            if surv_idx.numel() == 0:
-                surv_idx = seed_idx.sort().values
+            surv_mask = ~(ub_2d < best_exact.unsqueeze(1))
+            empty_b = ~surv_mask.any(dim=1)
+            surv_mask.scatter_(
+                1,
+                seed_idx_2d,
+                surv_mask.gather(1, seed_idx_2d) | empty_b.unsqueeze(1),
+            )
+            nz = torch.nonzero(surv_mask, as_tuple=False)
+            b_idx = nz[:, 0]
+            r_idx = nz[:, 1]
 
-            surv_exact = self.head._stage2_exact_rows_1d(xb_blk, surv_idx) + s_pca[surv_idx]
-            best_local = int(torch.argmax(surv_exact).item())
-            token_ids[b] = surv_idx[best_local]
-            best_logits[b] = surv_exact[best_local] + mean_shift[b]
-            survivors_per_token.append(int(surv_idx.numel()))
-            stage2_rows_per_token.append(int(torch.unique(torch.cat([seed_idx, surv_idx])).numel()))
+            surv_exact = (
+                self.head._stage2_exact_pairs_batch(x_blk_3d, b_idx, r_idx)
+                + s_pca_2d[b_idx, r_idx]
+            )
+            max_per_b = torch.full((B,), -float("inf"), device=dev, dtype=torch.float32)
+            max_per_b.scatter_reduce_(0, b_idx, surv_exact, reduce="amax", include_self=True)
+            is_max = surv_exact == max_per_b[b_idx]
+            cand_r = torch.where(is_max, r_idx, torch.full_like(r_idx, self.vocab_size))
+            best_r = torch.full((B,), self.vocab_size, device=dev, dtype=torch.long)
+            best_r.scatter_reduce_(0, b_idx, cand_r, reduce="amin", include_self=True)
+
+            valid_best = best_r < self.vocab_size
+            fallback_r = seed_idx_2d.amin(dim=1)
+            token_ids = torch.where(valid_best, best_r, fallback_r)
+            best_logits = torch.where(
+                valid_best, max_per_b + mean_shift, torch.full_like(max_per_b, float("nan"))
+            )
         t3 = time.perf_counter()
         stage2_ms = (t3 - t2) * 1000.0
 
         if apply_softcap:
             best_logits = apply_logit_softcap(best_logits, self.softcap)
 
-        pca_bytes = int(self.pca_coeffs.numel() * self.pca_coeffs.element_size()) if self.pca_coeffs is not None else 0
-        stats = self.head._build_stats(
-            batch_size=B,
-            survivors_per_token=survivors_per_token,
-            stage2_rows_per_token=stage2_rows_per_token,
-            stage1_ms=stage1_ms,
-            stage2_ms=stage2_ms,
-            used_triton=used_tri,
-            bound_mode=eff_mode,
-            use_tensorcore_stage1=used_tc,
-        )
+        if collect_stats:
+            surv_counts = torch.bincount(b_idx, minlength=B)
+            seed_not_in_surv = (~surv_mask.gather(1, seed_idx_2d)).sum(dim=1)
+            stage2_counts = surv_counts + seed_not_in_surv
+            counts_pair = torch.stack([surv_counts, stage2_counts], dim=0).tolist()
+            stats = self.head._build_stats(
+                batch_size=B,
+                survivors_per_token=counts_pair[0],
+                stage2_rows_per_token=counts_pair[1],
+                stage1_ms=stage1_ms,
+                stage2_ms=stage2_ms,
+                used_triton=used_tri,
+                bound_mode=eff_mode,
+                use_tensorcore_stage1=used_tc,
+            )
+        else:
+            total_surv = int(r_idx.numel())
+            avg_surv = float(total_surv) / max(1, B)
+            prune_rate = 1.0 - (float(total_surv) / float(max(1, B * self.vocab_size)))
+            s1_bytes = self.head.stage1_nbytes
+            row_q8_bytes = self.hidden_size + 2 * self.head.n_blocks
+            s2_bytes_avg = avg_surv * float(row_q8_bytes)
+            dram_ratio = float(self.head.full_q8_total_nbytes) / max(1.0, float(s1_bytes) + s2_bytes_avg)
+            stats = BitPlaneStats(
+                vocab_size=self.vocab_size,
+                hidden_size=self.hidden_size,
+                batch_size=B,
+                survivors=int(round(avg_surv)),
+                total_survivors=total_surv,
+                survivors_per_token=[],
+                prune_rate=float(prune_rate),
+                stage1_ms=float(stage1_ms),
+                stage2_ms=float(stage2_ms),
+                total_ms=float(stage1_ms + stage2_ms),
+                dram_reduction_ratio=float(dram_ratio),
+                q_hi_bytes=self.head.q_hi_nbytes,
+                full_q8_weight_bytes=self.head.full_q8_weight_nbytes,
+                full_q8_total_bytes=self.head.full_q8_total_nbytes,
+                stage1_bytes_per_token=s1_bytes,
+                stage2_bytes_avg_per_token=s2_bytes_avg,
+                bound_mode=eff_mode,
+                used_triton=used_tri,
+                softcap=self.softcap,
+                extra={
+                    "stage2_eval_rows_per_token": [],
+                    "use_tensorcore_stage1": bool(used_tc),
+                    "hi_bits": int(self.head.hi_bits),
+                    "collect_stats": False,
+                },
+            )
         stats = self._annotate_stats(stats, extra_stage1_bytes=pca_bytes)
         return token_ids.reshape(orig_shape), best_logits.reshape(orig_shape), stats
 

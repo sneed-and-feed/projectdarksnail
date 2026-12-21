@@ -64,14 +64,14 @@ MECHANIC_FAMILIES: Tuple[str, ...] = (
 VAL_SEED_OFFSET: int = 1_000_003
 
 DSL_SYSTEM_PROMPT: str = (
-    "You are a symbolic verifier for a 64x64 16-color grid POMDP. "
-    "From the state briefing and observed transitions below, synthesize verifiable symbolic rules "
-    "using ONLY these exact predicate schemas:\n"
+    "64x64 16-color grid POMDP symbolic verifier. "
+    "Emit verifiable rules using ONLY these schemas:\n"
     "- @fluent(color=C, op=conserved|delta_pos|delta_neg, action=A)\n"
     "- @latch_guard(action=A, require_color=C1, op=gt|eq, value=0, target_color=C2, effect=delta_pos|delta_neg|change|noop)\n"
     "- @subgoal(x=X, y=Y, color=C, weight=1.0)\n"
     "- @spatial_focus(y0=Y0, x0=X0, y1=Y1, x1=X1, weight=2.0)\n"
-    "Output ONLY 1-2 verified `@...` rules separated by spaces. Do not explain or output prose."
+    "Use integer IDs like color=4, action=1 (no c/A prefix); use A6(x,y) for click actions in @latch_guard. "
+    "Output ONLY 1-2 verified `@...` rules separated by spaces. No prose."
 )
 
 _ALLOWED_SPLITS: Tuple[str, str] = ("train", "val")
@@ -977,6 +977,7 @@ class SyntheticGridPOMDPCurriculum:
         n_episodes: int,
         *,
         families: Optional[Sequence[str]] = None,
+        family_weights: Optional[Mapping[str, float]] = None,
         render_blueprints: Optional[bool] = None,
     ) -> List[SyntheticCurriculumEpisode]:
         selected = tuple(MECHANIC_FAMILIES if families is None else families)
@@ -990,9 +991,29 @@ class SyntheticGridPOMDPCurriculum:
         n = int(n_episodes)
         if n < 0:
             raise ValueError(f"n_episodes must be >= 0, got {n}.")
-        episodes: List[SyntheticCurriculumEpisode] = []
-        for idx in range(n):
-            fam = selected[idx % len(selected)]
+        if n == 0:
+            return []
+
+        if family_weights is None:
+            episodes: List[SyntheticCurriculumEpisode] = []
+            for idx in range(n):
+                fam = selected[idx % len(selected)]
+                episodes.append(
+                    self.generate_episode(
+                        fam,
+                        episode_idx=idx,
+                        render_blueprint=render_blueprints,
+                    )
+                )
+            return episodes
+
+        family_schedule = _build_weighted_family_schedule(
+            n_episodes=n,
+            selected_families=selected,
+            family_weights=family_weights,
+        )
+        episodes = []
+        for idx, fam in enumerate(family_schedule):
             episodes.append(
                 self.generate_episode(
                     fam,
@@ -1001,6 +1022,76 @@ class SyntheticGridPOMDPCurriculum:
                 )
             )
         return episodes
+
+
+def _build_weighted_family_schedule(
+    *,
+    n_episodes: int,
+    selected_families: Sequence[str],
+    family_weights: Mapping[str, float],
+) -> List[str]:
+    """
+    Computes a deterministic, smoothly interleaved family schedule of length `n_episodes`
+    proportional to `family_weights` (defaulting unlisted selected families to weight `1.0`).
+
+    Guarantees every selected family receives `>= 1` episode whenever
+    `n_episodes >= len(selected_families)`.
+    """
+    n = int(n_episodes)
+    selected = tuple(selected_families)
+    if n <= 0:
+        return []
+
+    for fam_key, raw_w in family_weights.items():
+        if fam_key not in MECHANIC_FAMILIES:
+            raise ValueError(
+                f"Unknown mechanic_family '{fam_key}' in family_weights. Expected one of {MECHANIC_FAMILIES}."
+            )
+        w = float(raw_w)
+        if not math.isfinite(w) or w <= 0.0:
+            raise ValueError(
+                f"family_weights['{fam_key}'] must be finite and > 0.0, got {raw_w!r}."
+            )
+
+    weights = [float(family_weights.get(fam, 1.0)) for fam in selected]
+    total_w = sum(weights)
+    exact_quotas = [n * (w / total_w) for w in weights]
+    counts = [int(math.floor(q)) for q in exact_quotas]
+    remainder = n - sum(counts)
+
+    # Largest-remainder (Hamilton) allocation for exact proportionality
+    if remainder > 0:
+        order = sorted(
+            range(len(selected)),
+            key=lambda i: (exact_quotas[i] - counts[i], weights[i], -i),
+            reverse=True,
+        )
+        for i in order[:remainder]:
+            counts[i] += 1
+
+    # Guarantee every selected family gets >= 1 episode when n >= len(selected)
+    if n >= len(selected):
+        for i in range(len(selected)):
+            if counts[i] == 0:
+                donor = max(
+                    (j for j in range(len(selected)) if counts[j] > 1),
+                    key=lambda j: (counts[j] - exact_quotas[j], counts[j], -j),
+                )
+                counts[donor] -= 1
+                counts[i] += 1
+
+    # Smoothly interleave across the batch using deficit scheduling so mini-batches
+    # maintain the target weighted family mix while assigning unique sequential indices.
+    emitted = [0] * len(selected)
+    schedule: List[str] = []
+    for step in range(n):
+        best_i = max(
+            (i for i in range(len(selected)) if emitted[i] < counts[i]),
+            key=lambda i: ((counts[i] * float(step + 1) / float(n)) - float(emitted[i]), weights[i], -i),
+        )
+        schedule.append(selected[best_i])
+        emitted[best_i] += 1
+    return schedule
 
 
 # ============================================================================
@@ -1015,10 +1106,18 @@ def build_verifier_gated_curriculum_split(
     seed: int = 20260404,
     render_blueprints: bool = True,
     families: Optional[Sequence[str]] = None,
+    family_weights: Optional[Mapping[str, float]] = None,
 ) -> Dict[str, List[SyntheticCurriculumEpisode]]:
     """
     Constructs strictly disjoint `"train"` (`seed`) and `"val"` (`seed + 1_000_003`) synthetic
-    64x64 16-color POMDP curriculum splits balanced evenly across all requested mechanic families.
+    64x64 16-color POMDP curriculum splits.
+
+    - When `family_weights is None` (default): both `"train"` and `"val"` are uniformly balanced
+      across `families` (bit-identical determinism).
+    - When `family_weights` is provided (e.g. `{"latch_guard": 2.0, "spatial_focus_hud": 1.5}`):
+      `"train"` distributes `n_train` episodes proportionally to `family_weights` (guaranteeing
+      `>= 1` episode per family when `n_train >= len(families)`), while `"val"` remains strictly
+      uniformly balanced across all requested families.
 
     Every positive DSL completion is pre-verified via `parse_dsl_hypotheses` +
     `verify_hypothesis_retrodiction(..., strict_retrodiction=True)` (`ok=True, acc==1.0`).
@@ -1033,8 +1132,18 @@ def build_verifier_gated_curriculum_split(
         split="val",
         render_blueprints=render_blueprints,
     )
-    train_episodes = train_gen.generate_batch(n_train, families=families, render_blueprints=render_blueprints)
-    val_episodes = val_gen.generate_batch(n_val, families=families, render_blueprints=render_blueprints)
+    train_episodes = train_gen.generate_batch(
+        n_train,
+        families=families,
+        family_weights=family_weights,
+        render_blueprints=render_blueprints,
+    )
+    val_episodes = val_gen.generate_batch(
+        n_val,
+        families=families,
+        family_weights=None,
+        render_blueprints=render_blueprints,
+    )
 
     return {
         "train": train_episodes,
@@ -1281,6 +1390,83 @@ def episodes_to_candidates(
     return candidates
 
 
+def _prompt_ids_to_tuple(prompt_ids: Union[torch.Tensor, Sequence[int]]) -> Tuple[int, ...]:
+    if isinstance(prompt_ids, torch.Tensor):
+        return tuple(int(x) for x in prompt_ids.detach().reshape(-1).tolist())
+    return tuple(int(x) for x in prompt_ids)
+
+
+def _has_forbidden_leakage(cand: CandidateCompletion) -> bool:
+    """Returns True if `cand` carries a held-out/eval split token or non-None `game_id`."""
+    if cand.game_id is not None:
+        return True
+    for raw_val in (cand.source_tag, cand.split):
+        norm = str(raw_val or "").strip().lower()
+        if not norm:
+            continue
+        tokens = set(re.split(r"[^a-z0-9]+", norm))
+        if norm in _FORBIDDEN_TOKENS_SET or (tokens & _FORBIDDEN_TOKENS_SET):
+            return True
+        if "held_out" in norm or "held-out" in norm or "heldout" in norm:
+            return True
+    return False
+
+
+def merge_on_policy_and_offline_candidates(
+    on_policy_candidates: Sequence[CandidateCompletion],
+    offline_candidates: Sequence[CandidateCompletion],
+    *,
+    max_total_negatives: int = 24,
+    min_offline_negatives: int = 0,
+) -> List[CandidateCompletion]:
+    """
+    Merges on-policy rollout candidates with offline curriculum candidates for Loop B tuning.
+
+    - Strictly enforces zero-leakage (excludes any candidate with a non-None `game_id` or
+      forbidden split/source_tag token).
+    - Deduplicates exact `(prompt_ids_tuple, completion_text.strip())` pairs.
+    - Places ALL unique `on_policy_candidates` FIRST so verified on-policy winners and real
+      on-policy model failures are prioritized by `VerifierGatedAutoTuner.tune_step(...)`,
+      followed by unique `offline_candidates` (ensuring verified positives for every episode
+      and optionally reserving `min_offline_negatives` slots within `max_total_negatives`
+      for curated hard negatives so on-policy failures never crowd them out).
+    """
+    neg_cap = int(max_total_negatives)
+    if neg_cap < 0:
+        raise ValueError(f"max_total_negatives must be >= 0, got {max_total_negatives}.")
+    offline_reserve = max(0, min(int(min_offline_negatives), neg_cap))
+    on_policy_neg_cap = neg_cap - offline_reserve
+
+    merged: List[CandidateCompletion] = []
+    seen: set = set()
+    neg_count = 0
+
+    for is_on_policy, source_seq in ((True, on_policy_candidates), (False, offline_candidates)):
+        eff_cap = on_policy_neg_cap if is_on_policy else neg_cap
+        for cand in source_seq:
+            if _has_forbidden_leakage(cand):
+                continue
+            key = (_prompt_ids_to_tuple(cand.prompt_ids), str(cand.completion_text or "").strip())
+            if key in seen:
+                continue
+            seen.add(key)
+
+            clean_pass, verified, rejected, _ = _verify_completion_strict(
+                str(cand.completion_text or ""),
+                cand.transitions,
+                strict_retrodiction=True,
+            )
+            is_verified_positive = bool(clean_pass and verified and not rejected)
+            if is_verified_positive:
+                merged.append(cand)
+            else:
+                if neg_count < eff_cap:
+                    merged.append(cand)
+                    neg_count += 1
+
+    return merged
+
+
 def build_balanced_val_batches(
     val_episodes: Sequence[SyntheticCurriculumEpisode],
     tokenizer: Any,
@@ -1525,6 +1711,7 @@ __all__ = [
     "format_episode_prompt",
     "encode_episode_prompt_ids",
     "episodes_to_candidates",
+    "merge_on_policy_and_offline_candidates",
     "build_balanced_val_batches",
     "evaluate_dsl_completions_on_episodes",
 ]
