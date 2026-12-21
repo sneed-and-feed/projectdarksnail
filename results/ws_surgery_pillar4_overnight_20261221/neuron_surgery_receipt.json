@@ -1,0 +1,48 @@
+{
+  "skipped": false,
+  "total_layers": 60,
+  "global_layers": 10,
+  "k_eq_v_layers": 10,
+  "surgery_layers": [
+    29,
+    35,
+    41
+  ],
+  "n_pos_train": 24,
+  "n_neg_train": 15,
+  "wagner_layer": 29,
+  "wagner_fit_stats": {
+    "train_loss": 0.32937929034233093,
+    "train_accuracy": 0.8717948794364929,
+    "train_auroc": 1.0,
+    "calibrated_threshold": 0.0004329498915467412,
+    "train_false_abstention_rate": 0.0,
+    "train_abstention_recall": 0.6666666666666666,
+    "train_abstention_f1": 0.8
+  },
+  "plan_summary": {
+    "name": "gemma4_qasper_train_contrastive_surgery",
+    "model_id": "google/gemma-4-31B-it",
+    "num_edits": 7,
+    "layers": [
+      29,
+      35,
+      41
+    ],
+    "kinds": {
+      "mlp_column_dampen": 3,
+      "q_nope_subspace_steer": 3,
+      "residual_subspace_project": 1
+    }
+  },
+  "patch_safetensors_bytes": 25248,
+  "num_modified_elements": 88338432,
+  "backup_bytes": 176676864,
+  "patched_logit_max_delta": 0.625,
+  "revert_logit_max_err": 0.0,
+  "prope_nope_energy_fraction": {
+    "29": 0.938158,
+    "35": 0.924096,
+    "41": 0.971623
+  }
+}
