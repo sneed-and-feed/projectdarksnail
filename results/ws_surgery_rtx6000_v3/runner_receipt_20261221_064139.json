@@ -1,0 +1,20 @@
+{
+  "timestamp_utc": "20261221_064139",
+  "repo_root": "/workspace/darksnail",
+  "input_notebook": "/workspace/darksnail/notebooks/darksnail_weight_space_surgery_colab.ipynb",
+  "cell_count": 13,
+  "executed_notebook": "/tmp/darksnail_run/darksnail_weight_space_surgery_colab_executed_20261221_064139.ipynb",
+  "output_dir": "/tmp/darksnail_run",
+  "model_source": "local_dir:/mnt/models/gemma-4-31B-it",
+  "gcs_upload": "gs://darksnail-gpu-gen-lang-client-0071781906/darksnail-runs/ws-surgery-v3",
+  "kernel": "python3",
+  "timeout_sec": -1,
+  "parameters": {},
+  "dry_run": false,
+  "status": "success",
+  "engine": "papermill",
+  "elapsed_sec": 2291.0,
+  "html_exported": true,
+  "html_path": "/tmp/darksnail_run/darksnail_weight_space_surgery_colab_executed_20261221_064139.html",
+  "error": null
+}

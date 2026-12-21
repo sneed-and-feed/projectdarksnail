@@ -2,8 +2,8 @@
 
 [![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.23497692.svg)](https://doi.org/10.5281/zenodo.23497692)
 [![CI](https://github.com/sneed-and-feed/projectdarksnail/actions/workflows/ci.yml/badge.svg)](https://github.com/sneed-and-feed/projectdarksnail/actions/workflows/ci.yml)
-[![Lean 4 Verified](https://img.shields.io/badge/Lean_4-136_Theorems_(0_Sorry)-brightgreen)](#lean-4-formal-verification)
-[![Pytest](https://img.shields.io/badge/tests-267%20passed-brightgreen)](#unit-test-suite)
+[![Lean 4 Verified](https://img.shields.io/badge/Lean_4-171_Theorems_(0_Sorry)-brightgreen)](#lean-4-formal-verification)
+[![Pytest](https://img.shields.io/badge/tests-391%20passed-brightgreen)](#unit-test-suite)
 [![ARC-AGI-1](https://img.shields.io/badge/ARC--AGI--1_Eval-38.00_%2F_400_(9.50%25)-blue)](#empirical-evaluation-on-arc-agi-1-n--400)
 [![ARC-AGI-3 Interactive](https://img.shields.io/badge/ARC--AGI--3_25_Games-69%20%2F%20183%20Levels%20(37.70%25)%20%7C%205%20Wins%20%7C%2022.74%25%20RHAE-purple)](#embodied-interactive-evaluation-on-arc-agi-3-25-games-183-levels)
 [![Gemma 4 31B Sparse](https://img.shields.io/badge/Gemma--4--31B_r%3D5-100%25_NIAH_%7C_4.50x_Less_PCIe_%7C_32K_Fable_PASS-orange)](#long-context-sparse-attention-qasper--banal-niah)
@@ -12,8 +12,8 @@
 **Project DarkSnail (`v0.3.0`)** unifies the surgical ultrametric attention topology of [`sparse-ai` (`Llama Surgery`)](https://github.com/sneed-and-feed/sparse-ai/blob/main/papers/llama_surgery.md) and the heterogeneous transcallosal System 1 / System 2 architecture of [`brain-ai` (`BiHemisphericBrain`)](https://github.com/sneed-and-feed/brain-ai/blob/main/docs/preprint/bihemispheric_ai_preprint.tex) across frozen **`google/gemma-4-31B-it`** ($L=60$ heterogeneous `5:1` Local/Global layers, $d=5376$, `global_head_dim=512`, `H_kv_global=4`, `attention_k_eq_v=True`, 25% `p-RoPE` on Global layers `[5, 11, 17, 23, 29, 35, 41, 47, 53, 59]`, `arXiv:2607.02770`) and **`Meta-Llama-3.1-8B-Instruct`** ($L=32, d=4096$, `bfloat16`) backbones.
 
 - **Research Preprints:** [`papers/darksnail_v2_preprint.md`](papers/darksnail_v2_preprint.md) (Core Bidirectional Synthesis) & [`papers/darksnail_gemma4_arc3_preprint.md`](papers/darksnail_gemma4_arc3_preprint.md) (Scaling to Gemma 4 31B & Embodied Interactive Fluid Intelligence on ARC-AGI-3)
-- **Technical Specifications:** [`docs/DARKSNAIL_GEMMA4_31B_ARCHITECTURE.md`](docs/DARKSNAIL_GEMMA4_31B_ARCHITECTURE.md), [`docs/VERIFIED_BLOCK_SPARSE_KERNEL.md`](docs/VERIFIED_BLOCK_SPARSE_KERNEL.md), [`docs/EXPERIMENT_RESULTS.md`](docs/EXPERIMENT_RESULTS.md), & [`DARKSNAIL_ATLAS.md`](DARKSNAIL_ATLAS.md)
-- **Interactive Colab & GCP Cloud Run GPU Suites:** [`notebooks/darksnail_longctx_hyperopt_colab.ipynb`](notebooks/darksnail_longctx_hyperopt_colab.ipynb) (Tiered Cold-KV `64K–256K`, Bit-Plane `Q8_0` LM Head, Fable `32K` Two-Hop), [`notebooks/darksnail_dec2026_research_colab.ipynb`](notebooks/darksnail_dec2026_research_colab.ipynb), [`notebooks/darksnail_v2_colab.ipynb`](notebooks/darksnail_v2_colab.ipynb), [`notebooks/darksnail_arc3_colab.ipynb`](notebooks/darksnail_arc3_colab.ipynb), [`notebooks/darksnail_bridge_aware_r5_colab.ipynb`](notebooks/darksnail_bridge_aware_r5_colab.ipynb), [`notebooks/darksnail_verified_block_sparse_colab.ipynb`](notebooks/darksnail_verified_block_sparse_colab.ipynb), & [`scripts/gcp_gpu_runner/`](scripts/gcp_gpu_runner/) (headless NVIDIA RTX PRO 6000 Blackwell `sm_120` Cloud Run runner)
+- **Technical Specifications:** [`docs/DARKSNAIL_GEMMA4_31B_ARCHITECTURE.md`](docs/DARKSNAIL_GEMMA4_31B_ARCHITECTURE.md), [`docs/VERIFIED_BLOCK_SPARSE_KERNEL.md`](docs/VERIFIED_BLOCK_SPARSE_KERNEL.md), [`docs/WEIGHT_SPACE_SURGERY_AND_STIEFEL_LORA.md`](docs/WEIGHT_SPACE_SURGERY_AND_STIEFEL_LORA.md), [`docs/EXPERIMENT_RESULTS.md`](docs/EXPERIMENT_RESULTS.md), & [`DARKSNAIL_ATLAS.md`](DARKSNAIL_ATLAS.md)
+- **Interactive Colab & GCP Cloud Run GPU Suites:** [`notebooks/darksnail_weight_space_surgery_overnight_colab.ipynb`](notebooks/darksnail_weight_space_surgery_overnight_colab.ipynb) (Pillar 4 Overnight: `5-bit 4+1` LM Head `1.484x` vs. cuBLAS, `p-RoPE` Surgery, `n=200` QASPER Ablation, `91%` Loop B `Stiefel-LoRA`), [`notebooks/darksnail_longctx_hyperopt_colab.ipynb`](notebooks/darksnail_longctx_hyperopt_colab.ipynb) (Tiered Cold-KV `64K–256K`, Bit-Plane `Q8_0` LM Head, Fable `32K` Two-Hop), [`notebooks/darksnail_dec2026_research_colab.ipynb`](notebooks/darksnail_dec2026_research_colab.ipynb), [`notebooks/darksnail_v2_colab.ipynb`](notebooks/darksnail_v2_colab.ipynb), [`notebooks/darksnail_arc3_colab.ipynb`](notebooks/darksnail_arc3_colab.ipynb), [`notebooks/darksnail_bridge_aware_r5_colab.ipynb`](notebooks/darksnail_bridge_aware_r5_colab.ipynb), [`notebooks/darksnail_verified_block_sparse_colab.ipynb`](notebooks/darksnail_verified_block_sparse_colab.ipynb), & [`scripts/gcp_gpu_runner/`](scripts/gcp_gpu_runner/) (headless NVIDIA RTX PRO 6000 Blackwell `sm_120` Cloud Run runner)
 
 ---
 
@@ -28,12 +28,13 @@
 | 5. Deep-Sparsity ($r \ge 3$) Long-Context Degradation & Sub-35% ($r \ge 5$) Router Starvation: Multi-token decode steps lose peripheral citations at $r = 3, 4$, while bridge-blind KL warmup wastes tree branches on shielded outlier spikes at $r \ge 5$ (`68.0%` NIAH recall in `v0.2.0`). | p-RoPE 75% `k_nope` Subspace Routing, KV-Grouped Binary `D-LSA` + `Stiefel-AdamW` + `SAS` Residual Calibration, 16-pt IG Blind-Head 4-Bit Max-Scoring, `HiLS` Causal Landmarks & `JSSA`/`CVSA`/`CertKV` Decode (`BlockBridge.lean`, `gemma4.py`). | [`darksnail.gemma4.SurgicalGemma4Attention`](darksnail/gemma4.py) & [`ultrametric.block_sparse_kernel`](ultrametric/block_sparse_kernel.py): `30 MB` `v5` sidecar (`2.7x` smaller than `82 MB` `v4`) achieves `100.0%` (`50/50`) Banal NIAH recall across ALL depths $r \in \lbrace 2, 3, 4, 5 \rbrace$ (`+32.0%` at $r=5$ vs. `v0.2.0`), `49.4` QASPER Legacy-6K F1 at $r=5$ (`99.6%` of dense `49.6`; `v4_triad@5` lifted `29.85 -> 43.9`), and `44.66` vs. `41.59` (`+3.07` F1) on `10K` QASPER (`n_truncated = 7` vs. `45`). |
 | 6. Embodied Interactive Exploration, Multi-Body Contact Mechanics & $\mathrm{SE}(2) \times \mathrm{FSA}$ Synthesis on ARC-AGI-3: HUD countdowns poison novelty caches; $64 \times 64$ click-and-step games require multi-body contact mechanics, non-local latch closure, elastic-anvil Minkowski routing, and group synthesis without game-ID heuristics. | Tri-Channel `TemporalClockContentSplitter`, `ContactGraphSheaf`, Unstranded `TropicalStateLatchSheaf` + Petri-Net P/T-Invariants, $\mathrm{GF}(q)$ Linear Solvers, Elastic-Anvil Configuration BFS & Retrodiction-Gated Multimodal `SARBLOH`/`OPINE` System-2 (`arc3.py`, `arc3_system2.py`). | [`darksnail.arc3.DarkSnailArc3Agent`](darksnail/arc3.py): Solves **`69 / 183` levels (`37.70%`, `+6` vs. `v0.2.0`)** across all `25 / 25` games (`100.0%` coverage, **`0` regressions** under live Gemma 4 31B across `225` VLM calls) and wins `5 / 25` (`20.0%`) full games (`sb26` `8/8`, `cn04` `6/6`, `tr87` `6/6`, `sk48` `8/8`, `re86` `8/8`; `ka59` `5/7`, `wa30` `5/9`; **`22.744%` Official RHAE Score**, `+2.82 pp` over `v0.2.0`). |
 | 7. Ultra-Long-Context (`64K–256K`) PCIe Thrashing, Exact Vocabulary Bottleneck & High-Entropy Two-Hop Recall: Random sparse block fetches scatter PCIe DMAs (`~1.0x` burst); full `262,144`-vocab LM head dominates memory bandwidth on edge GPUs; recency-biased selectors miss early-depth needles (`5%` depth). | Tiered `VRAM -> Pinned RAM -> Read-Only mmap` Cold-KV Cache, Contiguous `EXPAND=12` + 3-Point Morse-MAD Shielded Coalescing, Exact 2-Stage Bit-Plane `Q8_0` Cauchy-Schwarz Pruning (`softcap`-monotonic), & 6-Rung Fable Two-Hop Evaluator (`ColdKVBitPlane.lean`). | [`darksnail/cold_kv.py`](darksnail/cold_kv.py), [`darksnail/window_expand.py`](darksnail/window_expand.py), [`darksnail/bitplane_lmhead.py`](darksnail/bitplane_lmhead.py), & [`darksnail/fable_eval.py`](darksnail/fable_eval.py): At `256K` on RTX PRO 6000, cuts PCIe traffic **`4.50x`** (`416.0 -> 92.5 MB`), evictions **`4.50x`** (`832 -> 185`), and decode latency **`1.75x`** (`0.487 -> 0.279 ms` p50, `8.00x` burst, `0 B` SSD writes); `100/100` bit-exact `Q8_0` LM head argmax parity on live Gemma 4 `[262144, 5376]`; **`CLEAN_PASS` (rung 5/5)** on live `34,816`-token Gemma 4 Fable two-hop (`8.45 tok/s`, `100%` offline `morse_mad` vs. `0%` `vanilla`/`expand`). |
+| 8. Bandwidth-Bound `262K`-Vocab Decode, Reversible `p-RoPE` Circuit Edits & Zero-Leakage System-2 DSL Synthesis: `4-bit` bit-plane pruning stalls (`25.9%` prune, `2.14 ms`); full-model fine-tuning breaks Cloud Run `tmpfs` caps; naive negative push collapses shared DSL prefixes. | `5-bit (4+1)` Fused Bit-Plane Triton Kernels + Block-Hadamard/PCA-8 Rotation, Reversible `q_nope`/MLP Surgery (`k_eq_v`-Safe), & Riemannian `Stiefel-LoRA` with Shared-Prefix-Masked APEX + On-Policy RLVR (`WeightSpaceSurgery.lean`). | [`darksnail/weight_space.py`](darksnail/weight_space.py), [`darksnail/neuron_surgery.py`](darksnail/neuron_surgery.py), [`darksnail/auto_finetune.py`](darksnail/auto_finetune.py), & [`darksnail/synthetic_pomdp_curriculum.py`](darksnail/synthetic_pomdp_curriculum.py): **`5-bit (4+1)` Unrotated LM head hits `1.286 ms` (`1.484x` faster than cuBLAS `bf16`, `0 B` transform, `99.97%` `B=1` prune)** (`1.528 ms` / `1.249x` with `100/100` exact `Q8`/`FP32` parity); `24.66 KiB` surgery patch (`0.0` exact revert, `92–97%` `q_nope` energy); Loop B `Stiefel-LoRA` (`18.60 MiB`) lifts `n=100` held-out 5-family POMDP DSL synthesis **`49.0% -> 91.0%` (`+42.0 pp`, `0/80` rollbacks)**. |
 
 ---
 
 ## Lean 4 Formal Verification
 
-All mathematical invariants governing Project DarkSnail (`v0.3.0`), its Continuous Dynamical System (CDS) cascade, $\mathrm{SO}(6)$ Kelvin-Mandel stiffness rotors, 3-point discrete Morse + MAD affine-invariant shielding, 3D Ideal MHD / Relaxed-Flow MRxMHD isomorphisms, Kuramoto-Sakaguchi `K = V` frustration shifts, Petri-net P/T-invariants, `FPRM` Banach contraction Cauchy halting, `CVSA`/`CertKV`/`LARK`/mean-pool block-sparse attention bounds, and Tiered Cold-KV / `EXPAND=12` / Bit-Plane `Q8_0` exact pruning bounds are machine-checked in Lean 4 with **zero `sorry` and zero compiler warnings** across **`136` `theorem` declarations** (`2,806` LOC, plus `23` `lemma` declarations): [`formalization/OcclusionTriad.lean`](formalization/OcclusionTriad.lean) (`1,384` LOC, `32` `theorem` + `23` `lemma` declarations), [`formalization/BlockBridge.lean`](formalization/BlockBridge.lean) (`864` LOC, `59` `theorem` declarations), and [`formalization/ColdKVBitPlane.lean`](formalization/ColdKVBitPlane.lean) (`558` LOC, `45` `theorem` declarations):
+All mathematical invariants governing Project DarkSnail (`v0.3.0`), its Continuous Dynamical System (CDS) cascade, $\mathrm{SO}(6)$ Kelvin-Mandel stiffness rotors, 3-point discrete Morse + MAD affine-invariant shielding, 3D Ideal MHD / Relaxed-Flow MRxMHD isomorphisms, Kuramoto-Sakaguchi `K = V` frustration shifts, Petri-net P/T-invariants, `FPRM` Banach contraction Cauchy halting, `CVSA`/`CertKV`/`LARK`/mean-pool block-sparse attention bounds, Tiered Cold-KV / `EXPAND=12` / Bit-Plane `Q8_0` exact pruning bounds, and `5-bit (4+1)` Weight-Space / Reversible `p-RoPE` Surgery / `Stiefel-LoRA` invariants are machine-checked in Lean 4 with **zero `sorry` and zero compiler warnings** across **`171` `theorem` declarations** (`3,200` LOC, plus `23` `lemma` declarations): [`formalization/OcclusionTriad.lean`](formalization/OcclusionTriad.lean) (`1,384` LOC, `32` `theorem` + `23` `lemma` declarations), [`formalization/BlockBridge.lean`](formalization/BlockBridge.lean) (`864` LOC, `59` `theorem` declarations), [`formalization/ColdKVBitPlane.lean`](formalization/ColdKVBitPlane.lean) (`558` LOC, `45` `theorem` declarations), and [`formalization/WeightSpaceSurgery.lean`](formalization/WeightSpaceSurgery.lean) (`394` LOC, `35` `theorem` declarations):
 
 | Theorem Family | Formal Statement Summary | Source File | Empirical CUDA `float32` Residual |
 | :--- | :--- | :--- | :---: |
@@ -49,6 +50,7 @@ All mathematical invariants governing Project DarkSnail (`v0.3.0`), its Continuo
 | `block_bridge_causal_budget_nonincreasing` & `bridge_aware_residual_zero_overlap` | Measure-preserving donor-recipient block bridge guarantees $\Delta B_{\mathrm{causal}} = k \cdot R_B(L_{\mathrm{tail}} - R_B) \le 0$, `n_b^2` retargeting count invariance, and zero overlap between routed residual branches and Beltrami-shielded blocks. | `BlockBridge.lean` (`L55–L308`, Thms 3.1–3.4) | `0.000e+00` (`float32` prefill) |
 | `cvsa_lse_coverage_lower_bound`, `certkv_tail_mean_residual_bound`, `mean_pool_needle_attenuation` & `lark_prune_shield_disjointness` | Closed-loop `CVSA` partition-mass error contraction, `CertKV` weighted tail-mean Cauchy-Schwarz bound, $1 / R_B$ uniform block mean-pooling needle dilution vs. max-scoring, and `LARK` write-set disjointness preserving shielded keys. | `BlockBridge.lean` (`L538–L864`, Thms 3.5a–3.7) | `1.110e-16` (16-pt IG completeness) |
 | `bitplane_upper_bound_sound`, `softcap_strict_mono_on_real`, `expand_run_dma_savings` & `cold_kv_gather_exact_parity` | Bit-plane `Q8_0` upper-bound soundness & exact greedy argmax preservation under Gemma 4 `softcap * tanh(z / softcap)` monotonicity, `EXPAND=12` contiguous DMA run coalescing & zero-duplicate cardinality bounds, and read-only `mmap` Cold-KV zero-write exact gather parity. | `ColdKVBitPlane.lean` (`L1–L558`, `45` thms) | `0.000e+00` (`100/100` argmax, `0.0` gather err) |
+| `hadamard_preserves_inner_product`, `five_bit_split_exact_reconstruction`, `surgery_apply_revert_exact` & `stiefel_lora_step0_homotopy` | Block-Hadamard inner-product invariance, `5-bit (4+1)` exact reconstruction & residual norm halving, `p-RoPE` `q_nope` isolation, bit-exact reversible surgery, `k_eq_v` guard, and Riemannian `Stiefel-LoRA` Step-0 homotopy. | `WeightSpaceSurgery.lean` (`L1–L394`, `35` thms) | `0.000e+00` (`0.0` revert & Step-0 err,<br>`<= 2.0e-5` Stiefel defect) |
 
 ---
 
@@ -115,9 +117,9 @@ Verified live on **`NVIDIA RTX PRO 6000 Blackwell Server Edition`** (`torch 2.11
 
 ![Tiered Cold-KV Decode Latency and DMA Coalescing on RTX PRO 6000](results/cold_kv_latency_and_coalescing.png)
 
-- **Exact 2-Stage Bit-Plane `Q8_0` LM Head (`darksnail/bitplane_lmhead.py`):**
-  - Wrapped live Gemma 4 tied output embeddings `[262144, 5376]` (`softcap = 30.0`, `wrap = 0.42s`, `used_triton = true`), achieving **`100 / 100` (`100.0%`) bit-exact greedy argmax parity** and **`100 / 100` softcap monotonicity**.
-  - *Honest real-weight diagnostic:* On real Gemma 4 tied embeddings, Stage-1 Cauchy-Schwarz pruned `28.16%` of the vocabulary on average (bimodal: `10/100` states pruned `> 95%`, while ~50 states pruned `< 15%`, leaving `188,331` mean survivors), giving `49.076 ms` p50 vs. `1.915 ms` p50 dense `bfloat16` cuBLAS on RTX PRO 6000's `1.8 TB/s` GDDR7 — directly motivating mean-centered/PCA residual bounds and bandwidth-starved edge GPU targets in Wave 2.
+- **Exact 2-Stage Bit-Plane `Q8_0` LM Head (`darksnail/bitplane_lmhead.py`, `darksnail/weight_space.py`):**
+  - Initial Wave-1 `4-bit` prototype achieved **`100 / 100` (`100.0%`) bit-exact greedy argmax parity** and **`100 / 100` softcap monotonicity**, but stalled at `28.16%` prune (`49.076 ms` p50 vs. `1.915 ms` dense `bf16`).
+  - **Wave-2 / Pillar 4 Breakthrough (`5-bit 4+1` Fused Triton Kernels + Zero-Loop GPU `argmax_exact`):** Halving the lower-plane residual norm lifts `B = 1` pruning to **`99.97%–99.98%` (`42–87` survivors out of `262,144`)**, cutting `B = 1` latency **`38.2x`** to **`1.286 ms` (`1.484x` faster than NVIDIA cuBLAS `bf16`, `777.5 tok/s`, `0 B` transform)** unrotated, or **`1.528 ms` (`1.249x`, `100/100` exact `Q8` & `FP32` parity)** with the `8.21 MiB` Block-Hadamard + `PCA-8` sidecar ([`results/ws_surgery_pillar4_overnight_20261221/weight_space_lmhead_receipt.json`](results/ws_surgery_pillar4_overnight_20261221/weight_space_lmhead_receipt.json)).
 
 ![Bit-Plane Q8_0 LM Head Stage-1 Pruning and Latency on Gemma 4 31B](results/bitplane_lmhead_pruning_and_latency.png)
 
@@ -127,6 +129,17 @@ Verified live on **`NVIDIA RTX PRO 6000 Blackwell Server Edition`** (`torch 2.11
   - **Live `google/gemma-4-31B-it` `34,816`-token generation (RTX PRO 6000 `bfloat16`, chunked SDPA prefill):** **`CLEAN_PASS` (rung 5/5)** — exact verbatim `ROOK-2214-DELTA`, `Dr. Imura`, and `HERON-0455-KILO` with zero decoys, zero author bleed, and zero confabulation at `118.26 ms` p50 (`8.45 tok/s` steady).
 
 ![Fable 32K High-Entropy Two-Hop Retrieval and Routing Latency](results/fable_twohop_eval.png)
+
+### 1C. Weight-Space Programming, Reversible `p-RoPE` Surgery & Automated `Stiefel-LoRA` (Pillar 4 Overnight Suite)
+
+Full technical report in [`docs/WEIGHT_SPACE_SURGERY_AND_STIEFEL_LORA.md`](docs/WEIGHT_SPACE_SURGERY_AND_STIEFEL_LORA.md); verified receipts in [`results/ws_surgery_pillar4_overnight_20261221/`](results/ws_surgery_pillar4_overnight_20261221/) and pinned delta-only sidecars (`26.83 MiB` total) in [`checkpoints/weight_space_surgery/`](checkpoints/weight_space_surgery/):
+
+| Track / Experiment (`google/gemma-4-31B-it`, `bfloat16`, Blackwell RTX PRO 6000) | Baseline | DarkSnail Result | Verified Receipt |
+| :--- | :---: | :---: | :--- |
+| **Track 1 — `5-bit (4+1)` Unrotated LM Head (`B = 1`, `0 B` transform)** | `1.909 ms` (`bf16` cuBLAS) | **`1.286 ms` (`1.484x`, `777.5 tok/s`, `99.97%` prune)** | [`weight_space_lmhead_receipt.json`](results/ws_surgery_pillar4_overnight_20261221/weight_space_lmhead_receipt.json) |
+| **Track 1 — `5-bit (4+1)` Rotated LM Head (`B = 1`, `8.21 MiB` sidecar)** | `1.909 ms` (`bf16` cuBLAS) | **`1.528 ms` (`1.249x`, `42` surv, `100/100` `Q8` & `FP32` parity)** | [`weight_space_lmhead_receipt.json`](results/ws_surgery_pillar4_overnight_20261221/weight_space_lmhead_receipt.json) |
+| **Track 3 / Loop B — Verifier-Gated `Stiefel-LoRA` + Shared-Prefix APEX (`n = 100` Val)** | `49.0%` (`[39.4%, 58.7%]`) | **`91.0%` (`+42.0 pp`, `[83.8%, 95.2%]`, `0/80` rollbacks)** | [`loopb_overnight_receipt.json`](results/ws_surgery_pillar4_overnight_20261221/loopb_overnight_receipt.json) |
+| **Track 2 & Loop A — Shielded `block_sparse` `r = 5` QASPER (`n = 200`, `legacy 6K`)** | `39.91%` (unshielded) / `50.00%` (dense) | **`46.28%` shielded base (`+6.38 pp`)**; Loop A `L35..59` parity (`46.05%`, `p = 0.57`, `max grad <= 1.91`); Surgery `45.44%` (`0.0` revert) | [`qasper_n200_shielded_darksnail_ablation_receipt.json`](results/ws_surgery_pillar4_overnight_20261221/qasper_n200_shielded_darksnail_ablation_receipt.json) |
 
 ### 2. `v0.2.0` Baseline Archive on `google/gemma-4-31B-it` (`bfloat16`, `gemma4_31b_router_v4.safetensors`)
 
@@ -206,7 +219,7 @@ Complete game victories in `v0.3.0` are achieved on **`sb26` (`8/8` levels in `1
 
 | Repository | Role | Domain & Core Mathematical / Systems Primitives | Formal, Simulated Cache & Hardware Assurance Receipt |
 | :--- | :---: | :--- | :--- |
-| [`projectdarksnail`](https://github.com/sneed-and-feed/projectdarksnail) (`v0.3.0`) | Hub | Bi-Hemispheric $\times$ Ultrametric `p-RoPE` Sparse Attention (`gemma-4-31B-it` `100%` NIAH at $r=2..5$, `4.50x` less Cold-KV PCIe traffic at `256K`, `32K` Fable `CLEAN_PASS`, `Llama-3.1-8B`), Embodied `DarkSnailArc3Agent` (`69 / 183` levels, `25 / 25` games, `5` wins, `22.74%` RHAE), Mechanistic Hooks & HTML5 Studio. | `267` Pytest, `0 sorry` Lean 4 (`136` `theorem` decls: `OcclusionTriad.lean` `1,384` LOC / `32` thms, `BlockBridge.lean` `864` LOC / `59` thms, `ColdKVBitPlane.lean` `558` LOC / `45` thms), `SparseRouteArena` (`796,096 B`, `MAX_S=16384`, `0` allocs) |
+| [`projectdarksnail`](https://github.com/sneed-and-feed/projectdarksnail) (`v0.3.0`) | Hub | Bi-Hemispheric $\times$ Ultrametric `p-RoPE` Sparse Attention (`gemma-4-31B-it` `100%` NIAH at $r=2..5$, `4.50x` less Cold-KV PCIe traffic at `256K`, `1.286 ms` `5-bit` LM head `1.484x` vs. cuBLAS, `91%` Loop B `Stiefel-LoRA`, `32K` Fable `CLEAN_PASS`, `Llama-3.1-8B`), Embodied `DarkSnailArc3Agent` (`69 / 183` levels, `25 / 25` games, `5` wins, `22.74%` RHAE), Mechanistic Hooks & HTML5 Studio. | `391` Pytest, `0 sorry` Lean 4 (`171` `theorem` decls: `OcclusionTriad.lean` `1,384` LOC / `32` thms, `BlockBridge.lean` `864` LOC / `59` thms, `ColdKVBitPlane.lean` `558` LOC / `45` thms, `WeightSpaceSurgery.lean` `394` LOC / `35` thms), `SparseRouteArena` (`796,096 B`, `MAX_S=16384`, `0` allocs) |
 | [`triad-core`](https://github.com/sneed-and-feed/triad-core) (`v0.1.1`) | Core Kernel | Universal Proof-Carrying Lean 4 (`TriadCore.lean`, `1,198` LOC, `45` thms, Thms 2.1–2.11) + `#![no_std]` Rust Quad-SIMD (`x86_64` `AVX2+FMA`/`SSE2`, `aarch64` `NEON+FMA`, `wasm32` `simd128`, Scalar) + `25`-symbol C-ABI (`17`+`8`) / Python FFI (`22.63x` geomean speedup) & HTML5 Canvas Studio. | `TriadUniversalArena` (`894,912 B` / `873.94 KB`, `24` partitions, `align(64)`): 50M-ref BCM2712 sim LLd miss `0.02797%` (`< 0.05%`), `0` heap allocs |
 | [`stylo`](https://github.com/sneed-and-feed/stylo) (`v0.2.1`) | Spoke | Zero-Weight 240–9,400+ FPS EO/IR Optical Video Tracker & Closed-Loop 6-DOF Spacecraft Terminal GNC: 2D Axial RoPE Medoid Pooling, 1-Sample Morse Innovation Gate, $\mathfrak{so}(C)$ Anti-Swap Cascade & HTML5 Canvas Studio. | `TrackerStateArena` (`677,952 B` / `662.06 KB`, `15` fields, `align(64)`): `15` C-ABI (`darksnail_tracker.h`), 50M-ref BCM2712 sim LLd miss `0.02119%`, `44` tests (`16` Rs + `28` py), Lean 4 `836` LOC / `32` thms (exact parity), `0` swaps |
 | [`robosnail`](https://github.com/sneed-and-feed/robosnail) (`v0.1.1`) | Spoke | Embodied Visuomotor Manipulation & ROS 2 Control Kernel: $\mathrm{SE}(2)/\mathrm{SE}(3)$ Kinematic Contact-Chain Sheaves, Kernel-9 2mm Cable Specular Glare Filter, Cavity CSP Docking, Online Rank-2 $\mathfrak{so}(16)$ Cayley Rotor TTT & WebGL2 Studio. | `RoboSnailArena` (`731,456 B` / `714.31 KB`, `19` partitions, `align(64)`): `11` C-ABI (`robosnail.h`), 50M-ref BCM2712 sim LLd miss `0.02286%`, `12` tests (`6` Rs + `6` py), Lean 4 `833` LOC / `32` thms (exact parity), `0` allocs |
@@ -228,40 +241,55 @@ Complete game victories in `v0.3.0` are achieved on **`sb26` (`8/8` levels in `1
 
 ```text
 darksnail/
-├── checkpoints/router_sidecars/
-│   ├── SHA256SUMS.txt                           # Pinned SHA-256 checksums for all committed router sidecars
-│   ├── gemma4_31b_router_v5_dec2026.safetensors # Pinned v0.3.0 KV-grouped binary D-LSA Gemma 4 31B sidecar (30.53 MB / 29.11 MiB, sha256:a2dd88bf)
-│   ├── gemma4_31b_router_v4.safetensors         # Pre-warmed v0.2.0 Gemma 4 31B router sidecar (85.38 MB / 81.43 MiB)
-│   └── llama31_8b_router_v3.safetensors         # Pre-warmed Llama 3.1 8B V4 Triad router sidecar (12.12 MB / 11.56 MiB)
+├── checkpoints/
+│   ├── router_sidecars/
+│   │   ├── SHA256SUMS.txt                                      # Pinned SHA-256 checksums for all committed router sidecars
+│   │   ├── gemma4_31b_router_v5_dec2026.safetensors            # Pinned v0.3.0 KV-grouped binary D-LSA Gemma 4 31B sidecar (30.53 MB / 29.11 MiB, sha256:a2dd88bf)
+│   │   ├── gemma4_31b_router_v4.safetensors                    # Pre-warmed v0.2.0 Gemma 4 31B router sidecar (85.38 MB / 81.43 MiB)
+│   │   └── llama31_8b_router_v3.safetensors                    # Pre-warmed Llama 3.1 8B V4 Triad router sidecar (12.12 MB / 11.56 MiB)
+│   └── weight_space_surgery/
+│       ├── SHA256SUMS.txt                                      # Pinned SHA-256 checksums for Track 1-3 delta sidecars
+│       ├── gemma4_lmhead_transform_5bit.safetensors            # Track 1: 5-bit (4+1) Block-Hadamard + PCA-8 LM-head transform (8.21 MiB)
+│       ├── gemma4_neuron_surgery_patch.safetensors             # Track 2: Reversible L29/35/41 q_nope + MLP surgery patch (24.66 KiB, 0.0 revert)
+│       └── gemma4_arc3_dsl_overnight_stiefel_lora.safetensors  # Track 3 / Loop B: 91% n=100 POMDP DSL Stiefel-LoRA adapter (18.60 MiB)
 ├── darksnail/
 │   ├── __init__.py                              # Package exports (v0.3.0)
 │   ├── _sparse_native.py                        # Zero-copy ctypes bridge to #![no_std] Rust SparseRouteArena (MAX_S=16384)
 │   ├── antenna.py                               # ZenoAmygdalaController, FPRM Cauchy halting & DarkSnailSystem2Adaptor
 │   ├── arc3.py                                  # DarkSnailArc3Agent: Tri-Channel Splitter, ContactGraphSheaf, TropicalStateLatchSheaf, GF(q) & Elastic-Anvil SE(2) x FSA solvers
 │   ├── arc3_system2.py                          # Multimodal Gemma 4 31B System-2: SARBLOH 256x256 Blueprint, OPINE triggers, Vision-Ablation & Retrodiction DSL
-│   ├── bitplane_lmhead.py                       # Exact 2-stage Bit-Plane Q8_0 LM head with Cauchy-Schwarz pruning & Gemma 4 softcap monotonicity
+│   ├── auto_finetune.py                         # Riemannian Stiefel-LoRA, Shared-Prefix-Masked APEX, On-Policy RLVR & Answer-Focused Sparse Co-Adaptation
+│   ├── bitplane_lmhead.py                       # Exact 2-stage 4-bit & 5-bit (4+1) Bit-Plane Q8_0 LM head with fused Triton GEMV/TC & zero-loop GPU argmax
 │   ├── cold_kv.py                               # Tiered VRAM -> Pinned RAM -> Read-Only mmap Cold-KV cache with zero-write SSD guarantee
 │   ├── fable_eval.py                            # High-entropy 32K two-hop Fable generator, 6-rung grader & routing ablation harness
+│   ├── gcs_fast_loader.py                       # Bounded-RAM 16-worker parallel byte-range GCS / safetensors streaming loader (0 B tmpfs)
 │   ├── gemma4.py                                # Gemma 4 31B p-RoPE splitter, SurgicalGemma4Attention, Stiefel-AdamW + SAS warmup, 16-pt IG Blind-Head 4-bit & COBS
 │   ├── hooks.py                                 # Composable Mechanistic Interpretability & Spherical Lie-Algebraic Steering Hooks
 │   ├── longbench.py                             # LongBench QASPER (legacy/symmetric/Wagner probe) & 50-position Banal NIAH evaluators
+│   ├── neuron_surgery.py                        # Gemma4ArchitectureGuard, contrastive p-RoPE q_nope & MLP localizer, and bit-exact SurgicalInterventionContext
 │   ├── readout.py                               # SkewSymmetricTriadOperator, DarkSnailCanvasReadout, ContinuousSpectralFieldReadout, SlowFastTriadCascade & RoPE2DMedoidPooler
 │   ├── shell.py                                 # BeltramiCallosalShell, infer_arc_output_shape_beltrami & extract_beltrami_pullback_canvas
+│   ├── synthetic_pomdp_curriculum.py            # Zero-leakage 5-family 64x64 grid-POMDP generator, Hamilton-weighted splits & format/content evaluator
+│   ├── weight_space.py                          # Orthogonal Block-Hadamard + PCA-8 RotatedBitPlaneQ8LMHead & delta-only safetensors I/O
 │   └── window_expand.py                         # Contiguous EXPAND=12 + 3-point Discrete Morse-MAD DMA coalescing selector
 ├── docs/
 │   ├── DARKSNAIL_GEMMA4_31B_ARCHITECTURE.md     # Canonical Gemma 4 31B, v0.3.0 KV-grouped D-LSA & ARC-AGI-3 architecture specification
-│   ├── EXPERIMENT_RESULTS.md                    # Detailed ARC-AGI-1, v0.3.0 LongBench/NIAH, Cold-KV/Bit-Plane/Fable, ARC-AGI-3 & BCM2712 experimental archive
-│   └── VERIFIED_BLOCK_SPARSE_KERNEL.md          # Lean 4 BlockBridge (59 thms) & #![no_std] Rust SIMD block-sparse kernel specification
+│   ├── EXPERIMENT_RESULTS.md                    # Detailed ARC-AGI-1, v0.3.0 LongBench/NIAH, Cold-KV/Bit-Plane/Fable, ARC-AGI-3, Pillar 4 & BCM2712 archive
+│   ├── VERIFIED_BLOCK_SPARSE_KERNEL.md          # Lean 4 BlockBridge (59 thms) & #![no_std] Rust SIMD block-sparse kernel specification
+│   └── WEIGHT_SPACE_SURGERY_AND_STIEFEL_LORA.md # Track 1-3 Weight-Space 5-bit LM Head, p-RoPE Surgery & Stiefel-LoRA specification & receipts
 ├── formalization/
 │   ├── BlockBridge.lean                         # Machine-checked Lean 4 block-bridge, CVSA, CertKV, dilution & LARK proofs (0 sorry, 864 LOC, 59 thms)
 │   ├── ColdKVBitPlane.lean                      # Machine-checked Lean 4 Tiered Cold-KV, EXPAND=12 DMA coalescing & Bit-Plane Q8_0 proofs (0 sorry, 558 LOC, 45 thms)
-│   └── OcclusionTriad.lean                      # Machine-checked Lean 4 triad, SO(6), MHD, Kuramoto, Petri, FPRM & Morse+MAD proofs (0 sorry, 1,384 LOC, 32 thms + 23 lemmas)
+│   ├── OcclusionTriad.lean                      # Machine-checked Lean 4 triad, SO(6), MHD, Kuramoto, Petri, FPRM & Morse+MAD proofs (0 sorry, 1,384 LOC, 32 thms + 23 lemmas)
+│   └── WeightSpaceSurgery.lean                  # Machine-checked Lean 4 Block-Hadamard, 5-bit (4+1), p-RoPE surgery & Stiefel-LoRA proofs (0 sorry, 394 LOC, 35 thms)
 ├── llama_surgery/                               # SurgicalLlamaAttention & KV-grouped binary D-LSA TriadTopologyRouter
 ├── ultrametric/                                 # Physical Triton block-sparse prefill (HiLS) & JSSA/CVSA/CertKV/KVFetch decode kernels
 ├── rust/darksnail_sparse_rs/                    # #![no_std] Rust SIMD SparseRouteArena (MAX_S=16384, 796,096 B, 0 heap allocs, Morse+MAD gate)
 ├── studio/darksnail_portable_studio.html        # Standalone zero-install HTML5 Canvas interactive studio
 ├── notebooks/
-│   ├── darksnail_longctx_hyperopt_colab.ipynb   # Live RTX PRO 6000 / Colab suite for Cold-KV 64K-256K, Bit-Plane Q8_0 LM head & Fable 32K
+│   ├── darksnail_weight_space_surgery_overnight_colab.ipynb # Turnkey Colab / Cloud Run Pillar 4 overnight suite (Tracks 1-3 + n=200 QASPER + 100-ep Loop B)
+│   ├── darksnail_weight_space_surgery_colab.ipynb           # Fast 1-hour validation suite for Tracks 1-3 on Cloud Run RTX PRO 6000
+│   ├── darksnail_longctx_hyperopt_colab.ipynb               # Live RTX PRO 6000 / Colab suite for Cold-KV 64K-256K, Bit-Plane Q8_0 LM head & Fable 32K
 │   ├── darksnail_dec2026_research_colab.ipynb   # Turnkey v0.3.0 A100/H100/RTX PRO 6000 research suite (Track A NIAH/QASPER + Track B ARC-AGI-3)
 │   ├── darksnail_arc3_colab.ipynb               # Google Colab GPU notebook for ARC-AGI-3 (25 games + Gemma 4 31B)
 │   ├── darksnail_bridge_aware_r5_colab.ipynb    # Google Colab GPU notebook for Bridge-Aware Router Calibration at r >= 5
@@ -284,7 +312,9 @@ darksnail/
 └── tests/
     ├── test_arc3_primitives_dec2026.py          # v0.3.0 GF(q), Petri-net, beta_1, Tarjan SCC & elastic-anvil suite
     ├── test_arc3_system2.py                     # v0.3.0 SARBLOH Blueprint, OPINE, Vision-Ablation & Retrodiction DSL suite
+    ├── test_auto_finetune.py                    # Stiefel-LoRA, Shared-Prefix-Masked APEX, On-Policy RLVR & Answer-Focused Co-Adaptation suite
     ├── test_bitplane_and_fable.py               # Exact Bit-Plane Q8_0 LM head parity, softcap monotonicity & Fable 32K 6-rung grader suite
+    ├── test_bitplane_triton_fast.py             # Fused 4-bit & 5-bit (4+1) Bit-Plane Triton GEMV/TC & zero-loop GPU argmax parity suite
     ├── test_block_sparse_dec2026.py             # v0.3.0 bfloat16 Triton, MAX_S=16384 arena, Morse+MAD, HiLS & JSSA/CVSA/CertKV suite
     ├── test_colab_notebooks_dec2026.py          # Automated AST, import & API signature audit for Colab notebooks
     ├── test_cold_kv_and_expand.py               # Tiered Cold-KV mmap zero-write parity & EXPAND=12 + Morse-MAD coalescing suite
@@ -292,8 +322,12 @@ darksnail/
     ├── test_darksnail_arc3.py                   # ARC-AGI-3 agent, ContactGraphSheaf, TropicalStateLatchSheaf & integrity suite
     ├── test_darksnail_gemma4.py                 # Gemma 4 31B p-RoPE & Bridge-Aware r>=5 router calibration verification
     ├── test_gemma4_qasper_dec2026.py            # v0.3.0 KV-grouped D-LSA, Stiefel-AdamW, 16-pt IG Blind-Head, COBS & Wagner suite
+    ├── test_gcs_fast_loader.py                  # Bounded-RAM parallel byte-range GCS / safetensors streaming loader suite
     ├── test_hooks.py                            # Mechanistic Interpretability & Spherical Lie-Steering Hook verification
-    └── test_verified_block_sparse.py            # Verified physical block-sparse kernel & Rust SparseRouteArena parity suite
+    ├── test_neuron_surgery.py                   # Gemma4ArchitectureGuard, p-RoPE q_nope/MLP localization & 0.0-error rollback suite
+    ├── test_synthetic_pomdp_curriculum.py       # Zero-leakage 5-family 64x64 grid-POMDP generator & format/content evaluator suite
+    ├── test_verified_block_sparse.py            # Verified physical block-sparse kernel & Rust SparseRouteArena parity suite
+    └── test_weight_space.py                     # Orthogonal Block-Hadamard + PCA-8 RotatedBitPlaneQ8LMHead & delta-only safetensors suite
 ```
 
 ### Mechanistic Interpretability & Standalone Hooks (`darksnail.hooks`)

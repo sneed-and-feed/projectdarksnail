@@ -1,6 +1,6 @@
 name = "darksnail-formalization"
 version = "0.2.0"
-defaultTargets = ["OcclusionTriad", "BlockBridge", "ColdKVBitPlane"]
+defaultTargets = ["OcclusionTriad", "BlockBridge", "ColdKVBitPlane", "WeightSpaceSurgery"]
 
 [lean_options]
 pp.unicode.fun = true
@@ -21,4 +21,8 @@ srcDir = "."
 
 [[lean_lib]]
 name = "ColdKVBitPlane"
+srcDir = "."
+
+[[lean_lib]]
+name = "WeightSpaceSurgery"
 srcDir = "."
