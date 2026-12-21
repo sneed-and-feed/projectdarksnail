@@ -1499,3 +1499,101 @@ def test_collect_on_policy_candidates_and_apex_self_play_integration():
         )
     assert model.training is True
     assert model.is_gradient_checkpointing is True
+
+
+def test_apex_shared_prefix_masking_protects_valid_predicate_prefix():
+    """
+    When a hard negative shares a long valid prefix with an accepted winner on the same prompt
+    (e.g. `@latch_guard(action=A6(14,27), ..., effect=` differing only on `delta_neg` vs `delta_pos`),
+    `apex_mask_shared_prefix=True` MUST mask out the shared prefix so APEX penalizes ONLY
+    the divergent suffix tokens (and skips negatives that are strict prefixes of a winner).
+    """
+    transitions = _build_arc3_transitions()
+    prompt_ids = [1, 2, 3, 4]
+    shared_prefix = [10, 11, 12, 13, 14, 15]
+    good_comp = shared_prefix + [20, 21]
+    bad_comp = shared_prefix + [30, 31]
+    strict_prefix_neg = shared_prefix  # exact prefix of good_comp -> skipped by APEX!
+
+    good_cand = CandidateCompletion(
+        prompt_ids=prompt_ids,
+        completion_ids=good_comp,
+        completion_text="@fluent(color=2, op=conserved) @fluent(color=3, op=delta_pos)",
+        transitions=transitions,
+        vision_margin=0.5,
+        source_tag="synthetic_train",
+        split="train",
+    )
+    bad_cand = CandidateCompletion(
+        prompt_ids=prompt_ids,
+        completion_ids=bad_comp,
+        completion_text="@fluent(color=3, op=conserved) @fluent(color=2, op=delta_pos)",
+        transitions=transitions,
+        vision_margin=0.05,
+        source_tag="synthetic_train",
+        split="train",
+    )
+    prefix_only_bad = CandidateCompletion(
+        prompt_ids=prompt_ids,
+        completion_ids=strict_prefix_neg,
+        completion_text="@fluent(color=3, op=conserved) @fluent(color=2, op=delta_pos)",
+        transitions=transitions,
+        vision_margin=0.05,
+        source_tag="synthetic_train",
+        split="train",
+    )
+
+    # 1. Strict prefix negative is skipped cleanly (apex_neg_loss == 0.0)
+    m_skip = _SyntheticLlamaCausalLM(vocab_size=64, d_model=32, num_layers=2, seed=414)
+    inject_stiefel_lora(
+        m_skip,
+        StiefelLoRAConfig(
+            rank=4, alpha=8.0, target_modules=("q_proj", "o_proj"), only_global_layers=False, seed=11
+        ),
+    )
+    t_skip = VerifierGatedAutoTuner(m_skip, lr=2e-2, lr_a=1e-2)
+    r_skip = t_skip.tune_step(
+        [good_cand, prefix_only_bad],
+        beta_kl=0.01,
+        apex_neg_weight=0.5,
+        apex_mask_shared_prefix=True,
+    )
+    assert r_skip.updated is True
+    assert r_skip.num_accepted == 1 and r_skip.num_rejected == 1
+    assert r_skip.apex_neg_loss == 0.0
+
+    # 2. Divergent suffix negative: shared prefix log-prob rises while divergent suffix drops!
+    m_div = _SyntheticLlamaCausalLM(vocab_size=64, d_model=32, num_layers=2, seed=415)
+    inject_stiefel_lora(
+        m_div,
+        StiefelLoRAConfig(
+            rank=4, alpha=8.0, target_modules=("q_proj", "o_proj"), only_global_layers=False, seed=12
+        ),
+    )
+    t_div = VerifierGatedAutoTuner(m_div, lr=3e-2, lr_a=2e-2)
+    p_t = torch.tensor(prompt_ids, dtype=torch.long)
+    pref_t = torch.tensor(shared_prefix, dtype=torch.long)
+    p_pref_t = torch.tensor(prompt_ids + shared_prefix, dtype=torch.long)
+    good_suf_t = torch.tensor([20, 21], dtype=torch.long)
+    bad_suf_t = torch.tensor([30, 31], dtype=torch.long)
+
+    prefix_before = _completion_mean_log_prob(m_div, p_t, pref_t)
+    bad_suffix_before = _completion_mean_log_prob(m_div, p_pref_t, bad_suf_t)
+    good_suffix_before = _completion_mean_log_prob(m_div, p_pref_t, good_suf_t)
+
+    for _ in range(10):
+        rec = t_div.tune_step(
+            [good_cand, bad_cand],
+            beta_kl=0.01,
+            apex_neg_weight=0.35,
+            apex_mask_shared_prefix=True,
+        )
+        assert rec.updated is True and rec.apex_neg_loss > 0.0
+
+    prefix_after = _completion_mean_log_prob(m_div, p_t, pref_t)
+    bad_suffix_after = _completion_mean_log_prob(m_div, p_pref_t, bad_suf_t)
+    good_suffix_after = _completion_mean_log_prob(m_div, p_pref_t, good_suf_t)
+
+    assert prefix_after > prefix_before + 0.1
+    assert good_suffix_after > good_suffix_before + 0.1
+    assert bad_suffix_after < bad_suffix_before - 0.05

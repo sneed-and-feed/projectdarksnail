@@ -1758,6 +1758,7 @@ class VerifierGatedAutoTuner:
         apex_neg_weight: float = 0.0,
         apex_beta: float = 0.5,
         max_negatives: int = 16,
+        apex_mask_shared_prefix: bool = True,
         use_asft_weighting: bool = False,
     ) -> AutoTuneStepReceipt:
         """
@@ -1906,8 +1907,16 @@ class VerifierGatedAutoTuner:
 
         # Optional APEX contrastive negative push (arXiv:2612.28864v1) on non-leakage rejected candidates
         if float(apex_neg_weight) > 0.0 and int(max_negatives) > 0:
+            winner_seqs_by_prompt: Dict[Tuple[int, ...], List[List[int]]] = {}
+            if apex_mask_shared_prefix:
+                for w in winners:
+                    p_key = tuple(int(t) for t in _to_1d_long_tensor(w.candidate.prompt_ids, torch.device("cpu")).tolist())
+                    c_list = [int(t) for t in _to_1d_long_tensor(w.candidate.completion_ids, torch.device("cpu")).tolist()]
+                    if c_list:
+                        winner_seqs_by_prompt.setdefault(p_key, []).append(c_list)
+
             neg_cap = int(max_negatives)
-            valid_negatives: List[Tuple[torch.Tensor, torch.Tensor]] = []
+            valid_negatives: List[Tuple[torch.Tensor, torch.Tensor, int]] = []
             for sc in scored:
                 if sc.accepted or sc.leakage_blocked:
                     continue
@@ -1920,14 +1929,33 @@ class VerifierGatedAutoTuner:
                     continue
                 if int(p_ids.numel()) + int(c_ids.numel()) < 2:
                     continue
-                valid_negatives.append((p_ids, c_ids))
+
+                shared_prefix = 0
+                if apex_mask_shared_prefix and winner_seqs_by_prompt:
+                    p_key = tuple(int(t) for t in p_ids.detach().cpu().tolist())
+                    pos_seqs = winner_seqs_by_prompt.get(p_key)
+                    if pos_seqs:
+                        neg_list = [int(t) for t in c_ids.detach().cpu().tolist()]
+                        for pos_list in pos_seqs:
+                            lcp = 0
+                            lim = min(len(neg_list), len(pos_list))
+                            while lcp < lim and neg_list[lcp] == pos_list[lcp]:
+                                lcp += 1
+                            if lcp > shared_prefix:
+                                shared_prefix = lcp
+                target_len = int(c_ids.numel()) if int(p_ids.numel()) > 0 else max(0, int(c_ids.numel()) - 1)
+                eff_start = shared_prefix if int(p_ids.numel()) > 0 else max(0, shared_prefix - 1)
+                if eff_start >= target_len:
+                    # Entire negative completion is an exact prefix of a verified winner; skip pushing it down!
+                    continue
+                valid_negatives.append((p_ids, c_ids, eff_start))
                 if len(valid_negatives) >= neg_cap:
                     break
 
             if valid_negatives:
                 neg_scale = float(apex_neg_weight) / float(max(1, len(valid_negatives)))
                 beta_val = float(apex_beta)
-                for p_ids, c_ids in valid_negatives:
+                for p_ids, c_ids, eff_start in valid_negatives:
                     full_ids = torch.cat([p_ids, c_ids], dim=0).unsqueeze(0)
                     lp = int(p_ids.numel())
                     lc = int(c_ids.numel())
@@ -1947,14 +1975,19 @@ class VerifierGatedAutoTuner:
                         ref_slice = ref_logits[:, :-1, :].float()
                         target_slice = c_ids[1:].unsqueeze(0)
 
+                    # Mask out leading tokens shared with an accepted winner (e.g. `@latch_guard(...)`)
+                    cur_div = cur_slice[:, eff_start:, :]
+                    ref_div = ref_slice[:, eff_start:, :]
+                    tgt_div = target_slice[:, eff_start:]
+
                     logp_cur = -F.cross_entropy(
-                        cur_slice.reshape(-1, cur_slice.shape[-1]),
-                        target_slice.reshape(-1),
+                        cur_div.reshape(-1, cur_div.shape[-1]),
+                        tgt_div.reshape(-1),
                     )
                     with torch.no_grad():
                         logp_ref = -F.cross_entropy(
-                            ref_slice.reshape(-1, ref_slice.shape[-1]),
-                            target_slice.reshape(-1),
+                            ref_div.reshape(-1, ref_div.shape[-1]),
+                            tgt_div.reshape(-1),
                         )
 
                     delta_neg = logp_cur - logp_ref
