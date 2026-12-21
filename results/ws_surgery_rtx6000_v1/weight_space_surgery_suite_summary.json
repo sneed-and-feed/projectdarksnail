@@ -1,0 +1,507 @@
+{
+  "run_stamp": "20261221_021457",
+  "branch": "feat/weight-space-surgery-stiefel-lora",
+  "backbone": "/mnt/models/gemma-4-31B-it",
+  "resolved_model_source": "/mnt/models/gemma-4-31B-it",
+  "total_output_bytes": 64568735,
+  "total_output_mb": 61.578,
+  "tmpfs_hygiene_pass": true,
+  "files": [
+    {
+      "name": "auto_finetune_receipt.json",
+      "bytes": 9941
+    },
+    {
+      "name": "darksnail_weight_space_surgery_colab_executed_20261221_021443.ipynb",
+      "bytes": 201403
+    },
+    {
+      "name": "gemma4_arc3_dsl_stiefel_lora.safetensors",
+      "bytes": 27859264
+    },
+    {
+      "name": "gemma4_lmhead_transform.safetensors",
+      "bytes": 8609712
+    },
+    {
+      "name": "gemma4_neuron_surgery_patch.safetensors",
+      "bytes": 25248
+    },
+    {
+      "name": "gemma4_sparse_coadapt_stiefel_lora.safetensors",
+      "bytes": 27859264
+    },
+    {
+      "name": "neuron_surgery_receipt.json",
+      "bytes": 1066
+    },
+    {
+      "name": "weight_space_lmhead_receipt.json",
+      "bytes": 2837
+    }
+  ],
+  "track1_weight_space": {
+    "skipped": false,
+    "vocab_size": 262144,
+    "hidden_size": 5376,
+    "num_hidden_states": 100,
+    "pca_rank": 8,
+    "block_size": 256,
+    "transform_safetensors_bytes": 8609712,
+    "dense_bf16_b1": {
+      "p50_ms": 1.8996959924697876,
+      "p95_ms": 1.904086410999298,
+      "per_token_p50_ms": 1.8996959924697876
+    },
+    "dense_bf16_batch": {
+      "p50_ms": 2.5384960174560547,
+      "p95_ms": 2.5430545091629027,
+      "per_token_p50_ms": 0.025384960174560548
+    },
+    "rotated_bitplane_b1_latency": {
+      "p50_ms": 2.471951961517334,
+      "p95_ms": 2.4937022924423218,
+      "p99_ms": 2.4952587842941285,
+      "mean_ms": 2.4733311533927917,
+      "min_ms": 2.455519914627075,
+      "max_ms": 2.49564790725708,
+      "per_token_p50_ms": 2.471951961517334,
+      "per_token_p95_ms": 2.4937022924423218,
+      "tokens_per_sec": 404.53860575275087,
+      "batch_size": 1,
+      "warmup": 5,
+      "iters": 20,
+      "mode": "argmax",
+      "device": "cuda:0",
+      "used_triton": true,
+      "use_tensorcore_stage1": false,
+      "prune_rate": 0.6485214233398438,
+      "survivors": 92138,
+      "dram_reduction_ratio": 1.1187615463494487
+    },
+    "rotated_bitplane_batch_latency": {
+      "p50_ms": 225.7308807373047,
+      "p95_ms": 226.27833709716796,
+      "p99_ms": 226.2928500366211,
+      "mean_ms": 225.82631072998046,
+      "min_ms": 225.6544647216797,
+      "max_ms": 226.29647827148438,
+      "per_token_p50_ms": 2.2573088073730467,
+      "per_token_p95_ms": 2.26278337097168,
+      "tokens_per_sec": 443.0054039277658,
+      "batch_size": 100,
+      "warmup": 5,
+      "iters": 10,
+      "mode": "argmax",
+      "device": "cuda:0",
+      "used_triton": true,
+      "use_tensorcore_stage1": true,
+      "prune_rate": 0.2563330078125,
+      "survivors": 194948,
+      "dram_reduction_ratio": 0.7775806265690535
+    },
+    "b1_speedup_vs_dense_bf16": 0.769,
+    "batch_speedup_vs_dense_bf16": 0.011,
+    "comparison": {
+      "vocab_size": 262144,
+      "hidden_size": 5376,
+      "batch_size": 100,
+      "transform_mode": "block_hadamard",
+      "mean_centered": true,
+      "pca_rank": 8,
+      "transform_bytes": 8609024,
+      "unrotated_prune_rate": 0.2382010269165039,
+      "rotated_prune_rate": 0.2563330078125,
+      "prune_rate_gain": 0.018131980895996103,
+      "unrotated_avg_survivors": 199701.03,
+      "rotated_avg_survivors": 194947.84,
+      "unrotated_dram_reduction_ratio": 0.7700786172782895,
+      "rotated_dram_reduction_ratio": 0.7775806265690535,
+      "unrotated_mean_rho_lo": 0.023103652521967888,
+      "rotated_mean_rho_lo": 0.02160033956170082,
+      "rho_lo_reduction_ratio": 1.0695967281427632,
+      "rotated_q8_argmax_parity": 1.0,
+      "rotated_q8_topk_parity": 1.0,
+      "unrotated_fp32_argmax_parity": 1.0,
+      "rotated_fp32_argmax_parity": 1.0,
+      "rotated_max_logit_err_vs_q8": 4.76837158203125e-06,
+      "unrotated_max_logit_err_vs_fp32": 0.39310503005981445,
+      "rotated_max_logit_err_vs_fp32": 0.32813596725463867
+    }
+  },
+  "track2_neuron_surgery": {
+    "skipped": false,
+    "total_layers": 60,
+    "global_layers": 10,
+    "k_eq_v_layers": 10,
+    "surgery_layers": [
+      29,
+      35,
+      41
+    ],
+    "n_pos_train": 12,
+    "n_neg_train": 5,
+    "wagner_layer": 29,
+    "wagner_fit_stats": {
+      "train_loss": 0.017418403178453445,
+      "train_accuracy": 1.0,
+      "train_auroc": 1.0,
+      "calibrated_threshold": 0.4488798015750945,
+      "train_false_abstention_rate": 0.0,
+      "train_abstention_recall": 1.0,
+      "train_abstention_f1": 1.0
+    },
+    "plan_summary": {
+      "name": "gemma4_qasper_train_contrastive_surgery",
+      "model_id": "/mnt/models/gemma-4-31B-it",
+      "num_edits": 7,
+      "layers": [
+        29,
+        35,
+        41
+      ],
+      "kinds": {
+        "mlp_column_dampen": 3,
+        "q_nope_subspace_steer": 3,
+        "residual_subspace_project": 1
+      }
+    },
+    "patch_safetensors_bytes": 25248,
+    "num_modified_elements": 88338432,
+    "backup_bytes": 176676864,
+    "patched_logit_max_delta": 0.8125,
+    "revert_logit_max_err": 0.0,
+    "prope_nope_energy_fraction": {
+      "29": 0.971432,
+      "35": 0.964321,
+      "41": 0.979487
+    }
+  },
+  "track3_auto_finetune": {
+    "skipped": false,
+    "v5_sidecar_layers_loaded": 0,
+    "injection": {
+      "num_adapter_modules": 20,
+      "module_names": [
+        "model.language_model.layers.5.self_attn.q_proj",
+        "model.language_model.layers.5.self_attn.o_proj",
+        "model.language_model.layers.11.self_attn.q_proj",
+        "model.language_model.layers.11.self_attn.o_proj",
+        "model.language_model.layers.17.self_attn.q_proj",
+        "model.language_model.layers.17.self_attn.o_proj",
+        "model.language_model.layers.23.self_attn.q_proj",
+        "model.language_model.layers.23.self_attn.o_proj",
+        "model.language_model.layers.29.self_attn.q_proj",
+        "model.language_model.layers.29.self_attn.o_proj",
+        "model.language_model.layers.35.self_attn.q_proj",
+        "model.language_model.layers.35.self_attn.o_proj",
+        "model.language_model.layers.41.self_attn.q_proj",
+        "model.language_model.layers.41.self_attn.o_proj",
+        "model.language_model.layers.47.self_attn.q_proj",
+        "model.language_model.layers.47.self_attn.o_proj",
+        "model.language_model.layers.53.self_attn.q_proj",
+        "model.language_model.layers.53.self_attn.o_proj",
+        "model.language_model.layers.59.self_attn.q_proj",
+        "model.language_model.layers.59.self_attn.o_proj"
+      ],
+      "skipped_modules": [
+        [
+          "layers.5.self_attn.k_proj",
+          "attention_k_eq_v"
+        ],
+        [
+          "layers.11.self_attn.k_proj",
+          "attention_k_eq_v"
+        ],
+        [
+          "layers.17.self_attn.k_proj",
+          "attention_k_eq_v"
+        ],
+        [
+          "layers.23.self_attn.k_proj",
+          "attention_k_eq_v"
+        ],
+        [
+          "layers.29.self_attn.k_proj",
+          "attention_k_eq_v"
+        ],
+        [
+          "layers.35.self_attn.k_proj",
+          "attention_k_eq_v"
+        ],
+        [
+          "layers.41.self_attn.k_proj",
+          "attention_k_eq_v"
+        ],
+        [
+          "layers.47.self_attn.k_proj",
+          "attention_k_eq_v"
+        ],
+        [
+          "layers.53.self_attn.k_proj",
+          "attention_k_eq_v"
+        ],
+        [
+          "layers.59.self_attn.k_proj",
+          "attention_k_eq_v"
+        ]
+      ],
+      "max_stiefel_error": 4.502339379541809e-06,
+      "mean_stiefel_error": 3.703626589413034e-06,
+      "enabled_count": 20
+    },
+    "footprint": {
+      "num_adapter_modules": 20,
+      "adapter_params": 6963200,
+      "trainable_params": 6963200,
+      "total_params": 31299742192,
+      "trainable_ratio": 0.0002224682860736069,
+      "adapter_bytes": 27852800,
+      "estimated_safetensors_bytes": 27858176,
+      "adapter_mb": 26.5625,
+      "estimated_safetensors_mb": 26.567626953125,
+      "max_adapter_bytes": 536870912,
+      "within_budget": true
+    },
+    "step0_homotopy_max_err": 0.0,
+    "sparse_coadapt": {
+      "sparse_req_depth": 5,
+      "steps": 16,
+      "n_train_docs": 16,
+      "kl_before": 1.971208095550537,
+      "kl_after": 1.318930745124817,
+      "max_stiefel_error": 2.028340895776637e-05,
+      "adapter_safetensors_bytes": 27859264
+    },
+    "verifier_gated_loop_b": {
+      "n_train_episodes": 64,
+      "n_val_episodes": 20,
+      "num_steps": 8,
+      "total_accepted": 128,
+      "total_rejected": 166,
+      "val_before": {
+        "num_episodes": 20,
+        "num_parsed_episodes": 0,
+        "num_clean_pass_episodes": 0,
+        "total_parsed_rules": 0,
+        "total_verified_rules": 0,
+        "total_rejected_rules": 0,
+        "parse_rate": 0.0,
+        "verified_rule_rate": 0.0,
+        "episode_clean_pass_rate": 0.0,
+        "mean_retrodiction_acc": 0.0,
+        "per_family": {
+          "cavity_subgoal": {
+            "num_episodes": 4,
+            "num_parsed_episodes": 0,
+            "num_clean_pass_episodes": 0,
+            "total_parsed_rules": 0,
+            "total_verified_rules": 0,
+            "total_rejected_rules": 0,
+            "parse_rate": 0.0,
+            "verified_rule_rate": 0.0,
+            "episode_clean_pass_rate": 0.0,
+            "mean_retrodiction_acc": 0.0
+          },
+          "fluent_conservation": {
+            "num_episodes": 4,
+            "num_parsed_episodes": 0,
+            "num_clean_pass_episodes": 0,
+            "total_parsed_rules": 0,
+            "total_verified_rules": 0,
+            "total_rejected_rules": 0,
+            "parse_rate": 0.0,
+            "verified_rule_rate": 0.0,
+            "episode_clean_pass_rate": 0.0,
+            "mean_retrodiction_acc": 0.0
+          },
+          "fluent_delta": {
+            "num_episodes": 4,
+            "num_parsed_episodes": 0,
+            "num_clean_pass_episodes": 0,
+            "total_parsed_rules": 0,
+            "total_verified_rules": 0,
+            "total_rejected_rules": 0,
+            "parse_rate": 0.0,
+            "verified_rule_rate": 0.0,
+            "episode_clean_pass_rate": 0.0,
+            "mean_retrodiction_acc": 0.0
+          },
+          "latch_guard": {
+            "num_episodes": 4,
+            "num_parsed_episodes": 0,
+            "num_clean_pass_episodes": 0,
+            "total_parsed_rules": 0,
+            "total_verified_rules": 0,
+            "total_rejected_rules": 0,
+            "parse_rate": 0.0,
+            "verified_rule_rate": 0.0,
+            "episode_clean_pass_rate": 0.0,
+            "mean_retrodiction_acc": 0.0
+          },
+          "spatial_focus_hud": {
+            "num_episodes": 4,
+            "num_parsed_episodes": 0,
+            "num_clean_pass_episodes": 0,
+            "total_parsed_rules": 0,
+            "total_verified_rules": 0,
+            "total_rejected_rules": 0,
+            "parse_rate": 0.0,
+            "verified_rule_rate": 0.0,
+            "episode_clean_pass_rate": 0.0,
+            "mean_retrodiction_acc": 0.0
+          }
+        }
+      },
+      "val_after": {
+        "num_episodes": 20,
+        "num_parsed_episodes": 0,
+        "num_clean_pass_episodes": 0,
+        "total_parsed_rules": 0,
+        "total_verified_rules": 0,
+        "total_rejected_rules": 0,
+        "parse_rate": 0.0,
+        "verified_rule_rate": 0.0,
+        "episode_clean_pass_rate": 0.0,
+        "mean_retrodiction_acc": 0.0,
+        "per_family": {
+          "cavity_subgoal": {
+            "num_episodes": 4,
+            "num_parsed_episodes": 0,
+            "num_clean_pass_episodes": 0,
+            "total_parsed_rules": 0,
+            "total_verified_rules": 0,
+            "total_rejected_rules": 0,
+            "parse_rate": 0.0,
+            "verified_rule_rate": 0.0,
+            "episode_clean_pass_rate": 0.0,
+            "mean_retrodiction_acc": 0.0
+          },
+          "fluent_conservation": {
+            "num_episodes": 4,
+            "num_parsed_episodes": 0,
+            "num_clean_pass_episodes": 0,
+            "total_parsed_rules": 0,
+            "total_verified_rules": 0,
+            "total_rejected_rules": 0,
+            "parse_rate": 0.0,
+            "verified_rule_rate": 0.0,
+            "episode_clean_pass_rate": 0.0,
+            "mean_retrodiction_acc": 0.0
+          },
+          "fluent_delta": {
+            "num_episodes": 4,
+            "num_parsed_episodes": 0,
+            "num_clean_pass_episodes": 0,
+            "total_parsed_rules": 0,
+            "total_verified_rules": 0,
+            "total_rejected_rules": 0,
+            "parse_rate": 0.0,
+            "verified_rule_rate": 0.0,
+            "episode_clean_pass_rate": 0.0,
+            "mean_retrodiction_acc": 0.0
+          },
+          "latch_guard": {
+            "num_episodes": 4,
+            "num_parsed_episodes": 0,
+            "num_clean_pass_episodes": 0,
+            "total_parsed_rules": 0,
+            "total_verified_rules": 0,
+            "total_rejected_rules": 0,
+            "parse_rate": 0.0,
+            "verified_rule_rate": 0.0,
+            "episode_clean_pass_rate": 0.0,
+            "mean_retrodiction_acc": 0.0
+          },
+          "spatial_focus_hud": {
+            "num_episodes": 4,
+            "num_parsed_episodes": 0,
+            "num_clean_pass_episodes": 0,
+            "total_parsed_rules": 0,
+            "total_verified_rules": 0,
+            "total_rejected_rules": 0,
+            "parse_rate": 0.0,
+            "verified_rule_rate": 0.0,
+            "episode_clean_pass_rate": 0.0,
+            "mean_retrodiction_acc": 0.0
+          }
+        }
+      },
+      "steps": [
+        {
+          "updated": false,
+          "rolled_back": true,
+          "num_accepted": 16,
+          "num_rejected": 20,
+          "nll_loss": 3.0617612544447184,
+          "kl_loss": 0.0,
+          "max_stiefel_error": 4.502339379541809e-06
+        },
+        {
+          "updated": false,
+          "rolled_back": true,
+          "num_accepted": 16,
+          "num_rejected": 21,
+          "nll_loss": 3.489635983482003,
+          "kl_loss": 0.0,
+          "max_stiefel_error": 4.502339379541809e-06
+        },
+        {
+          "updated": false,
+          "rolled_back": true,
+          "num_accepted": 16,
+          "num_rejected": 21,
+          "nll_loss": 3.1356853656470776,
+          "kl_loss": 0.0,
+          "max_stiefel_error": 4.502339379541809e-06
+        },
+        {
+          "updated": true,
+          "rolled_back": false,
+          "num_accepted": 16,
+          "num_rejected": 20,
+          "nll_loss": 3.3502400685101748,
+          "kl_loss": 0.0,
+          "max_stiefel_error": 1.8378837921773084e-05
+        },
+        {
+          "updated": false,
+          "rolled_back": true,
+          "num_accepted": 16,
+          "num_rejected": 22,
+          "nll_loss": 2.934560429304838,
+          "kl_loss": 0.11205826114746742,
+          "max_stiefel_error": 1.8378837921773084e-05
+        },
+        {
+          "updated": false,
+          "rolled_back": true,
+          "num_accepted": 16,
+          "num_rejected": 20,
+          "nll_loss": 2.871759654954076,
+          "kl_loss": 0.056735363585175946,
+          "max_stiefel_error": 1.8378837921773084e-05
+        },
+        {
+          "updated": true,
+          "rolled_back": false,
+          "num_accepted": 16,
+          "num_rejected": 21,
+          "nll_loss": 2.8950511664152145,
+          "kl_loss": 0.1378775672055781,
+          "max_stiefel_error": 1.7834443497122265e-05
+        },
+        {
+          "updated": false,
+          "rolled_back": true,
+          "num_accepted": 16,
+          "num_rejected": 21,
+          "nll_loss": 2.511898584663868,
+          "kl_loss": 0.11166955603403039,
+          "max_stiefel_error": 1.7834443497122265e-05
+        }
+      ],
+      "adapter_safetensors_bytes": 27859264
+    }
+  }
+}
