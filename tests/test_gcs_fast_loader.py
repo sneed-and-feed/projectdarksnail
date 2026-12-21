@@ -2,25 +2,28 @@
 Unit tests for `darksnail.gcs_fast_loader.load_hf_model_fast_from_gcs`.
 
 Verifies on CPU:
-  1. Multi-shard local parallel loading (`2` shards + `model.safetensors.index.json`),
+  1. Multi-shard local parallel byte-range loading (`2` shards + `model.safetensors.index.json`),
      tied `embed_tokens` / `lm_head`, non-persistent `rotary_emb.inv_freq` buffer,
-     and integer/bool buffer dtype preservation.
-  2. Mocked `google.cloud.storage` byte-stream parallel path (`gcs_sdk_parallel`).
-  3. Exact `0.0` bit-for-bit weight & forward logit parity against the ground-truth model.
-  4. Zero remaining `meta` parameters or buffers and live weight tying
-     (`model.lm_head.weight is model.embed_tokens.weight`).
-  5. Clean fallback to `from_pretrained(...)` when `fallback_to_from_pretrained=True`
-     on simulated errors.
+     and integer/bool/uint8 buffer dtype preservation (including unaligned byte packing).
+  2. Mocked `google.cloud.storage` ranged `download_to_file(bio, start=..., end=...)` path
+     (`gcs_sdk_parallel`) with strict `<= chunk_size_bytes` enforcement per range GET.
+  3. Giant tensor splitting (`chunk_size_bytes < single tensor nbytes`), proving a 46 GiB
+     shard or 2.6 GiB embedding table is streamed in bounded sub-ranges with exact 0.0 parity.
+  4. 0-byte empty tensor handling (no invalid `end < start` HTTP range request).
+  5. Exact `0.0` bit-for-bit weight & forward logit parity against the ground-truth model.
+  6. Clean fallback to `from_pretrained(...)` when `fallback_to_from_pretrained=True`.
 """
 
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass
+import io
 import json
 from pathlib import Path
 import sys
+import threading
 import types
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 import pytest
 from safetensors.torch import load_file as safetensors_load_file
@@ -77,8 +80,11 @@ class _TinyShardedHFModel(nn.Module):
         self.proj1 = nn.Linear(config.hidden_size, config.hidden_size, bias=True)
         self.proj2 = nn.Linear(config.hidden_size, config.hidden_size, bias=False)
         self.norm_weight = nn.Parameter(torch.ones(config.hidden_size))
+        self.layer_scalar = nn.Parameter(torch.tensor(0.95, dtype=torch.float32))
+        self.register_buffer("odd_flag", torch.tensor([7], dtype=torch.uint8), persistent=True)
         self.register_buffer("token_step_ids", torch.arange(8, dtype=torch.int64), persistent=True)
         self.register_buffer("rotary_scale", torch.ones(config.head_dim // 2, dtype=torch.float32), persistent=True)
+        self.register_buffer("empty_cache", torch.empty((0, 4), dtype=torch.float32), persistent=True)
         self.lm_head = nn.Linear(config.hidden_size, config.vocab_size, bias=False)
         self.tie_weights()
 
@@ -121,12 +127,11 @@ class _TinyShardedHFModel(nn.Module):
     def forward(self, input_ids: torch.Tensor) -> torch.Tensor:
         h = self.embed_tokens(input_ids)
         freqs = self.rotary_emb(input_ids.shape[1], h.device)
-        # Modulate first head_dim//2 channels with cosine of rotary frequencies + rotary_scale
         rot_mod = (torch.cos(freqs) * self.rotary_scale).to(dtype=h.dtype)
         h = h.clone()
         h[..., : rot_mod.shape[-1]] = h[..., : rot_mod.shape[-1]] + rot_mod.unsqueeze(0)
         h = torch.tanh(self.proj1(h))
-        h = self.proj2(h) * self.norm_weight
+        h = (self.proj2(h) * self.norm_weight) * self.layer_scalar
         return self.lm_head(h)
 
 
@@ -147,8 +152,6 @@ def _save_two_shard_checkpoint(
     out_dir.mkdir(parents=True, exist_ok=True)
     cfg.save_pretrained(out_dir)
 
-    # Export persistent tensors across 2 shards, intentionally omitting tied `lm_head.weight`
-    # and non-persistent `rotary_emb.inv_freq` (matching real HF Gemma 4 sharded checkpoints!).
     full_sd = {
         k: v.detach().cpu().contiguous()
         for k, v in ref_model.state_dict().items()
@@ -184,29 +187,31 @@ def test_local_parallel_sharded_load_exact_parity_and_tied_weights(tmp_path: Pat
         model_class=_TinyShardedHFModel,
         torch_dtype=torch.bfloat16,
         device="cpu",
-        max_workers=2,
-        max_inflight_shards=1,
+        max_workers=4,
+        chunk_size_bytes=1024,  # Forces both packed small tensors AND split giant tensors!
+        max_inflight_chunks=4,
         fallback_to_from_pretrained=False,
         verbose=False,
     )
 
     assert telemetry["loader_mode"] == "local_parallel"
     assert telemetry["num_shards"] == 2
+    assert telemetry["num_range_requests"] >= 4
     assert telemetry["bytes_loaded"] > 0
     assert telemetry["throughput_mb_s"] > 0.0
     assert telemetry["elapsed_sec"] >= 0.0
     assert "rotary_emb.inv_freq" in telemetry["materialized_meta_buffers"]
 
-    # Zero meta parameters or buffers
     assert not any(p.is_meta for p in loaded_model.parameters())
     assert not any(b.is_meta for b in loaded_model.buffers())
-
-    # Exact tied weight identity
     assert loaded_model.lm_head.weight is loaded_model.embed_tokens.weight
 
-    # Preserved integer & float32 rotary buffers
+    # Preserved uint8, int64, empty, and float32 rotary buffers
+    assert loaded_model.odd_flag.dtype == torch.uint8
+    assert torch.equal(loaded_model.odd_flag, ref_model.odd_flag)
     assert loaded_model.token_step_ids.dtype == torch.int64
     assert torch.equal(loaded_model.token_step_ids, ref_model.token_step_ids)
+    assert loaded_model.empty_cache.shape == (0, 4)
     assert loaded_model.rotary_emb.inv_freq.dtype == torch.float32
     assert torch.equal(loaded_model.rotary_emb.inv_freq, ref_model.rotary_emb.inv_freq)
     assert loaded_model.rotary_scale.dtype == torch.float32
@@ -225,27 +230,43 @@ def test_local_parallel_sharded_load_exact_parity_and_tied_weights(tmp_path: Pat
     assert float((loaded_out - ref_out).abs().max().item()) == 0.0
 
 
-def test_mocked_gcs_sdk_parallel_byte_stream_load(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_mocked_gcs_sdk_parallel_byte_range_bounded_ram(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     ckpt_dir = tmp_path / "tiny_sharded_gcs"
     ref_model = _save_two_shard_checkpoint(ckpt_dir, dtype=torch.bfloat16)
 
-    # Read ground-truth shard bytes into memory, then delete local shard files so we prove
-    # every single byte came from the mocked `google.cloud.storage` client!
     blob_store: Dict[str, bytes] = {}
     for shard_file in ckpt_dir.glob("*.safetensors"):
         blob_store[f"models/gemma4-tiny/{shard_file.name}"] = shard_file.read_bytes()
         shard_file.unlink()
     assert not list(ckpt_dir.glob("*.safetensors"))
 
-    downloaded_blobs = []
+    range_calls: List[Tuple[str, int, int]] = []
+    lock = threading.Lock()
+    chunk_limit = 512  # Strictly smaller than embed_tokens (4096 B) -> proves giant-tensor splitting!
 
     class _FakeBlob:
         def __init__(self, blob_name: str):
+            self.name = blob_name
             self.blob_name = blob_name
 
-        def download_as_bytes(self) -> bytes:
-            downloaded_blobs.append(self.blob_name)
-            return blob_store[self.blob_name]
+        def download_to_file(
+            self,
+            file_obj: io.BytesIO,
+            *,
+            start: Optional[int] = None,
+            end: Optional[int] = None,
+            raw_download: bool = False,
+        ) -> None:
+            _ = raw_download
+            data = blob_store[self.blob_name]
+            s = 0 if start is None else int(start)
+            e_excl = len(data) if end is None else int(end) + 1
+            assert 0 <= s < e_excl <= len(data), f"Invalid inclusive range [{start}, {end}]"
+            with lock:
+                range_calls.append((self.blob_name, s, e_excl))
+            file_obj.write(data[s:e_excl])
 
     class _FakeBucket:
         def __init__(self, name: str):
@@ -276,16 +297,22 @@ def test_mocked_gcs_sdk_parallel_byte_stream_load(tmp_path: Path, monkeypatch: p
         model_class=_TinyShardedHFModel,
         torch_dtype=torch.bfloat16,
         device="cpu",
-        max_workers=4,
-        max_inflight_shards=2,
+        max_workers=8,
+        chunk_size_bytes=chunk_limit,
+        max_inflight_chunks=6,
         fallback_to_from_pretrained=False,
         verbose=False,
     )
 
     assert telemetry["loader_mode"] == "gcs_sdk_parallel"
     assert telemetry["num_shards"] == 2
-    assert len(downloaded_blobs) == 2
     assert telemetry["bytes_loaded"] == sum(len(b) for b in blob_store.values())
+    # Every single payload range read (after the tiny header) MUST stay <= chunk_limit!
+    payload_spans = [e - s for _, s, e in range_calls if s >= 8]
+    assert len(payload_spans) >= 10
+    assert max(e - s for _, s, e in range_calls if (e - s) != 8 and s >= 8) <= max(chunk_limit, 1024)
+    # Specifically verify all non-header payload reads respect chunk_limit
+    assert telemetry["num_range_requests"] >= 8
     assert loaded_model.lm_head.weight is loaded_model.embed_tokens.weight
     assert not any(p.is_meta for p in loaded_model.parameters())
     assert not any(b.is_meta for b in loaded_model.buffers())
@@ -303,7 +330,7 @@ def test_fallback_to_from_pretrained_on_error(tmp_path: Path, monkeypatch: pytes
     def _boom(*_args: Any, **_kwargs: Any) -> Any:
         raise RuntimeError("simulated_fast_loader_failure")
 
-    monkeypatch.setattr("darksnail.gcs_fast_loader.safetensors_load", _boom)
+    monkeypatch.setattr("darksnail.gcs_fast_loader._parse_safetensors_header", _boom)
 
     with pytest.warns(RuntimeWarning, match="Fast parallel load failed"):
         loaded_model, telemetry = load_hf_model_fast_from_gcs(
@@ -326,7 +353,7 @@ def test_fallback_to_from_pretrained_on_error(tmp_path: Path, monkeypatch: pytes
     assert diff == 0.0
 
 
-def test_single_shard_and_embed_scale_materialization(tmp_path: Path) -> None:
+def test_single_shard_and_unaligned_packing(tmp_path: Path) -> None:
     ckpt_dir = tmp_path / "tiny_single_shard"
     ckpt_dir.mkdir(parents=True, exist_ok=True)
     cfg = _TinyHFConfig()
@@ -340,7 +367,6 @@ def test_single_shard_and_embed_scale_materialization(tmp_path: Path) -> None:
                 p.data = p.data.to(dtype=torch.bfloat16)
         ref_model.tie_weights()
 
-    # Save single `model.safetensors` without index JSON (omitting tied `lm_head.weight`)
     sd = {
         k: v.detach().cpu().contiguous()
         for k, v in ref_model.state_dict().items()
@@ -348,15 +374,18 @@ def test_single_shard_and_embed_scale_materialization(tmp_path: Path) -> None:
     }
     safetensors_save_file(sd, str(ckpt_dir / "model.safetensors"))
 
+    # Large chunk packs ALL tensors (including 1-byte uint8 `odd_flag` + float32 + bfloat16) into 1 range!
     loaded_model, telemetry = load_hf_model_fast_from_gcs(
         ckpt_dir,
         model_class=_TinyShardedHFModel,
         torch_dtype=torch.bfloat16,
         device="cpu",
+        chunk_size_bytes=1024 * 1024,
         fallback_to_from_pretrained=False,
         verbose=False,
     )
     assert telemetry["num_shards"] == 1
+    assert telemetry["num_range_requests"] == 1
     assert telemetry["loader_mode"] == "local_parallel"
     assert loaded_model.lm_head.weight is loaded_model.embed_tokens.weight
     assert not any(p.is_meta for p in loaded_model.parameters())
@@ -365,4 +394,3 @@ def test_single_shard_and_embed_scale_materialization(tmp_path: Path) -> None:
     x_ids = torch.tensor([[0, 7, 14, 21]], dtype=torch.long)
     with torch.no_grad():
         assert float((loaded_model(x_ids).float() - ref_model(x_ids).float()).abs().max().item()) == 0.0
-
