@@ -68,8 +68,8 @@ Trained on `256` zero-leakage synthetic `64x64` grid-POMDP episodes (`family_wei
 | Stage B1 (Offline APEX, `64` steps) | `91.0%` (`91/100`) | `[83.77%, 95.19%]` | `94.71%` | `100.0%` | `100.0%` | `95.0%` | `95.0%` | `65.0%` | `0 / 64` |
 | Stage B2 (+On-Policy RLVR, `+16` steps) | `90.0%` (`90/100`) | `[82.56%, 94.48%]` | `94.18%` | `100.0%` | `100.0%` | `95.0%` | `95.0%` | `60.0%` | `0 / 16` |
 
-- **`+42.0 pp` clean-pass gain (`49.0% -> 91.0%`)** with completely non-overlapping 95% confidence intervals and **`0 / 80` validation rollbacks**.
-- **`spatial_focus_hud`** jumped `+90.0 pp` (`10% -> 100%`), **`fluent_conservation`** jumped `+65.0 pp` (`30% -> 95%`), and **`latch_guard`** more than doubled (`30% -> 65%`, curing the Stage B1 prefix-collapse observed prior to shared-prefix APEX masking).
+- **Shipped final 80-step Stage B2 sidecar (`gemma4_arc3_dsl_overnight_stiefel_lora.safetensors`):** **`+41.0 pp` clean-pass gain (`49.0% -> 90.0%`, `[82.56%, 94.48%]`)** with completely non-overlapping 95% confidence intervals vs. Step 0 (`[39.42%, 58.65%]`), `94.18%` verified rule rate, and **`0 / 80` validation rollbacks** (`100%` on `fluent_delta` & `spatial_focus_hud`, `95%` on `cavity_subgoal` & `fluent_conservation`, `60%` on `latch_guard`).
+- **Stage B1 (64-step offline APEX) peak & provenance note:** Stage B1 peaked 1 episode higher at **`91.0%` (`91/100`, `+42.0 pp`, `[83.77%, 95.19%]`, `94.71%` verified rule rate, `latch_guard 65.0%`)**, curing the Stage B1 prefix-collapse observed prior to shared-prefix APEX masking. Because Cell 4.1 saved Stage B2 to the same output path during the Pillar 4 run, the pinned file on disk is the final 80-step Stage B2 (`90.0%`) checkpoint; Cell 4.1 has since been updated to write `gemma4_arc3_dsl_stageB1_offline_stiefel_lora.safetensors` separately so future runs preserve both checkpoints.
 
 ### 3.2 Loop A — Sparse-Attention Co-Adaptation & Depth-Stability Audit (`n = 200` LongBench QASPER)
 
@@ -101,6 +101,6 @@ Verified Pillar 4 delta-only sidecars are pinned in [`checkpoints/weight_space_s
 | :--- | :---: | :--- | :--- |
 | `gemma4_lmhead_transform_5bit.safetensors` | `8.21 MiB` | Track 1: `5-bit (4+1)` Block-Hadamard + `PCA-8` LM-head transform | `1.528 ms` (`1.249x` vs. `bf16`), `100/100` `Q8` & `FP32` parity |
 | `gemma4_neuron_surgery_patch.safetensors` | `24.66 KiB` | Track 2: Reversible `L29/35/41` `q_nope` + MLP surgery patch | `0.0` exact revert error, `92.4%–97.2%` `q_nope` energy |
-| `gemma4_arc3_dsl_overnight_stiefel_lora.safetensors` | `18.60 MiB` | Track 3 / Loop B: `L23..L59` `Stiefel-LoRA` POMDP DSL adapter | `49.0% -> 91.0%` (`+42.0 pp`) on `n = 100` held-out episodes |
+| `gemma4_arc3_dsl_overnight_stiefel_lora.safetensors` | `18.60 MiB` | Track 3 / Loop B: Final 80-step `L23..L59` `Stiefel-LoRA` POMDP DSL adapter (Stage B2) | `49.0% -> 90.0%` (`+41.0 pp`, `[82.56%, 94.48%]`) on `n = 100` held-out episodes (`91.0%` at Stage B1 64-step peak) |
 
 To reproduce end-to-end on Google Colab (A100-80GB / H100 / RTX PRO 6000 / B200) or GCP Cloud Run GPU, run [`notebooks/darksnail_weight_space_surgery_overnight_colab.ipynb`](../notebooks/darksnail_weight_space_surgery_overnight_colab.ipynb).
