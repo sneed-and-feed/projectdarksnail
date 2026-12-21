@@ -174,6 +174,14 @@ from .auto_finetune import (
     save_stiefel_lora_adapter,
     surgical_depth_override,
 )
+from .synthetic_pomdp_curriculum import (
+    MECHANIC_FAMILIES,
+    SyntheticCurriculumEpisode,
+    SyntheticGridPOMDPCurriculum,
+    build_verifier_gated_curriculum_split,
+    episodes_to_candidates,
+    evaluate_dsl_completions_on_episodes,
+)
 
 __all__ = [
     # Metadata
@@ -326,6 +334,13 @@ __all__ = [
     "row_stiefel_orthogonality_error",
     "save_stiefel_lora_adapter",
     "surgical_depth_override",
+    # Synthetic Grid-POMDP Curriculum (Zero-Leakage Loop B)
+    "MECHANIC_FAMILIES",
+    "SyntheticCurriculumEpisode",
+    "SyntheticGridPOMDPCurriculum",
+    "build_verifier_gated_curriculum_split",
+    "episodes_to_candidates",
+    "evaluate_dsl_completions_on_episodes",
 ]
 
 

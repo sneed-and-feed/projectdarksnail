@@ -744,7 +744,7 @@ class RotatedBitPlaneQ8LMHead(nn.Module):
             stats = self._annotate_stats(stats)
             return token_ids.reshape(orig_shape), best_logits.reshape(orig_shape), stats
 
-        # General path with exact float32 PCA split
+        # General path with exact float32 PCA split (uses batched Tensor-Core Stage-1 when B >= 16 on CUDA)
         eff_seed_k = min(self.vocab_size, max(1, int(self.head.seed_k if seed_k is None else seed_k)))
         eff_mode = self.head.bound_mode if bound_mode is None else bound_mode
 
@@ -752,32 +752,37 @@ class RotatedBitPlaneQ8LMHead(nn.Module):
         best_logits = torch.empty((B,), dtype=torch.float32, device=x_2d.device)
         survivors_per_token: List[int] = []
         stage2_rows_per_token: List[int] = []
-        stage1_ms = 0.0
-        stage2_ms = 0.0
-        any_triton = False
 
+        t0 = time.perf_counter()
+        s_hi_2d, err_2d, used_tri, used_tc = self.head._stage1_screen_batch_impl(
+            x_rot, bound_mode=eff_mode
+        )
+        assert self.pca_basis is not None and self.pca_coeffs is not None
+        s_pca_2d = torch.matmul(torch.matmul(x_2d, self.pca_basis.t()), self.pca_coeffs.t())
+        s_hi_tot_2d = s_hi_2d + s_pca_2d
+        margin_2d = self.head.safety_eps + 1e-5 * (s_hi_tot_2d.abs() + s_pca_2d.abs() + err_2d)
+        ub_2d = s_hi_tot_2d + err_2d + margin_2d
+        if eff_seed_k >= self.vocab_size:
+            seed_idx_2d = (
+                torch.arange(self.vocab_size, device=x_2d.device, dtype=torch.long)
+                .unsqueeze(0)
+                .expand(B, self.vocab_size)
+            )
+        else:
+            seed_idx_2d = torch.topk(
+                s_hi_tot_2d, k=eff_seed_k, dim=-1, largest=True, sorted=False
+            ).indices
+        t1 = time.perf_counter()
+        stage1_ms = (t1 - t0) * 1000.0
+
+        t2 = time.perf_counter()
+        x_blk_3d = x_rot.reshape(B, self.head.n_blocks, Q8_BLOCK_SIZE)
         for b in range(B):
-            xb = x_2d[b]
-            xb_rot = x_rot[b]
-            xb_blk = xb_rot.reshape(self.head.n_blocks, Q8_BLOCK_SIZE)
+            xb_blk = x_blk_3d[b]
+            s_pca = s_pca_2d[b]
+            ub = ub_2d[b]
+            seed_idx = seed_idx_2d[b]
 
-            t0 = time.perf_counter()
-            s_hi, err, used_tri = self.head.stage1_screen(xb_rot, bound_mode=eff_mode)
-            any_triton = any_triton or used_tri
-            s_pca = self._compute_pca_scores_1d(xb)
-            assert s_pca is not None
-            s_hi_tot = s_hi + s_pca
-            margin = self.head.safety_eps + 1e-5 * (s_hi_tot.abs() + s_pca.abs() + err)
-            ub = s_hi_tot + err + margin
-
-            if eff_seed_k >= self.vocab_size:
-                seed_idx = torch.arange(self.vocab_size, device=x_2d.device, dtype=torch.long)
-            else:
-                seed_idx = torch.topk(s_hi_tot, k=eff_seed_k, largest=True, sorted=False).indices
-            t1 = time.perf_counter()
-            stage1_ms += (t1 - t0) * 1000.0
-
-            t2 = time.perf_counter()
             seed_exact = self.head._stage2_exact_rows_1d(xb_blk, seed_idx) + s_pca[seed_idx]
             best_exact = seed_exact.max()
 
@@ -792,8 +797,8 @@ class RotatedBitPlaneQ8LMHead(nn.Module):
             best_logits[b] = surv_exact[best_local] + mean_shift[b]
             survivors_per_token.append(int(surv_idx.numel()))
             stage2_rows_per_token.append(int(torch.unique(torch.cat([seed_idx, surv_idx])).numel()))
-            t3 = time.perf_counter()
-            stage2_ms += (t3 - t2) * 1000.0
+        t3 = time.perf_counter()
+        stage2_ms = (t3 - t2) * 1000.0
 
         if apply_softcap:
             best_logits = apply_logit_softcap(best_logits, self.softcap)
@@ -805,8 +810,9 @@ class RotatedBitPlaneQ8LMHead(nn.Module):
             stage2_rows_per_token=stage2_rows_per_token,
             stage1_ms=stage1_ms,
             stage2_ms=stage2_ms,
-            used_triton=any_triton,
+            used_triton=used_tri,
             bound_mode=eff_mode,
+            use_tensorcore_stage1=used_tc,
         )
         stats = self._annotate_stats(stats, extra_stage1_bytes=pca_bytes)
         return token_ids.reshape(orig_shape), best_logits.reshape(orig_shape), stats

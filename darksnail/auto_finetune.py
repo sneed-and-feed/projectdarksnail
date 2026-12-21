@@ -1558,8 +1558,8 @@ class VerifierGatedAutoTuner:
 
         dev = _get_module_device(self.model)
         total_adv = sum(w.advantage for w in winners)
-        nll_accum: Optional[torch.Tensor] = None
-        kl_accum: Optional[torch.Tensor] = None
+        nll_total_val = 0.0
+        kl_total_val = 0.0
         valid_terms = 0
 
         self.step_manager.zero_grad(set_to_none=True)
@@ -1605,12 +1605,15 @@ class VerifierGatedAutoTuner:
             weight_i = float(w.advantage) / max(float(total_adv), 1e-8)
             weighted_nll = nll_i * weight_i
             weighted_kl = kl_i * weight_i
+            loss_i = weighted_nll + float(beta_kl) * weighted_kl
+            # Per-winner backward frees activation graphs immediately (16x lower peak VRAM)
+            loss_i.backward()
 
-            nll_accum = weighted_nll if nll_accum is None else (nll_accum + weighted_nll)
-            kl_accum = weighted_kl if kl_accum is None else (kl_accum + weighted_kl)
+            nll_total_val += float(weighted_nll.detach().item())
+            kl_total_val += float(weighted_kl.detach().item())
             valid_terms += 1
 
-        if valid_terms == 0 or nll_accum is None or kl_accum is None:
+        if valid_terms == 0:
             receipt = AutoTuneStepReceipt(
                 updated=False,
                 rolled_back=False,
@@ -1631,8 +1634,7 @@ class VerifierGatedAutoTuner:
             self.history.append(receipt)
             return receipt
 
-        total_loss = nll_accum + float(beta_kl) * kl_accum
-        total_loss.backward()
+        total_loss_val = nll_total_val + float(beta_kl) * kl_total_val
         step_stats = self.step_manager.step()
 
         val_loss_after: Optional[float] = None
@@ -1662,9 +1664,9 @@ class VerifierGatedAutoTuner:
             num_accepted=num_acc,
             num_rejected=num_rej,
             num_leakage_blocked=num_leak,
-            nll_loss=float(nll_accum.detach().item()),
-            kl_loss=float(kl_accum.detach().item()),
-            total_loss=float(total_loss.detach().item()),
+            nll_loss=nll_total_val,
+            kl_loss=kl_total_val,
+            total_loss=total_loss_val,
             val_loss_before=val_loss_before,
             val_loss_after=val_loss_after,
             max_stiefel_error=self.step_manager.max_stiefel_error(),
