@@ -13120,10 +13120,18 @@ class DarkSnailArc3WorldModel(nn.Module):
         d_reasoner: int = 512,
         d_shell: int = 8,
         unroll_steps: int = 4,
+        enable_jepa_sidecar: bool = False,
+        jepa_checkpoint: Optional[str] = None,
+        enable_vljepa_gate: bool = False,
     ):
         super().__init__()
         self.d_reasoner = int(d_reasoner)
         self.d_shell = int(d_shell)
+        self.enable_jepa_sidecar: bool = bool(enable_jepa_sidecar)
+        self.jepa_checkpoint: Optional[str] = str(jepa_checkpoint) if jepa_checkpoint else None
+        self.enable_vljepa_gate: bool = bool(enable_vljepa_gate)
+        self.jepa_sidecar: Optional[Any] = None
+        self.jepa_trap_fork_penalties: Dict[Tuple[str, ActionKey], float] = {}
         self.cascade = SlowFastTriadCascade(
             d_reasoner=self.d_reasoner,
             d_shell=self.d_shell,
@@ -13140,6 +13148,24 @@ class DarkSnailArc3WorldModel(nn.Module):
                 L_cycles=2,
                 M_max=8,
             )
+        if self.enable_jepa_sidecar:
+            from .jepa_sidecar import SphericalForkJEPASidecar
+
+            with torch.random.fork_rng():
+                if self.jepa_checkpoint and Path(self.jepa_checkpoint).exists():
+                    loaded_sc = SphericalForkJEPASidecar.load_checkpoint(
+                        self.jepa_checkpoint,
+                        map_location="cpu",
+                        enable_vljepa_gate=self.enable_vljepa_gate,
+                    )
+                    if loaded_sc.backbone_mode == "wide" and torch.cuda.is_available():
+                        loaded_sc = loaded_sc.to(torch.device("cuda:0"))
+                    self.jepa_sidecar = loaded_sc
+                else:
+                    self.jepa_sidecar = SphericalForkJEPASidecar(
+                        backbone_mode="online",
+                        enable_vljepa_gate=self.enable_vljepa_gate,
+                    )
         self.splitter = TemporalClockContentSplitter()
         self.relational_dreamer = RelationalOperatorDreamer()
         self.forward_dreamer = self.relational_dreamer
@@ -13299,6 +13325,12 @@ class DarkSnailArc3WorldModel(nn.Module):
         self.tcirl_latch_register: int = 0
         self.tcirl_splits: int = 0
         self.state_tcirl_mode: Dict[str, int] = {}
+        self.jepa_trap_fork_penalties: Dict[Tuple[str, ActionKey], float] = {}
+        if getattr(self, "jepa_sidecar", None) is not None:
+            preserve_w = bool(
+                (not clear_morphology_priors) or getattr(self.jepa_sidecar, "loaded_from_checkpoint", False)
+            )
+            self.jepa_sidecar.reset_level(preserve_weights=preserve_w)
 
         if clear_morphology_priors or not hasattr(self, "action_type_stats"):
             self.action_type_stats: Dict[int, List[float]] = {i: [0.0, 0.0] for i in range(8)}
@@ -14798,6 +14830,24 @@ class DarkSnailArc3WorldModel(nn.Module):
                     pred = float(np.dot(self.medoid_weights, fv))
                     err = reward - pred
                     self.medoid_weights = np.clip(self.medoid_weights + 0.08 * err * fv, -2.5, 2.5)
+
+        if getattr(self, "jepa_sidecar", None) is not None and not is_phase_reset:
+            ego_c_jepa = (
+                self.relational_dreamer.ego_colors
+                if hasattr(self, "relational_dreamer")
+                else None
+            )
+            self.jepa_sidecar.observe_transition(
+                nope_prev,
+                nope_next,
+                action_key,
+                state_hash_prev=sh_prev,
+                state_hash_next=sh_next,
+                is_game_over=is_game_over,
+                is_undo=(act_id == 7),
+                ego_colors=ego_c_jepa,
+                out_edges=self.out_edges,
+            )
 
         return rec
 
@@ -16302,6 +16352,8 @@ class DarkSnailArc3WorldModel(nn.Module):
         consecutive_same_action: int = 0,
         _prechecked_click: bool = False,
         _nope_frame: Optional[np.ndarray] = None,
+        _jepa_active: bool = True,
+        _jepa_click_infl: Optional[np.ndarray] = None,
     ) -> float:
         """
         Scores an untried candidate action `action_key` at `state_hash` by combining:
@@ -16456,6 +16508,22 @@ class DarkSnailArc3WorldModel(nn.Module):
                 and self.predict_directional_hazard(frame_2d, act_id, nope_frame=_nope_frame)
             ):
                 base -= 6.00
+            if _jepa_active and getattr(self, "jepa_sidecar", None) is not None and frame_2d is not None:
+                if not is_backtrack:
+                    j_conf = float(self.jepa_sidecar.get_confidence_weight())
+                    if j_conf > 0.0:
+                        nope_j = _nope_frame if _nope_frame is not None else self.get_nope_frame(state_hash)
+                        if nope_j is not None:
+                            j_lev = float(
+                                self.jepa_sidecar.score_candidate_leverage(
+                                    nope_j, action_key, state_hash=state_hash
+                                )
+                            )
+                            base += 0.20 * j_conf * j_lev
+                if state_hash != self.initial_state_hash:
+                    trap_p = float(self.jepa_trap_fork_penalties.get((state_hash, action_key), 0.0))
+                    if trap_p > 0.0:
+                        base -= min(0.35, trap_p)
             return float(base)
 
         # Complex coordinate action: (6, x, y)
@@ -16655,6 +16723,37 @@ class DarkSnailArc3WorldModel(nn.Module):
             and 0 <= cx < eff_prec_click.shape[1]
         ):
             spatial_prec_bonus = 0.25 * (float(eff_prec_click[cy, cx]) - 1.0)
+        jepa_click_bonus = 0.0
+        if _jepa_active and getattr(self, "jepa_sidecar", None) is not None and frame_2d is not None:
+            j_conf_c = float(self.jepa_sidecar.get_confidence_weight())
+            if j_conf_c > 0.0:
+                nope_jc = _nope_frame if _nope_frame is not None else self.get_nope_frame(state_hash)
+                if nope_jc is not None:
+                    j_lev_c = float(
+                        self.jepa_sidecar.score_candidate_leverage(
+                            nope_jc, action_key, state_hash=state_hash
+                        )
+                    )
+                    infl_m = (
+                        _jepa_click_infl
+                        if _jepa_click_infl is not None
+                        else self.jepa_sidecar.compute_slot_click_influence(
+                            nope_jc, state_hash=state_hash, copy=False
+                        )
+                    )
+                    infl_val = (
+                        float(infl_m[cy, cx])
+                        if (0 <= cy < infl_m.shape[0] and 0 <= cx < infl_m.shape[1])
+                        else 0.0
+                    )
+                    # Convex combination bounded <= discrete ceiling (0.18 <= 0.20) so ACTION6
+                    # click influence re-ranks medoids without inflating ACTION6 above ACTION1..5.
+                    jepa_click_bonus += 0.18 * j_conf_c * (0.55 * j_lev_c + 0.45 * infl_val)
+            if state_hash != self.initial_state_hash:
+                trap_pc = float(self.jepa_trap_fork_penalties.get((state_hash, action_key), 0.0))
+                if trap_pc > 0.0:
+                    jepa_click_bonus -= min(0.35, trap_pc)
+            jepa_click_bonus = float(np.clip(jepa_click_bonus, -0.35, 0.35))
         return float(
             0.80 * type_score
             + 0.30 * sal
@@ -16668,6 +16767,7 @@ class DarkSnailArc3WorldModel(nn.Module):
             + triad_val
             + 0.45 * g4_prior
             + spatial_prec_bonus
+            + jepa_click_bonus
         )
 
 
@@ -17068,12 +17168,18 @@ class DarkSnailArc3Agent:
         use_gemma4_shell: bool = False,
         max_gemma4_calls_per_level: int = 6,
         system2_policy: Optional[str] = None,
+        enable_jepa_sidecar: bool = False,
+        jepa_checkpoint: Optional[str] = None,
+        enable_vljepa_gate: bool = False,
     ):
         self.max_actions = int(max_actions)
         self.initial_medoid_budget = int(initial_medoid_budget)
         self.expanded_medoid_budget = int(expanded_medoid_budget)
         self.seed = int(seed)
         self.max_gemma4_calls_per_level = int(max_gemma4_calls_per_level)
+        self.enable_jepa_sidecar: bool = bool(enable_jepa_sidecar)
+        self.jepa_checkpoint: Optional[str] = str(jepa_checkpoint) if jepa_checkpoint else None
+        self.enable_vljepa_gate: bool = bool(enable_vljepa_gate)
         self._explicit_system2_policy: Optional[str] = (
             str(system2_policy) if system2_policy is not None else None
         )
@@ -17089,7 +17195,15 @@ class DarkSnailArc3Agent:
             target_tokens=32,
             use_gemma4_shell=use_gemma4_shell,
         )
-        self.world_model = DarkSnailArc3WorldModel(d_reasoner=512, d_shell=8, unroll_steps=4)
+        self.world_model = DarkSnailArc3WorldModel(
+            d_reasoner=512,
+            d_shell=8,
+            unroll_steps=4,
+            enable_jepa_sidecar=self.enable_jepa_sidecar,
+            jepa_checkpoint=self.jepa_checkpoint,
+            enable_vljepa_gate=self.enable_vljepa_gate,
+        )
+        self.jepa_sidecar = self.world_model.jepa_sidecar
         with torch.random.fork_rng():
             torch.manual_seed(3037 + self.seed)
             self.amygdala_router = Arc3AffectiveAmygdalaRouter(hidden_dim=512, mlp_dim=256)
@@ -17106,6 +17220,35 @@ class DarkSnailArc3Agent:
     @property
     def gemma4_deliberations(self) -> int:
         return int(self.gemma4_calls_made)
+
+    def get_jepa_diagnostics(self) -> Dict[str, Any]:
+        if getattr(self.world_model, "jepa_sidecar", None) is None:
+            return {}
+        diag = dict(self.world_model.jepa_sidecar.get_diagnostics())
+        diag["trap_fork_penalties_active"] = len(self.world_model.jepa_trap_fork_penalties)
+        return diag
+
+    def _apply_jepa_reset_attribution(
+        self, reason: str = "tarjan_reset", apply_penalties: bool = True
+    ) -> None:
+        jepa = getattr(self.world_model, "jepa_sidecar", None)
+        if jepa is None:
+            return
+        init_h = self.world_model.initial_state_hash
+        penalties = jepa.observe_reset_trajectory(
+            reason=reason,
+            init_hash=init_h,
+            out_edges=self.world_model.out_edges,
+        )
+        if not apply_penalties:
+            return
+        for sh_p, ak_p, pen_val in penalties:
+            if init_h is not None and sh_p == init_h:
+                continue
+            prev_p = self.world_model.jepa_trap_fork_penalties.get((sh_p, ak_p), 0.0)
+            self.world_model.jepa_trap_fork_penalties[(sh_p, ak_p)] = min(
+                0.35, prev_p + float(pen_val)
+            )
 
     def attach_gemma4_system2(
         self,
@@ -17809,6 +17952,7 @@ class DarkSnailArc3Agent:
         available_actions: Sequence[int],
         triad_priors: np.ndarray,
         tier: int = 1,
+        _jepa_active: bool = True,
     ) -> List[Tuple[float, ActionKey, Optional[Dict[str, Any]]]]:
         """
         Returns ranked `(score, action_key, candidate_info)` tuples of untried actions at `state_hash`.
@@ -17853,6 +17997,7 @@ class DarkSnailArc3Agent:
                 candidate_info=None,
                 last_action_key=self.prev_action_key,
                 consecutive_same_action=self.consecutive_same_action,
+                _jepa_active=_jepa_active,
             )
             scored.append((sc, a_id, None))
 
@@ -17910,6 +18055,16 @@ class DarkSnailArc3Agent:
                     ]
 
                 nope_frame = self.world_model.get_nope_frame(state_hash)
+                jepa_click_infl_map: Optional[np.ndarray] = None
+                if (
+                    _jepa_active
+                    and nope_frame is not None
+                    and getattr(self.world_model, "jepa_sidecar", None) is not None
+                    and self.world_model.jepa_sidecar.get_confidence_weight() > 0.0
+                ):
+                    jepa_click_infl_map = self.world_model.jepa_sidecar.compute_slot_click_influence(
+                        nope_frame, state_hash=state_hash, copy=False
+                    )
                 has_inter_loci = bool(self.world_model.interactive_loci)
                 # Local Neighborhood Groupoid D_4 Click-Orbit Quotient (arXiv:2609.13035):
                 # Post-stall exploration ordering: once a level shows sustained stagnation,
@@ -17961,6 +18116,8 @@ class DarkSnailArc3Agent:
                         consecutive_same_action=self.consecutive_same_action,
                         _prechecked_click=(tier == 1),
                         _nope_frame=nope_frame,
+                        _jepa_active=_jepa_active,
+                        _jepa_click_infl=jepa_click_infl_map,
                     )
                     if (
                         use_d4_orbit_quotient
@@ -18111,6 +18268,7 @@ class DarkSnailArc3Agent:
             self.se2_failed_plan_count = 0
             if hasattr(self.world_model, "relational_dreamer"):
                 self.world_model.relational_dreamer.reset(preserve_kinematics=True, is_level_reset=True)
+            self._apply_jepa_reset_attribution(reason="game_over_fork", apply_penalties=False)
             if self.system2_bridge is not None:
                 try:
                     self.system2_bridge.consolidate_on_reset(n_steps=10)
@@ -18426,30 +18584,85 @@ class DarkSnailArc3Agent:
         # self-loop-only `consecutive_no_progress` triggering).
         s2_wake_trigger = False
         s2_wake_reason = "amygdala_escalation"
+        jepa_sc = getattr(self.world_model, "jepa_sidecar", None)
+        strict_vljepa_active = bool(
+            self.enable_vljepa_gate
+            and jepa_sc is not None
+            and getattr(jepa_sc, "vljepa_gate", None) is not None
+        )
         if self.system2_bridge is not None:
             try:
-                s2_wake_trigger, s2_wake_reason = self.system2_bridge.should_wake(
-                    prediction_error=float(self._opine_pred_error),
-                    surprise_count=int(self._opine_surprise_count),
-                    recent_state_hashes=list(self.recent_state_hashes),
-                    clock_ratio=float(clock_depletion),
-                    steps_since_progress=int(self.steps_since_progress),
-                )
+                if self.enable_vljepa_gate and jepa_sc is not None:
+                    vlg = getattr(jepa_sc, "vljepa_gate", None)
+                    j_thr = float(vlg.tau_wake.item()) if vlg is not None else 0.35
+                    d_thr = float(vlg.drift_risk_threshold.item()) if vlg is not None else 0.45
+                    try:
+                        s2_wake_trigger, s2_wake_reason = self.system2_bridge.should_wake(
+                            prediction_error=float(self._opine_pred_error),
+                            surprise_count=int(self._opine_surprise_count),
+                            recent_state_hashes=list(self.recent_state_hashes),
+                            clock_ratio=float(clock_depletion),
+                            steps_since_progress=int(self.steps_since_progress),
+                            jepa_shift_score=float(jepa_sc.last_jepa_shift_score),
+                            drift_risk=float(jepa_sc.last_drift_risk),
+                            jepa_shift_threshold=j_thr,
+                            drift_risk_threshold=d_thr,
+                            jepa_gate_strict=strict_vljepa_active,
+                        )
+                    except TypeError:
+                        s2_wake_trigger, s2_wake_reason = self.system2_bridge.should_wake(
+                            prediction_error=float(self._opine_pred_error),
+                            surprise_count=int(self._opine_surprise_count),
+                            recent_state_hashes=list(self.recent_state_hashes),
+                            clock_ratio=float(clock_depletion),
+                            steps_since_progress=int(self.steps_since_progress),
+                        )
+                else:
+                    s2_wake_trigger, s2_wake_reason = self.system2_bridge.should_wake(
+                        prediction_error=float(self._opine_pred_error),
+                        surprise_count=int(self._opine_surprise_count),
+                        recent_state_hashes=list(self.recent_state_hashes),
+                        clock_ratio=float(clock_depletion),
+                        steps_since_progress=int(self.steps_since_progress),
+                    )
             except Exception:
                 s2_wake_trigger = False
+        elif strict_vljepa_active and jepa_sc is not None:
+            has_stall_or_opine = bool(
+                self.steps_since_progress >= 12
+                or self.consecutive_no_progress >= 6
+                or self._opine_surprise_count >= 2
+                or self._opine_pred_error >= 0.08
+                or clock_depletion >= 0.70
+            )
+            if has_stall_or_opine:
+                vlg = jepa_sc.vljepa_gate
+                j_thr = float(vlg.tau_wake.item())
+                d_thr = float(vlg.drift_risk_threshold.item())
+                if float(jepa_sc.last_jepa_shift_score) >= j_thr:
+                    s2_wake_trigger, s2_wake_reason = True, "vljepa_callosal_shift"
+                elif float(jepa_sc.last_drift_risk) >= d_thr:
+                    s2_wake_trigger, s2_wake_reason = True, "drift_jepa_risk"
         self._last_s2_wake_reason = s2_wake_reason
 
-        should_deliberate_gemma4 = (
-            self.lh_model is not None
-            and self.level_step_count >= 4
-            and not bool(amygdala_state.get("bypass_active", False))
-            and (
+        if strict_vljepa_active:
+            # Selective-decoding filter: never wake without base OPINE/stall + VL-JEPA shift/drift
+            # (with an extreme-stall safety valve at steps_since_progress >= 40).
+            wake_gate_ok = bool(s2_wake_trigger or self.steps_since_progress >= 40)
+        else:
+            wake_gate_ok = bool(
                 s2_wake_trigger
                 or schedule.regime == "high_turbulence_compositional"
                 or self.consecutive_no_progress >= 6
                 or self.steps_since_progress >= 12
                 or bool(amygdala_state.get("should_call_gemma4_system2", False))
             )
+
+        should_deliberate_gemma4 = (
+            self.lh_model is not None
+            and self.level_step_count >= 4
+            and not bool(amygdala_state.get("bypass_active", False))
+            and wake_gate_ok
         )
         if should_deliberate_gemma4:
             prelim_cands = self._get_untried_actions_for_state(
@@ -18662,7 +18875,9 @@ class DarkSnailArc3Agent:
             for sh in state_subset:
                 if sh == cur_hash or sh in frontier_scores or sh not in self.world_model.state_frames:
                     continue
-                u_list = self._get_untried_actions_for_state(sh, avail, triad_priors, tier=1)
+                u_list = self._get_untried_actions_for_state(
+                    sh, avail, triad_priors, tier=1, _jepa_active=False
+                )
                 if u_list:
                     best_u_score = float(u_list[0][0])
                     best_ak = u_list[0][1]
@@ -18692,6 +18907,18 @@ class DarkSnailArc3Agent:
                     topo_gain = max(0.0, self.world_model.get_topo_potential(sh) - init_topo)
                     vis_s = float(max(1, self.world_model.state_visit_counts.get(sh, 1)))
                     freshness = 0.25 / math.sqrt(vis_s)
+                    jepa_frontier_bonus = 0.0
+                    jepa_sc_f = getattr(self.world_model, "jepa_sidecar", None)
+                    if jepa_sc_f is not None and len(frontier_scores) < 24:
+                        jf_conf = float(jepa_sc_f.get_confidence_weight())
+                        if jf_conf > 0.0 and sh in jepa_sc_f._tok_cache:
+                            sh_nope_j = self.world_model.get_nope_frame(sh)
+                            if sh_nope_j is not None:
+                                jepa_frontier_bonus = 0.15 * jf_conf * float(
+                                    jepa_sc_f.score_candidate_leverage(
+                                        sh_nope_j, best_ak, state_hash=sh
+                                    )
+                                )
                     frontier_scores[sh] = (
                         best_u_score
                         + 4.50 * energy_gain
@@ -18699,6 +18926,7 @@ class DarkSnailArc3Agent:
                         + freshness
                         + 0.02 * emp
                         + 0.02 * topo_gain
+                        + jepa_frontier_bonus
                     )
 
         reachable_from_cur = _collect_reachable_states(cur_hash, max_hops=48)
@@ -18830,6 +19058,7 @@ class DarkSnailArc3Agent:
                                 self.world_model.out_edges[self.prev_state_hash].pop(
                                     self.prev_action_key, None
                                 )
+                        self._apply_jepa_reset_attribution(reason="tarjan_reset")
                         if self.system2_bridge is not None:
                             try:
                                 self.system2_bridge.consolidate_on_reset(n_steps=10)
@@ -18860,7 +19089,9 @@ class DarkSnailArc3Agent:
         for sh in reachable_from_cur:
             if sh == cur_hash or sh not in self.world_model.state_frames:
                 continue
-            u2 = self._get_untried_actions_for_state(sh, avail, triad_priors, tier=2)
+            u2 = self._get_untried_actions_for_state(
+                sh, avail, triad_priors, tier=2, _jepa_active=False
+            )
             if u2:
                 energy_gain = (
                     max(0.0, init_energy - self.world_model.get_target_energy(sh))
@@ -18896,7 +19127,9 @@ class DarkSnailArc3Agent:
                 for sh in reachable_from_init:
                     if sh == cur_hash or sh in tier2_frontier or sh not in self.world_model.state_frames:
                         continue
-                    u2 = self._get_untried_actions_for_state(sh, avail, triad_priors, tier=2)
+                    u2 = self._get_untried_actions_for_state(
+                        sh, avail, triad_priors, tier=2, _jepa_active=False
+                    )
                     if u2:
                         energy_gain = (
                             max(0.0, init_energy - self.world_model.get_target_energy(sh))
@@ -18956,6 +19189,7 @@ class DarkSnailArc3Agent:
                     self.world_model.out_edges[self.prev_state_hash].pop(
                         self.prev_action_key, None
                     )
+            self._apply_jepa_reset_attribution(reason="tarjan_reset")
             if self.system2_bridge is not None:
                 try:
                     self.system2_bridge.consolidate_on_reset(n_steps=10)

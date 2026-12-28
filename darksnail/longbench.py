@@ -369,16 +369,28 @@ class WagnerAnswerabilityProbe:
         hidden_dim: Optional[int] = None,
         l2_reg: float = 1.0,
         max_false_abstention_rate: float = 0.03,
+        calibration_mode: str = "default",
+        drift_risk_weight: float = 0.25,
+        conformal_split_fraction: float = 0.35,
     ):
+        if calibration_mode not in ("default", "conformal_split"):
+            raise ValueError(
+                f"Unknown calibration_mode={calibration_mode!r}; expected 'default' or 'conformal_split'."
+            )
         self.hidden_dim: Optional[int] = int(hidden_dim) if hidden_dim is not None else None
         self.l2_reg: float = float(l2_reg)
         self.max_false_abstention_rate: float = float(max_false_abstention_rate)
+        self.calibration_mode: str = str(calibration_mode)
+        self.drift_risk_weight: float = float(max(0.0, min(1.0, drift_risk_weight)))
+        self.conformal_split_fraction: float = float(max(0.1, min(0.5, conformal_split_fraction)))
         self.mean: Optional[torch.Tensor] = None
         self.std: Optional[torch.Tensor] = None
         self.weight: Optional[torch.Tensor] = None
         self.bias: float = 0.0
         self.calibrated_threshold: float = 0.5
         self.train_false_abstention_rate: Optional[float] = None
+        self.train_centroid: Optional[torch.Tensor] = None
+        self.conformal_quantile: Optional[float] = None
         self.is_fitted: bool = False
 
     @staticmethod
@@ -563,6 +575,9 @@ class WagnerAnswerabilityProbe:
         max_false_abstention_rate: Optional[float] = None,
         balance_classes: bool = True,
         calibration_cv_folds: int = 5,
+        calibration_mode: Optional[str] = None,
+        drift_risk_weight: Optional[float] = None,
+        conformal_split_fraction: Optional[float] = None,
     ) -> Dict[str, float]:
         """Fits ridge-regularized logistic linear probe and auto-calibrates `self.calibrated_threshold`."""
         X = self._to_2d_float(hidden_states)
@@ -575,6 +590,17 @@ class WagnerAnswerabilityProbe:
         if N == 0 or y.numel() != N:
             raise ValueError(f"Mismatched hidden_states {tuple(X.shape)} and labels {tuple(y.shape)}")
 
+        eff_mode = str(self.calibration_mode if calibration_mode is None else calibration_mode)
+        if eff_mode not in ("default", "conformal_split"):
+            raise ValueError(
+                f"Unknown calibration_mode={eff_mode!r}; expected 'default' or 'conformal_split'."
+            )
+        self.calibration_mode = eff_mode
+        if drift_risk_weight is not None:
+            self.drift_risk_weight = float(max(0.0, min(1.0, drift_risk_weight)))
+        if conformal_split_fraction is not None:
+            self.conformal_split_fraction = float(max(0.1, min(0.5, conformal_split_fraction)))
+
         self.hidden_dim = D
         reg = float(self.l2_reg if l2_reg is None else l2_reg)
         alpha = float(
@@ -584,6 +610,133 @@ class WagnerAnswerabilityProbe:
         )
         self.max_false_abstention_rate = alpha
 
+        if eff_mode == "conformal_split":
+            pos_idx = torch.where(y >= 0.5)[0]
+            neg_idx = torch.where(y < 0.5)[0]
+            n_pos_all = int(pos_idx.numel())
+            n_neg_all = int(neg_idx.numel())
+
+            # Deterministic uniformly-spaced stratified proper-train / calibration split
+            # (covers the full index range uniformly so ordered subpopulations stay exchangeable)
+            cal_mask = torch.zeros(N, dtype=torch.bool)
+            if n_pos_all >= 2:
+                n_cal_pos = max(1, min(n_pos_all - 1, int(round(n_pos_all * self.conformal_split_fraction))))
+                sel_p = [int((i + 0.5) * n_pos_all / n_cal_pos) for i in range(n_cal_pos)]
+                cal_mask[pos_idx[sel_p]] = True
+            if n_neg_all >= 2:
+                n_cal_neg = max(1, min(n_neg_all - 1, int(round(n_neg_all * self.conformal_split_fraction))))
+                sel_n = [int((i + 0.5) * n_neg_all / n_cal_neg) for i in range(n_cal_neg)]
+                cal_mask[neg_idx[sel_n]] = True
+
+            tr_mask = ~cal_mask
+            if int(tr_mask.sum().item()) == 0 or int(cal_mask.sum().item()) == 0:
+                tr_mask = torch.ones(N, dtype=torch.bool)
+                cal_mask = torch.ones(N, dtype=torch.bool)
+
+            X_tr, y_tr = X[tr_mask], y[tr_mask]
+            X_cal, y_cal = X[cal_mask], y[cal_mask]
+
+            mean, std, weight, bias, final_loss = self._fit_linear_params(
+                X_tr,
+                y_tr,
+                reg=reg,
+                lr=float(lr),
+                steps=int(steps),
+                balance_classes=bool(balance_classes),
+                norm_denom=float(X_tr.shape[0]),
+            )
+            self.mean = mean
+            self.std = std
+            self.weight = weight
+            self.bias = bias
+
+            # Training centroid on Layer-29 hidden states (answerable manifold, falling back to full train)
+            tr_pos_mask = y_tr >= 0.5
+            if bool(tr_pos_mask.any().item()):
+                centroid = X_tr[tr_pos_mask].mean(dim=0, keepdim=True)
+            else:
+                centroid = X_tr.mean(dim=0, keepdim=True)
+            if float(centroid.norm().item()) < 1e-6:
+                centroid = X_tr.mean(dim=0, keepdim=True)
+            self.train_centroid = centroid.detach().clone()
+            self.is_fitted = True
+
+            with torch.no_grad():
+                drift_cal = self.compute_angular_drift(X_cal)
+                nonconf_cal = self.compute_conformal_nonconformity(X_cal)
+                cal_pos_mask = y_cal >= 0.5
+                cal_neg_mask = y_cal < 0.5
+                n_cal_pos_eff = int(cal_pos_mask.sum().item())
+                n_cal_neg_eff = int(cal_neg_mask.sum().item())
+
+                if n_cal_pos_eff == 0:
+                    q_hat = 1e-6
+                else:
+                    s_cal_pos, _ = torch.sort(nonconf_cal[cal_pos_mask])
+                    k_conf = int(math.ceil((n_cal_pos_eff + 1) * (1.0 - alpha)))
+                    if k_conf <= 0:
+                        q_hat = max(1e-6, float(s_cal_pos[0].item()) - 1e-6)
+                    elif k_conf <= n_cal_pos_eff:
+                        q_hat = float(s_cal_pos[k_conf - 1].item())
+                    else:
+                        max_pos = float(s_cal_pos[-1].item())
+                        above_neg = (
+                            [float(v) for v in nonconf_cal[cal_neg_mask].tolist() if float(v) > max_pos]
+                            if n_cal_neg_eff > 0
+                            else []
+                        )
+                        if above_neg:
+                            q_hat = max_pos + 0.25 * (min(above_neg) - max_pos)
+                        else:
+                            q_hat = min(1.0 - 1e-6, max_pos + 1e-6)
+
+                self.conformal_quantile = float(max(1e-6, min(1.0 - 1e-6, q_hat)))
+                self.calibrated_threshold = float(max(1e-6, min(1.0 - 1e-6, 1.0 - self.conformal_quantile)))
+
+                # Calibration & full-train summary telemetry
+                abstain_cal = nonconf_cal > self.conformal_quantile
+                fp_cal = int((abstain_cal & cal_pos_mask).sum().item())
+                tp_cal = int((abstain_cal & cal_neg_mask).sum().item())
+                cal_fa_rate = float(fp_cal / float(max(1, n_cal_pos_eff))) if n_cal_pos_eff > 0 else 0.0
+                cal_abs_rec = float(tp_cal / float(max(1, n_cal_neg_eff))) if n_cal_neg_eff > 0 else 0.0
+
+                nonconf_all = self.compute_conformal_nonconformity(X)
+                eff_probs_all = (1.0 - nonconf_all).clamp(0.0, 1.0)
+                pos_mask = y >= 0.5
+                neg_mask = y < 0.5
+                n_pos = max(1, int(pos_mask.sum().item()))
+                n_neg = max(1, int(neg_mask.sum().item()))
+                abstain_all = nonconf_all > self.conformal_quantile
+                fp_all = int((abstain_all & pos_mask).sum().item())
+                tp_all = int((abstain_all & neg_mask).sum().item())
+                fn_all = int(neg_mask.sum().item()) - tp_all
+                train_fa_rate = cal_fa_rate
+                train_abs_rec = float(tp_all / float(n_neg)) if int(neg_mask.sum().item()) > 0 else 0.0
+                denom_f1 = 2 * tp_all + fp_all + fn_all
+                train_abs_f1 = float(2.0 * tp_all / float(denom_f1)) if denom_f1 > 0 else 0.0
+                self.train_false_abstention_rate = train_fa_rate
+
+                preds = (~abstain_all).float()
+                acc = float((preds == y).float().mean().item())
+                auroc = compute_binary_auroc(eff_probs_all, y)
+
+            return {
+                "train_loss": final_loss,
+                "train_accuracy": acc,
+                "train_auroc": auroc,
+                "calibrated_threshold": float(self.calibrated_threshold),
+                "train_false_abstention_rate": train_fa_rate,
+                "train_abstention_recall": train_abs_rec,
+                "train_abstention_f1": train_abs_f1,
+                "conformal_quantile": float(self.conformal_quantile),
+                "cal_false_abstention_rate": cal_fa_rate,
+                "cal_abstention_recall": cal_abs_rec,
+                "mean_cal_angular_drift_rad": float(drift_cal.mean().item()),
+                "conformal_n_cal_pos": float(n_cal_pos_eff),
+            }
+
+        self.train_centroid = None
+        self.conformal_quantile = None
         mean, std, weight, bias, final_loss = self._fit_linear_params(
             X,
             y,
@@ -669,6 +822,45 @@ class WagnerAnswerabilityProbe:
         """Returns `p(answerable | h_{-1}^{(29)})` in `(0, 1)`."""
         return torch.sigmoid(self.predict_logits(hidden_states))
 
+    def compute_angular_drift(self, hidden_states: Any) -> torch.Tensor:
+        """
+        Measures angular cosine drift `theta(h, mu_train) in [0, pi]` between each Layer-29
+        hidden state `h` and the fitted training centroid `self.train_centroid`.
+        """
+        if self.train_centroid is None:
+            raise RuntimeError(
+                "train_centroid is not fitted; fit with calibration_mode='conformal_split' first."
+            )
+        X = self._to_2d_float(hidden_states)
+        c = self.train_centroid.to(device=X.device, dtype=torch.float32)
+        if c.dim() == 1:
+            c = c.unsqueeze(0)
+        x_norm = torch.norm(X, p=2, dim=-1, keepdim=True)
+        c_norm = torch.norm(c, p=2, dim=-1, keepdim=True)
+        valid = (x_norm.squeeze(-1) > 1e-12) & (c_norm.squeeze(-1) > 1e-12)
+        u_x = X / x_norm.clamp(min=1e-12)
+        u_c = c / c_norm.clamp(min=1e-12)
+        diff_n = torch.norm(u_x - u_c, p=2, dim=-1)
+        sum_n = torch.norm(u_x + u_c, p=2, dim=-1)
+        angle = 2.0 * torch.atan2(diff_n, sum_n)
+        return torch.where(valid, angle, torch.zeros_like(angle))
+
+    def compute_drift_risk(self, hidden_states: Any) -> torch.Tensor:
+        """Normalized angular cosine drift risk `theta(h, mu_train) / pi` in `[0, 1]`."""
+        return torch.clamp(self.compute_angular_drift(hidden_states) / math.pi, 0.0, 1.0)
+
+    def compute_conformal_nonconformity(self, hidden_states: Any) -> torch.Tensor:
+        """
+        Split-conformal nonconformity score combining Axis-1 unanswerability `(1 - p_1(h))`
+        and angular cosine drift risk `theta(h, mu_train) / pi`:
+
+            s(h) = (1 - w_d) * (1 - p_1(h)) + w_d * (theta(h, mu_train) / pi) in [0, 1].
+        """
+        probs_axis1 = self.predict_proba(hidden_states)
+        drift_risk = self.compute_drift_risk(hidden_states)
+        w_d = float(self.drift_risk_weight)
+        return ((1.0 - w_d) * (1.0 - probs_axis1) + w_d * drift_risk).clamp(0.0, 1.0)
+
     @classmethod
     def is_hedged_generation(cls, text: str) -> bool:
         """Returns `True` when `text` is empty, already abstaining, or contains epistemic hedging markers."""
@@ -703,11 +895,25 @@ class WagnerAnswerabilityProbe:
           while abstaining whenever `p_answerable < active_threshold` and Axis 2 shows low
           confidence or hedging markers.
         """
-        probs = self.predict_proba(hidden_states)
-        active_threshold = (
-            float(self.calibrated_threshold) if threshold is None else float(threshold)
-        )
-        axis1_abstain = probs < active_threshold
+        if (
+            self.calibration_mode == "conformal_split"
+            and self.train_centroid is not None
+            and self.conformal_quantile is not None
+        ):
+            nonconf = self.compute_conformal_nonconformity(hidden_states)
+            probs = (1.0 - nonconf).clamp(0.0, 1.0)
+            if threshold is None:
+                active_threshold = float(1.0 - self.conformal_quantile)
+                axis1_abstain = nonconf > float(self.conformal_quantile)
+            else:
+                active_threshold = float(threshold)
+                axis1_abstain = probs < active_threshold
+        else:
+            probs = self.predict_proba(hidden_states)
+            active_threshold = (
+                float(self.calibrated_threshold) if threshold is None else float(threshold)
+            )
+            axis1_abstain = probs < active_threshold
         if not two_axis_gate or (generated_text is None and answer_confidence is None):
             return axis1_abstain
 
@@ -762,6 +968,9 @@ class WagnerAnswerabilityProbe:
             "hidden_dim": self.hidden_dim,
             "l2_reg": float(self.l2_reg),
             "max_false_abstention_rate": float(self.max_false_abstention_rate),
+            "calibration_mode": str(self.calibration_mode),
+            "drift_risk_weight": float(self.drift_risk_weight),
+            "conformal_split_fraction": float(self.conformal_split_fraction),
             "mean": self.mean.detach().cpu().clone() if isinstance(self.mean, torch.Tensor) else None,
             "std": self.std.detach().cpu().clone() if isinstance(self.std, torch.Tensor) else None,
             "weight": self.weight.detach().cpu().clone() if isinstance(self.weight, torch.Tensor) else None,
@@ -770,6 +979,16 @@ class WagnerAnswerabilityProbe:
             "train_false_abstention_rate": (
                 float(self.train_false_abstention_rate)
                 if self.train_false_abstention_rate is not None
+                else None
+            ),
+            "train_centroid": (
+                self.train_centroid.detach().cpu().clone()
+                if isinstance(self.train_centroid, torch.Tensor)
+                else None
+            ),
+            "conformal_quantile": (
+                float(self.conformal_quantile)
+                if self.conformal_quantile is not None
                 else None
             ),
             "is_fitted": bool(self.is_fitted),
@@ -783,9 +1002,13 @@ class WagnerAnswerabilityProbe:
         self.hidden_dim = int(hd) if hd is not None else None
         self.l2_reg = float(state_dict.get("l2_reg", 1.0))
         self.max_false_abstention_rate = float(state_dict.get("max_false_abstention_rate", 0.03))
+        self.calibration_mode = str(state_dict.get("calibration_mode", "default"))
+        self.drift_risk_weight = float(state_dict.get("drift_risk_weight", 0.25))
+        self.conformal_split_fraction = float(state_dict.get("conformal_split_fraction", 0.35))
         mean_raw = state_dict.get("mean")
         std_raw = state_dict.get("std")
         weight_raw = state_dict.get("weight")
+        centroid_raw = state_dict.get("train_centroid")
         self.mean = (
             torch.as_tensor(mean_raw, dtype=torch.float32).detach().cpu().clone()
             if mean_raw is not None
@@ -801,10 +1024,17 @@ class WagnerAnswerabilityProbe:
             if weight_raw is not None
             else None
         )
+        self.train_centroid = (
+            torch.as_tensor(centroid_raw, dtype=torch.float32).detach().cpu().clone()
+            if centroid_raw is not None
+            else None
+        )
         self.bias = float(state_dict.get("bias", 0.0))
         self.calibrated_threshold = float(state_dict.get("calibrated_threshold", 0.5))
         tfa = state_dict.get("train_false_abstention_rate")
         self.train_false_abstention_rate = float(tfa) if tfa is not None else None
+        cq = state_dict.get("conformal_quantile")
+        self.conformal_quantile = float(cq) if cq is not None else None
         self.is_fitted = bool(
             state_dict.get(
                 "is_fitted",

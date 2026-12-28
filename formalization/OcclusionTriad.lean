@@ -1,5 +1,7 @@
-import Mathlib.Analysis.SpecialFunctions.Trigonometric.Basic
-import Mathlib.Tactic
+module
+
+public import Mathlib.Analysis.SpecialFunctions.Trigonometric.Basic
+public import Mathlib.Tactic
 
 /-!
 # Project DarkSnail: Skew-Symmetric Color-Occlusion Triad & 2D Axial RoPE Coherence
@@ -102,7 +104,18 @@ This module formalizes the core mathematical synthesis of **Project DarkSnail**
     `morse_extremum_mad_zscore_invariance`)**:
     Proving $(v_t - v_{t-1})(v_t - v_{t+1}) > 0$ is strictly invariant under any positive affine
     transformation $a v + b$ ($a > 0$), grounding MAD z-score Morse gating.
+
+14. **Drift-JEPA Spherical Tangent Recovery & Fork-JEPA Background Cancellation
+    (`spherical_tangent_recovery_orthogonal`, `drift_recovery_step0_homotopy`,
+    `fork_difference_cancels_shared_background`, `arXiv:2612.22331`)**:
+    Proving exact tangent orthogonality $\langle v, d_{\mathrm{tan}} \rangle = 0$ of the spherical
+    excess projection $d_{\mathrm{tan}} = d - \frac{\langle d, v \rangle}{\|v\|_2^2} v$,
+    Step-0 homotopy $v + 0 \cdot d_{\mathrm{tan}} = v$ (including exact spherical retraction), and
+    exact coordinatewise/vector cancellation of shared additive background confounds under
+    cloned-state action forks $(f(s, a_1) + b(s)) - (f(s, a_2) + b(s)) = f(s, a_1) - f(s, a_2)$.
 -/
+
+@[expose] public section
 
 namespace Ultrametric.Analysis.OcclusionTriad
 
@@ -623,7 +636,7 @@ lemma kelvinMandelDipRotor_orthonormal (θ : ℝ) :
         Nat.one_mod, Nat.reduceMod, Nat.mod_succ, zero_mul, add_zero, zero_add] <;>
       fin_cases b <;>
       simp only [mul_zero, add_zero, Fin.mk.injEq, Nat.reduceEqDiff, ↓reduceIte] <;>
-      ring_nf <;> (try simp only [hs2]) <;> try linarith [h2, h4]
+      ring_nf <;> (try simp only [hs2]) <;> linarith [h2, h4]
   have h_tr : ∀ a b : Fin 6, kelvinMandelDipRotor θ a b = kelvinMandelDipRotor (-θ) b a := by
     intro a b; fin_cases a <;> fin_cases b <;> simp [kelvinMandelDipRotor]
   exact ⟨h_row θ, fun k l => by simpa only [h_tr] using h_row (-θ) k l,
@@ -1380,5 +1393,55 @@ theorem morse_extremum_mad_zscore_invariance (v : ℤ → ℝ) (t : ℤ) (med σ
     funext k; unfold affineSignal; ring
   rw [hfn]
   exact (morse_extremum_affine_invariance v t (1 / σ_mad) (-med / σ_mad) (div_pos one_pos hσ)).2.1
+
+/-! ### Theorem 14: Drift-JEPA Spherical Tangent Recovery & Fork-JEPA Confound Cancellation -/
+
+/-- Spherical tangent projection of an excess vector $d \in \mathbb{R}^M$ onto
+$T_v S^{M-1}$ (`Drift-JEPA`, `arXiv:2612.22331`):
+$$(\Pi_{T_v S^{M-1}} d)_k = d_k - \frac{\langle d, v \rangle}{\|v\|_2^2} v_k.$$ -/
+noncomputable def sphericalTangentProj {M : ℕ} (v d : Fin M → ℝ) (k : Fin M) : ℝ :=
+  d k - (shellInner d v / shellEnergy v) * v k
+
+/-- Unretracted Drift-JEPA tangent recovery update $v + \eta \cdot \Pi_{T_v S^{M-1}}(d)$. -/
+noncomputable def driftRecoveryUpdate {M : ℕ} (η : ℝ) (v d : Fin M → ℝ) (k : Fin M) : ℝ :=
+  v k + η * sphericalTangentProj v d k
+
+/-- **Theorem 14a (`spherical_tangent_recovery_orthogonal`, `arXiv:2612.22331`)**:
+For any nonzero vector $v : \mathrm{Fin}\,M \to \mathbb{R}$ (`v ≠ 0`) and excess vector
+$d : \mathrm{Fin}\,M \to \mathbb{R}$, the spherical tangent projection
+$d_{\mathrm{tan}} = d - \frac{\langle d, v \rangle}{\|v\|_2^2} v$ satisfies exact orthogonality
+$$\langle v, d_{\mathrm{tan}} \rangle = 0.$$ -/
+theorem spherical_tangent_recovery_orthogonal {M : ℕ} (v d : Fin M → ℝ)
+    (hv : v ≠ 0) :
+    shellInner v (sphericalTangentProj v d) = 0 := by
+  have hv_ne : shellEnergy v ≠ 0 := fun h => hv <| funext ((shellEnergy_eq_zero_iff v).mp h)
+  simp only [shellInner, sphericalTangentProj, mul_sub, sum_sub_distrib,
+    mul_left_comm (v _), ← mul_sum, mul_comm (v _) (d _)]
+  exact sub_eq_zero.mpr (div_mul_cancel₀ _ hv_ne).symm
+
+/-- **Theorem 14b (`drift_recovery_step0_homotopy`, `arXiv:2612.22331`)**:
+At recovery gain $\eta = 0$, the Drift-JEPA tangent recovery update reduces identically to $v$:
+$$v + 0 \cdot d_{\mathrm{tan}} = v,$$
+and its spherical retraction `sphericalRetract v (driftRecoveryUpdate 0 v d)` also equals $v$. -/
+theorem drift_recovery_step0_homotopy {M : ℕ} (v d : Fin M → ℝ) :
+    driftRecoveryUpdate 0 v d = v ∧
+    sphericalRetract v (driftRecoveryUpdate 0 v d) = v := by
+  have h : driftRecoveryUpdate 0 v d = v := funext fun _ => by simp [driftRecoveryUpdate]
+  exact ⟨h, by simpa [h, sphericalTriadStep, tangentTriadStep] using sphericalTriadStep_zero 0 v v⟩
+
+/-- **Theorem 14c (`fork_difference_cancels_shared_background`)**:
+For any state space $S$, action space $A$, causal state-action representation
+$f : S \to A \to (\mathrm{Fin}\,M \to \mathbb{R})$, and shared additive background confound
+$b : S \to (\mathrm{Fin}\,M \to \mathbb{R})$, the cloned-state fork difference between two
+actions $a_1, a_2 \in A$ from root state $s \in S$ cancels $b(s)$ identically both coordinatewise
+and as vectors in $\mathbb{R}^M$:
+$$(f(s, a_1) + b(s)) - (f(s, a_2) + b(s)) = f(s, a_1) - f(s, a_2).$$ -/
+theorem fork_difference_cancels_shared_background {S A : Type*} {M : ℕ}
+    (f : S → A → (Fin M → ℝ)) (b : S → (Fin M → ℝ))
+    (s : S) (a₁ a₂ : A) :
+    (∀ k : Fin M, (f s a₁ k + b s k) - (f s a₂ k + b s k) = f s a₁ k - f s a₂ k) ∧
+    (fun k : Fin M => (f s a₁ k + b s k) - (f s a₂ k + b s k)) =
+      (fun k : Fin M => f s a₁ k - f s a₂ k) :=
+  ⟨fun _ => add_sub_add_right_eq_sub .., funext fun _ => add_sub_add_right_eq_sub ..⟩
 
 end Ultrametric.Analysis.OcclusionTriad

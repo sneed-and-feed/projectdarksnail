@@ -82,6 +82,18 @@ SUBGOAL_ARCHETYPE_LABELS: Tuple[str, ...] = (
     "[G4] latch_dock",
 )
 
+# Exact DSL system prompt shared with Stage B1 Stiefel-LoRA training (`synthetic_pomdp_curriculum.DSL_SYSTEM_PROMPT`)
+RETRODICTION_DSL_SYSTEM_PROMPT: str = (
+    "64x64 16-color grid POMDP symbolic verifier. "
+    "Emit verifiable rules using ONLY these schemas:\n"
+    "- @fluent(color=C, op=conserved|delta_pos|delta_neg, action=A)\n"
+    "- @latch_guard(action=A, require_color=C1, op=gt|eq, value=0, target_color=C2, effect=delta_pos|delta_neg|change|noop)\n"
+    "- @subgoal(x=X, y=Y, color=C, weight=1.0)\n"
+    "- @spatial_focus(y0=Y0, x0=X0, y1=Y1, x1=X1, weight=2.0)\n"
+    "Use integer IDs like color=4, action=1 (no c/A prefix); use A6(x,y) for click actions in @latch_guard. "
+    "Output ONLY 1-2 verified `@...` rules separated by spaces. No prose."
+)
+
 VALID_SYSTEM2_POLICIES: Tuple[str, str] = (
     "retrodiction_compiler",
     "prior_injection",
@@ -184,6 +196,7 @@ class System2DeliberationResult:
     verified_action_bonuses: Dict[Any, float] = field(default_factory=dict)
     subgoal_weights_verified: bool = False
     spatial_map_verified: bool = False
+    callosal_embedding: Optional[torch.Tensor] = None
 
     def to_legacy_dict(self) -> Dict[str, Any]:
         """Compatibility adapter for telemetry loggers expecting legacy dict fields."""
@@ -588,17 +601,19 @@ def build_measured_guessed_briefing(
     subgoal_block = " ".join(SUBGOAL_ARCHETYPE_LABELS)
     if extended_dsl:
         dsl_cue = (
-            "DSL: @fluent(color=c,op=conserved|delta_pos|delta_neg) "
-            "@latch_guard(action=a,require_color=c,op=gt,value=0,effect=change|noop|reset) "
-            "@hazard_zone(y0,x0,y1,x1,action=a) @operator_delta(action=a,dy=0,dx=1,color=c) "
-            "@subgoal_match(x=x,y=y,color=c,w=1)"
+            "DSL: @fluent(color=c,op=conserved|delta_pos|delta_neg,action=a) "
+            "@latch_guard(action=a,require_color=c,op=gt|eq,value=0,target_color=c2,effect=change|noop|delta_pos|delta_neg) "
+            "@subgoal(x=x,y=y,color=c,weight=1.0) @spatial_focus(y0=y0,x0=x0,y1=y1,x1=x1,weight=2.0) "
+            "@hazard_zone(y0,x0,y1,x1,action=a) @operator_delta(action=a,dy=0,dx=1,color=c)"
         )
+        tail_cue = "Verified @... rules:"
     else:
         dsl_cue = (
             "DSL: @fluent(color=c,op=conserved|delta_pos|delta_neg) "
             "@latch_guard(action=a,require_color=c,op=gt,value=0,effect=change|noop) "
             "@subgoal(x,y,c,w) @spatial_focus(y0,x0,y1,x1,w)"
         )
+        tail_cue = "Best[0-9]: "
 
     sections: List[str] = [header]
     if obj_strs:
@@ -610,12 +625,12 @@ def build_measured_guessed_briefing(
     sections.append("GOALS " + subgoal_block)
     sections.append("CANDS\n" + ("\n".join(cand_lines) if cand_lines else "[0] A1 p=0.00"))
     sections.append(dsl_cue)
-    sections.append("Best[0-9]: ")
+    sections.append(tail_cue)
 
     briefing = "\n".join(sections)
 
     # Enforce strict token budget (< max_tokens <= 400) by trimming optional OBJ/TRANS/INV first,
-    # always preserving GOALS, CANDS, and Best[0-9]: markers for exact span alignment.
+    # always preserving GOALS, CANDS, and trailing cue markers for exact span alignment.
     budget = min(395, max(120, int(max_tokens)))
     while estimate_token_count(briefing) > budget and (len(obj_strs) > 2 or len(trans_strs) > 1 or len(inv_parts) > 1):
         if len(obj_strs) > 2:
@@ -634,7 +649,7 @@ def build_measured_guessed_briefing(
         sections.append("GOALS " + subgoal_block)
         sections.append("CANDS\n" + ("\n".join(cand_lines) if cand_lines else "[0] A1 p=0.00"))
         sections.append(dsl_cue)
-        sections.append("Best[0-9]: ")
+        sections.append(tail_cue)
         briefing = "\n".join(sections)
 
     # Final safety guard if candidate list itself is very long
@@ -647,7 +662,7 @@ def build_measured_guessed_briefing(
             sections.append("TRANS " + " ; ".join(trans_strs[-1:]))
         sections.append("GOALS " + subgoal_block)
         sections.append("CANDS\n" + "\n".join(cand_lines))
-        sections.append("Best[0-9]: ")
+        sections.append(tail_cue)
         briefing = "\n".join(sections)
 
     return briefing
@@ -725,9 +740,14 @@ def should_wake_system2(
     min_cycle_repeats: int = 2,
     max_cycle_period: int = 4,
     urgent_clock_ratio: float = 0.75,
+    jepa_shift_score: Optional[float] = None,
+    drift_risk: Optional[float] = None,
+    jepa_shift_threshold: float = 0.35,
+    drift_risk_threshold: float = 0.45,
+    jepa_gate_strict: bool = False,
 ) -> Tuple[bool, str]:
     """
-    Domain-general OPINE (arXiv:2607.01531) + Controllable-Graph Stall Wake Trigger.
+    Domain-general OPINE (arXiv:2607.01531) + Controllable-Graph Stall + VL-JEPA / Drift-JEPA Wake Trigger.
 
     Wakes System-2 on:
       1. Ontology-error spike (`prediction_error > ontology_threshold`, i.e., `n_j * eta_j > tau`)
@@ -738,22 +758,48 @@ def should_wake_system2(
          (trapped in a small recurrent basin without advancing).
       4. Sustained progress stall (`steps_since_progress >= stall_steps_threshold`).
       5. Clock-urgency stall (`clock_ratio >= urgent_clock_ratio` with moderate stall).
+      6. Optional VL-JEPA callosal rule-shift (`jepa_shift_score >= jepa_shift_threshold`) or
+         Drift-JEPA geodesic risk (`drift_risk >= drift_risk_threshold`). When
+         `jepa_gate_strict=True` and `jepa_shift_score` is provided, waking is strictly gated
+         on these two signals.
     """
+    jepa_shift_val: Optional[float] = None
+    if jepa_shift_score is not None:
+        _sv = float(jepa_shift_score)
+        if math.isfinite(_sv):
+            jepa_shift_val = _sv
+
+    drift_risk_val: Optional[float] = None
+    if drift_risk is not None:
+        _dv = float(drift_risk)
+        if math.isfinite(_dv):
+            drift_risk_val = _dv
+
+    shift_triggered = (
+        jepa_shift_val is not None and jepa_shift_val >= float(jepa_shift_threshold)
+    )
+    drift_triggered = (
+        drift_risk_val is not None and drift_risk_val >= float(drift_risk_threshold)
+    )
+
     pred_err = float(prediction_error)
     surprises = int(surprise_count)
     clk = float(clock_ratio)
     stall = int(steps_since_progress)
 
+    base_wake = False
+    base_reason = "nominal"
+
     # 1. Ontology-error spike (n_j * eta_j > tau)
     if pred_err > float(ontology_threshold):
-        return True, f"ontology_error_spike({pred_err:.3f}>{ontology_threshold:.2f})"
-    if surprises >= 2 and pred_err > 0.10:
-        return True, f"repeated_surprise(n={surprises},err={pred_err:.3f})"
+        base_wake, base_reason = True, f"ontology_error_spike({pred_err:.3f}>{ontology_threshold:.2f})"
+    elif surprises >= 2 and pred_err > 0.10:
+        base_wake, base_reason = True, f"repeated_surprise(n={surprises},err={pred_err:.3f})"
 
     # 2. Controllable-graph oscillation: detect k-cycles (p = 2..max_cycle_period)
     hashes = list(recent_state_hashes)
     n_h = len(hashes)
-    if n_h >= 4:
+    if not base_wake and n_h >= 4:
         for period in range(2, max(2, int(max_cycle_period)) + 1):
             span = period * max(2, int(min_cycle_repeats))
             if n_h >= span:
@@ -763,23 +809,45 @@ def should_wake_system2(
                 if len(set(unit)) >= 2:
                     is_periodic = all(tail[i] == unit[i % period] for i in range(span))
                     if is_periodic:
-                        return True, f"controllable_cycle_p{period}"
+                        base_wake, base_reason = True, f"controllable_cycle_p{period}"
+                        break
 
     # 3. Bounded SCC / recurrent-basin stagnation (including self-loops & mixed short loops)
-    win = min(n_h, max(6, int(cycle_window)))
-    if win >= 6:
-        tail_win = hashes[-win:]
-        uniq_cnt = len(set(tail_win))
-        if uniq_cnt <= max(2, win // 3) and stall >= max(4, win // 2):
-            return True, f"controllable_scc_stagnation(uniq={uniq_cnt}/{win})"
+    if not base_wake:
+        win = min(n_h, max(6, int(cycle_window)))
+        if win >= 6:
+            tail_win = hashes[-win:]
+            uniq_cnt = len(set(tail_win))
+            if uniq_cnt <= max(2, win // 3) and stall >= max(4, win // 2):
+                base_wake, base_reason = True, f"controllable_scc_stagnation(uniq={uniq_cnt}/{win})"
 
     # 4. Sustained progress stall
-    if stall >= int(stall_steps_threshold):
-        return True, f"progress_stall(steps={stall})"
+    if not base_wake and stall >= int(stall_steps_threshold):
+        base_wake, base_reason = True, f"progress_stall(steps={stall})"
 
     # 5. Clock-urgency stall
-    if clk >= float(urgent_clock_ratio) and stall >= max(4, int(stall_steps_threshold) // 2):
-        return True, f"clock_urgency_stall(clk={clk:.2f},steps={stall})"
+    if not base_wake and clk >= float(urgent_clock_ratio) and stall >= max(4, int(stall_steps_threshold) // 2):
+        base_wake, base_reason = True, f"clock_urgency_stall(clk={clk:.2f},steps={stall})"
+
+    # Strict VL-JEPA selective filter: acts strictly ON TOP of the base OPINE/stall wake
+    # condition so Arm D VLM calls <= Arm B VLM calls (0 calls when System-1 is nominal).
+    if bool(jepa_gate_strict) and jepa_shift_val is not None:
+        if not base_wake:
+            return False, "nominal"
+        if shift_triggered:
+            return True, "vljepa_callosal_shift"
+        if drift_triggered:
+            return True, "drift_jepa_risk"
+        return False, "nominal"
+
+    if base_wake:
+        return True, base_reason
+
+    # 6. Additive VL-JEPA callosal shift / Drift-JEPA geodesic risk trigger (non-strict mode)
+    if shift_triggered:
+        return True, "vljepa_callosal_shift"
+    if drift_triggered:
+        return True, "drift_jepa_risk"
 
     return False, "nominal"
 
@@ -2327,6 +2395,7 @@ def compile_retrodiction_guidance(
     *,
     cur_hash: str = "",
     wake_reason: str = "",
+    min_hard_veto_support: int = 3,
 ) -> Dict[str, Any]:
     """
     Zero-Regression Retrodiction Compiler (`system2_policy="retrodiction_compiler"`):
@@ -2470,6 +2539,15 @@ def compile_retrodiction_guidance(
                 (float(vr.params["x"]), float(vr.params["y"]), vr.params.get("color"))
             )
 
+    hard_veto_floor = max(1, int(min_hard_veto_support))
+    has_discrete_cands = any(
+        isinstance(ak, int) and ak in (1, 2, 3, 4, 5) for ak in cand_keys
+    )
+    tried_from_cur: set = set()
+    if effective_cur_hash:
+        for tf in tfs:
+            if tf["prev_hash"] == effective_cur_hash:
+                tried_from_cur.add(_normalize_action_spec(tf["action_key"]))
     arch_boost = np.zeros(5, dtype=np.float32)
 
     for vr in strict_rules:
@@ -2485,13 +2563,16 @@ def compile_retrodiction_guidance(
                 if not _action_matches(p.get("action", "*"), ak):
                     continue
                 if effect in ("noop", "reset"):
-                    verified_action_vetoes[ak] = f"verified_latch_{effect}"
-                    action_priors[ak] = -2.5 if effect == "reset" else -2.0
-                    verified_action_bonuses.pop(ak, None)
+                    # Prevent under-supported (support < 3) latch rules from poisoning self_loops/game_over_actions
+                    if vr.support_count >= hard_veto_floor:
+                        verified_action_vetoes[ak] = f"verified_latch_{effect}"
+                        action_priors[ak] = -2.5 if effect == "reset" else -2.0
+                        verified_action_bonuses.pop(ak, None)
                 elif effect in ("advance", "change", "delta_pos", "delta_neg") and ak not in verified_action_vetoes:
-                    bonus = 1.25 if effect == "advance" else 0.75
-                    verified_action_bonuses[ak] = max(verified_action_bonuses.get(ak, 0.0), bonus)
-                    action_priors[ak] = verified_action_bonuses[ak]
+                    if vr.support_count >= 2:
+                        bonus = 0.45 if effect == "advance" else 0.30
+                        verified_action_bonuses[ak] = max(verified_action_bonuses.get(ak, 0.0), bonus)
+                        action_priors[ak] = verified_action_bonuses[ak]
 
         elif vr.kind == "hazard_zone":
             has_bbox = all(k in p for k in ("y0", "x0", "y1", "x1"))
@@ -2501,26 +2582,27 @@ def compile_retrodiction_guidance(
                 ry0, ry1 = max(0, min(h_grid, y0)), max(0, min(h_grid, y1 + 1))
                 rx0, rx1 = max(0, min(w_grid, x0)), max(0, min(w_grid, x1 + 1))
                 if ry1 > ry0 and rx1 > rx0 and (col_req is None or np.any(grid[ry0:ry1, rx0:rx1] == int(col_req))):
-                    pi_map[ry0:ry1, rx0:rx1] *= 0.25
+                    pi_map[ry0:ry1, rx0:rx1] *= 0.40
                     spatial_map_verified = True
-            for ak in cand_keys:
-                act_spec = p.get("action", None)
-                is_hit = False
-                if act_spec is not None and _action_matches(act_spec, ak):
-                    if has_bbox and isinstance(ak, tuple) and len(ak) == 3 and int(ak[0]) == 6:
-                        cx, cy = int(ak[1]), int(ak[2])
-                        is_hit = (int(p["x0"]) <= cx <= int(p["x1"])) and (int(p["y0"]) <= cy <= int(p["y1"]))
-                    elif col_req is None or cur_counts.get(int(col_req), 0) > 0:
-                        is_hit = True
-                elif act_spec is None and has_bbox and isinstance(ak, tuple) and len(ak) == 3 and int(ak[0]) == 6:
-                    cx, cy = int(ak[1]), int(ak[2])
-                    if (int(p["x0"]) <= cx <= int(p["x1"])) and (int(p["y0"]) <= cy <= int(p["y1"])):
-                        if col_req is None or (0 <= cy < h_grid and 0 <= cx < w_grid and int(grid[cy, cx]) == int(col_req)):
+            if vr.support_count >= hard_veto_floor:
+                for ak in cand_keys:
+                    act_spec = p.get("action", None)
+                    is_hit = False
+                    if act_spec is not None and _action_matches(act_spec, ak):
+                        if has_bbox and isinstance(ak, tuple) and len(ak) == 3 and int(ak[0]) == 6:
+                            cx, cy = int(ak[1]), int(ak[2])
+                            is_hit = (int(p["x0"]) <= cx <= int(p["x1"])) and (int(p["y0"]) <= cy <= int(p["y1"]))
+                        elif col_req is None or cur_counts.get(int(col_req), 0) > 0:
                             is_hit = True
-                if is_hit:
-                    verified_action_vetoes[ak] = "verified_hazard_zone"
-                    action_priors[ak] = -2.5
-                    verified_action_bonuses.pop(ak, None)
+                    elif act_spec is None and has_bbox and isinstance(ak, tuple) and len(ak) == 3 and int(ak[0]) == 6:
+                        cx, cy = int(ak[1]), int(ak[2])
+                        if (int(p["x0"]) <= cx <= int(p["x1"])) and (int(p["y0"]) <= cy <= int(p["y1"])):
+                            if col_req is None or (0 <= cy < h_grid and 0 <= cx < w_grid and int(grid[cy, cx]) == int(col_req)):
+                                is_hit = True
+                    if is_hit:
+                        verified_action_vetoes[ak] = "verified_hazard_zone"
+                        action_priors[ak] = -2.5
+                        verified_action_bonuses.pop(ak, None)
 
         elif vr.kind == "operator_delta":
             if "from_color" in p and cur_counts.get(int(p["from_color"]), 0) <= 0:
@@ -2543,11 +2625,12 @@ def compile_retrodiction_guidance(
                 if not _action_matches(p.get("action"), ak):
                     continue
                 if is_noop_op:
-                    verified_action_vetoes[ak] = "verified_operator_noop"
-                    action_priors[ak] = -1.5
-                    verified_action_bonuses.pop(ak, None)
+                    if vr.support_count >= hard_veto_floor:
+                        verified_action_vetoes[ak] = "verified_operator_noop"
+                        action_priors[ak] = -1.5
+                        verified_action_bonuses.pop(ak, None)
                 elif ak not in verified_action_vetoes:
-                    bonus = 0.65
+                    bonus = 0.35
                     if ("dy" in p or "dx" in p) and "color" in p and verified_targets:
                         rs_c, cs_c = np.nonzero(grid == int(p["color"]))
                         if rs_c.size > 0:
@@ -2555,51 +2638,89 @@ def compile_retrodiction_guidance(
                             dy_v, dx_v = float(p.get("dy", 0.0)), float(p.get("dx", 0.0))
                             for tx, ty, _ in verified_targets:
                                 if math.hypot((cx_c + dx_v) - tx, (cy_c + dy_v) - ty) + 1e-6 < math.hypot(cx_c - tx, cy_c - ty):
-                                    bonus = 1.10
+                                    bonus = 0.55
                     verified_action_bonuses[ak] = max(verified_action_bonuses.get(ak, 0.0), bonus)
                     action_priors[ak] = verified_action_bonuses[ak]
 
         elif vr.kind in ("subgoal_match", "subgoal", "spatial_focus"):
             wf = float(p.get("weight", 1.0))
-            if vr.kind == "subgoal_match" and "archetype" in p:
-                ai = int(p["archetype"])
-                if 0 <= ai < 5:
-                    arch_boost[ai] += wf
-                    subgoal_weights_verified = True
-            if "x" in p and "y" in p:
-                sx, sy = float(p["x"]), float(p["y"])
-                gauss = np.exp(-((yy - sy) ** 2 + (xx - sx) ** 2) / (2.0 * 3.5 ** 2))
-                pi_map += wf * gauss
-                spatial_map_verified = True
-            elif all(k in p for k in ("y0", "x0", "y1", "x1")):
-                y0, x0, y1, x1 = int(p["y0"]), int(p["x0"]), int(p["y1"]), int(p["x1"])
-                pi_map[max(0, y0) : min(h_grid, y1 + 1), max(0, x0) : min(w_grid, x1 + 1)] += wf
-                spatial_map_verified = True
-
-            for ak in cand_keys:
-                if ak in verified_action_vetoes:
+            if vr.kind == "subgoal_match":
+                wf_sp = float(min(0.35, 0.15 * max(0.0, wf)))
+                if "archetype" in p:
+                    ai = int(p["archetype"])
+                    if 0 <= ai < 5:
+                        arch_boost[ai] += min(1.5, max(0.0, wf))
+                        subgoal_weights_verified = True
+                if "x" in p and "y" in p:
+                    sx, sy = float(p["x"]), float(p["y"])
+                    gauss = np.exp(-((yy - sy) ** 2 + (xx - sx) ** 2) / (2.0 * 3.5 ** 2))
+                    pi_map += wf_sp * gauss
+                    spatial_map_verified = True
+                elif all(k in p for k in ("y0", "x0", "y1", "x1")):
+                    y0, x0, y1, x1 = int(p["y0"]), int(p["x0"]), int(p["y1"]), int(p["x1"])
+                    pi_map[max(0, y0) : min(h_grid, y1 + 1), max(0, x0) : min(w_grid, x1 + 1)] += wf_sp
+                    spatial_map_verified = True
+                for ak in cand_keys:
+                    if ak in verified_action_vetoes:
+                        continue
+                    matched_cand = False
+                    if p.get("action") is not None and _action_matches(p["action"], ak):
+                        matched_cand = True
+                    elif isinstance(ak, tuple) and len(ak) == 3 and int(ak[0]) == 6:
+                        cx, cy = int(ak[1]), int(ak[2])
+                        if "x" in p and "y" in p:
+                            if max(abs(cx - int(p["x"])), abs(cy - int(p["y"]))) <= 2:
+                                matched_cand = True
+                        elif all(k in p for k in ("y0", "x0", "y1", "x1")):
+                            if int(p["x0"]) <= cx <= int(p["x1"]) and int(p["y0"]) <= cy <= int(p["y1"]):
+                                matched_cand = True
+                    if matched_cand:
+                        if p.get("action") is not None:
+                            bonus = float(min(0.65, 0.45 * max(0.0, wf)))
+                        else:
+                            bonus = float(min(0.25, 0.15 * max(0.0, wf)))
+                        verified_action_bonuses[ak] = max(verified_action_bonuses.get(ak, 0.0), bonus)
+                        action_priors[ak] = verified_action_bonuses[ak]
+            else:
+                # Generic `@subgoal` / `@spatial_focus` rules only certify local pixel motion, NOT
+                # global E_target re-weighting or ACTION6 dominance over discrete ACTION1..4.
+                # Preserve `spatial_map_verified = False` (preventing E_target distortion on r11l/ft09/cd82)
+                # and emit only a bounded click tie-break (<= 0.05) on pure-click boards when strongly
+                # supported (support >= 3), localized (area <= 64), and untried at `cur_hash`.
+                if has_discrete_cands or vr.support_count < hard_veto_floor:
                     continue
-                matched_cand = False
-                if p.get("action") is not None and _action_matches(p["action"], ak):
-                    matched_cand = True
-                elif isinstance(ak, tuple) and len(ak) == 3 and int(ak[0]) == 6:
+                if vr.kind == "spatial_focus" and all(k in p for k in ("y0", "x0", "y1", "x1")):
+                    bbox_area = max(0, int(p["y1"]) - int(p["y0"]) + 1) * max(
+                        0, int(p["x1"]) - int(p["x0"]) + 1
+                    )
+                    if bbox_area > 64:
+                        continue
+                for ak in cand_keys:
+                    if ak in verified_action_vetoes:
+                        continue
+                    if not (isinstance(ak, tuple) and len(ak) == 3 and int(ak[0]) == 6):
+                        continue
+                    if _normalize_action_spec(ak) in tried_from_cur:
+                        continue
                     cx, cy = int(ak[1]), int(ak[2])
+                    matched_click = False
                     if "x" in p and "y" in p:
-                        if max(abs(cx - int(p["x"])), abs(cy - int(p["y"]))) <= 2:
-                            matched_cand = True
+                        matched_click = max(abs(cx - int(p["x"])), abs(cy - int(p["y"]))) <= 2
                     elif all(k in p for k in ("y0", "x0", "y1", "x1")):
-                        if int(p["x0"]) <= cx <= int(p["x1"]) and int(p["y0"]) <= cy <= int(p["y1"]):
-                            matched_cand = True
-                if matched_cand:
-                    bonus = float(min(1.5, 0.80 * wf))
-                    verified_action_bonuses[ak] = max(verified_action_bonuses.get(ak, 0.0), bonus)
-                    action_priors[ak] = verified_action_bonuses[ak]
+                        matched_click = (
+                            int(p["x0"]) <= cx <= int(p["x1"])
+                            and int(p["y0"]) <= cy <= int(p["y1"])
+                        )
+                    if matched_click:
+                        bonus = float(min(0.05, 0.025 * max(0.0, wf)))
+                        verified_action_bonuses[ak] = max(verified_action_bonuses.get(ak, 0.0), bonus)
+                        action_priors[ak] = verified_action_bonuses[ak]
 
     if subgoal_weights_verified:
         logits_sg = torch.tensor(arch_boost, dtype=torch.float32)
         subgoal_weights = F.softmax(logits_sg, dim=-1).cpu().numpy().astype(np.float32)
     if spatial_map_verified:
-        pi_map = np.clip(pi_map, 0.2, 4.0).astype(np.float32)
+        pi_map = np.clip(pi_map, 0.35, 1.50).astype(np.float32)
 
     return {
         "verified_action_vetoes": verified_action_vetoes,
@@ -2691,6 +2812,7 @@ class Arc3System2Bridge:
             seed=self.seed,
         )
         self.verified_rules: List[DSLRule] = []
+        self.rejected_rules_count: int = 0
         self.failure_buffer: deque = deque(maxlen=64)
         self.calls_made: int = 0
         self.calls_this_level: int = 0
@@ -2712,9 +2834,10 @@ class Arc3System2Bridge:
             self.hook_layer = int(hook_layer)
 
     def reset_level_state(self) -> None:
-        """Clears per-level counters while preserving cross-level Stiefel alignment & verified rules."""
+        """Clears per-level counters & level-local geometry/action rules while preserving cross-level Stiefel alignment & `@fluent` invariants."""
         self.calls_this_level = 0
         self.ontology_tracker.reset()
+        self.verified_rules = [r for r in self.verified_rules if r.kind == "fluent"]
 
     def should_wake(
         self,
@@ -2723,6 +2846,11 @@ class Arc3System2Bridge:
         recent_state_hashes: Sequence[str],
         clock_ratio: float,
         steps_since_progress: int,
+        jepa_shift_score: Optional[float] = None,
+        drift_risk: Optional[float] = None,
+        jepa_shift_threshold: float = 0.35,
+        drift_risk_threshold: float = 0.45,
+        jepa_gate_strict: bool = False,
     ) -> Tuple[bool, str]:
         return should_wake_system2(
             prediction_error=prediction_error,
@@ -2732,6 +2860,11 @@ class Arc3System2Bridge:
             steps_since_progress=steps_since_progress,
             ontology_threshold=self.ontology_threshold,
             stall_steps_threshold=self.stall_steps_threshold,
+            jepa_shift_score=jepa_shift_score,
+            drift_risk=drift_risk,
+            jepa_shift_threshold=jepa_shift_threshold,
+            drift_risk_threshold=drift_risk_threshold,
+            jepa_gate_strict=jepa_gate_strict,
         )
 
     def render_blueprint(
@@ -2806,11 +2939,21 @@ class Arc3System2Bridge:
         briefing: str,
         image: Optional[Image.Image],
         device: torch.device,
+        *,
+        include_dsl_system_prompt: bool = False,
     ) -> Tuple[Dict[str, Any], bool]:
         """Encodes multimodal or text-only inputs safely for HuggingFace or mock models."""
         used_image = False
         enc: Any = None
-        prompt_text = briefing
+        if include_dsl_system_prompt and RETRODICTION_DSL_SYSTEM_PROMPT not in briefing:
+            body_text = f"{RETRODICTION_DSL_SYSTEM_PROMPT}\n\n{briefing}"
+        else:
+            body_text = briefing
+        prompt_text = (
+            f"{body_text}\nDSL Rules:\n"
+            if include_dsl_system_prompt and not body_text.rstrip().endswith("DSL Rules:")
+            else body_text
+        )
         if self.processor is not None and image is not None and self.system2_mode == "multimodal":
             if hasattr(self.processor, "apply_chat_template"):
                 try:
@@ -2819,19 +2962,27 @@ class Arc3System2Bridge:
                             "role": "user",
                             "content": [
                                 {"type": "image"},
-                                {"type": "text", "text": briefing},
+                                {"type": "text", "text": body_text},
                             ],
                         }
                     ]
-                    templated = self.processor.apply_chat_template(
-                        messages,
-                        add_generation_prompt=True,
-                        tokenize=False,
-                    )
+                    try:
+                        templated = self.processor.apply_chat_template(
+                            messages,
+                            add_generation_prompt=True,
+                            tokenize=False,
+                            enable_thinking=False,
+                        )
+                    except TypeError:
+                        templated = self.processor.apply_chat_template(
+                            messages,
+                            add_generation_prompt=True,
+                            tokenize=False,
+                        )
                     if isinstance(templated, str) and templated:
                         prompt_text = templated
                 except Exception:
-                    prompt_text = briefing
+                    pass
             try:
                 enc = self.processor(text=prompt_text, images=image, return_tensors="pt")
                 used_image = True
@@ -2845,13 +2996,40 @@ class Arc3System2Bridge:
                 enc = None
 
         if enc is None:
-            prompt_text = briefing
             tok = self.tokenizer if self.tokenizer is not None else getattr(self.processor, "tokenizer", None)
+            if (
+                include_dsl_system_prompt
+                and tok is not None
+                and hasattr(tok, "apply_chat_template")
+                and callable(tok.apply_chat_template)
+                and getattr(tok, "chat_template", None)
+            ):
+                try:
+                    text_msgs = [{"role": "user", "content": body_text}]
+                    try:
+                        templated_txt = tok.apply_chat_template(
+                            text_msgs,
+                            add_generation_prompt=True,
+                            tokenize=False,
+                            enable_thinking=False,
+                        )
+                    except TypeError:
+                        templated_txt = tok.apply_chat_template(
+                            text_msgs,
+                            add_generation_prompt=True,
+                            tokenize=False,
+                        )
+                    if isinstance(templated_txt, str) and templated_txt:
+                        prompt_text = templated_txt
+                except Exception:
+                    pass
+            elif not include_dsl_system_prompt:
+                prompt_text = briefing
             if tok is not None:
                 try:
-                    enc = tok(briefing, return_tensors="pt")
+                    enc = tok(prompt_text, return_tensors="pt")
                 except Exception:
-                    ids = tok.encode(briefing) if hasattr(tok, "encode") else [0]
+                    ids = tok.encode(prompt_text) if hasattr(tok, "encode") else [0]
                     enc = {"input_ids": torch.tensor([ids], dtype=torch.long)}
             else:
                 enc = {"input_ids": torch.zeros((1, 8), dtype=torch.long)}
@@ -2932,6 +3110,7 @@ class Arc3System2Bridge:
         amygdala_state: Optional[Mapping[str, Any]] = None,
         wake_reason: str = "explicit",
         system2_policy: Optional[str] = None,
+        return_callosal_embedding: bool = False,
     ) -> System2DeliberationResult:
         """
         Executes a full grounded multimodal System-2 deliberation pass and returns a calibrated
@@ -3046,7 +3225,12 @@ class Arc3System2Bridge:
         alpha_ei = g_e / max(1e-6, g_e + g_i)
         temp_g = max(0.08, float(amygdala_state.get("temperature", 0.5)) if amygdala_state else 0.5)
 
-        enc_img, used_image = self._encode_inputs(briefing, blueprint_img, dev)
+        enc_img, used_image = self._encode_inputs(
+            briefing,
+            blueprint_img,
+            dev,
+            include_dsl_system_prompt=is_retro_compiler,
+        )
         tok_for_spans = self.tokenizer if self.tokenizer is not None else getattr(self.processor, "tokenizer", None)
 
         p_gram_np: Optional[np.ndarray] = None
@@ -3065,11 +3249,21 @@ class Arc3System2Bridge:
             else (48 if is_retro_compiler else self.max_new_tokens)
         )
         skipped_blank_ablation = False
+        skip_unused_prefill = bool(
+            is_retro_compiler
+            and self.enable_dsl_generation
+            and hasattr(self.lh_model, "generate")
+            and not bool(return_callosal_embedding)
+        )
+        callosal_embedding: Optional[torch.Tensor] = None
 
         with torch.no_grad():
-            out_img = self.lh_model(**enc_img, output_hidden_states=True)
-            logits_img = getattr(out_img, "logits", None)
-            hidden_states = getattr(out_img, "hidden_states", None)
+            logits_img = None
+            hidden_states = None
+            if not skip_unused_prefill:
+                out_img = self.lh_model(**enc_img, output_hidden_states=True)
+                logits_img = getattr(out_img, "logits", None)
+                hidden_states = getattr(out_img, "hidden_states", None)
 
             # Optional Blank-Image Vision-Ablation pass (arXiv:2606.31257)
             # Skipped in `retrodiction_compiler` mode (2x faster VLM latency: ~13s -> ~6s/call!)
@@ -3091,6 +3285,13 @@ class Arc3System2Bridge:
             if hidden_states is not None and len(hidden_states) > 0:
                 idx_l = min(self.hook_layer + 1, len(hidden_states) - 1)
                 h_layer = hidden_states[idx_l].float()
+                if return_callosal_embedding:
+                    if h_layer.ndim == 3:
+                        callosal_embedding = h_layer[0].mean(dim=0).detach().cpu()
+                    elif h_layer.ndim == 2:
+                        callosal_embedding = h_layer.mean(dim=0).detach().cpu()
+                    else:
+                        callosal_embedding = h_layer.detach().cpu()
                 if h_layer.ndim == 3 and h_layer.shape[1] >= 2:
                     t_seq = int(h_layer.shape[1])
                     sg_markers = [f"[G{i}]" for i in range(5)]
@@ -3251,6 +3452,7 @@ class Arc3System2Bridge:
             new_verified, new_rejected = verify_rules_batch(
                 parsed_rules, trans_list, strict_retrodiction=is_retro_compiler
             )
+            self.rejected_rules_count += len(new_rejected)
             existing_sigs = {r.signature() for r in self.verified_rules}
             for vr in new_verified:
                 if vr.signature() not in existing_sigs:
@@ -3288,6 +3490,7 @@ class Arc3System2Bridge:
                     "system2_policy": active_policy,
                     "used_image": used_image,
                     "skipped_blank_ablation": skipped_blank_ablation,
+                    "skipped_unused_prefill": skip_unused_prefill,
                     "effective_max_new_tokens": int(eff_max_new_tokens),
                     "num_components": len(comp_list),
                     "new_verified_count": len(new_verified),
@@ -3302,6 +3505,7 @@ class Arc3System2Bridge:
                 verified_action_bonuses=compiled["verified_action_bonuses"],
                 subgoal_weights_verified=compiled["subgoal_weights_verified"],
                 spatial_map_verified=compiled["spatial_map_verified"],
+                callosal_embedding=callosal_embedding,
             )
             self.last_result = res
             return res
@@ -3386,6 +3590,7 @@ class Arc3System2Bridge:
                 "system2_policy": active_policy,
                 "used_image": used_image,
                 "vision_confidence": vision_conf,
+                "skipped_unused_prefill": False,
                 "effective_max_new_tokens": int(eff_max_new_tokens),
                 "num_components": len(comp_list),
                 "new_verified_count": len(new_verified),
@@ -3396,6 +3601,7 @@ class Arc3System2Bridge:
             system2_policy=active_policy,
             subgoal_weights_verified=True,
             spatial_map_verified=True,
+            callosal_embedding=callosal_embedding,
         )
         self.last_result = res
         return res
@@ -3404,6 +3610,7 @@ class Arc3System2Bridge:
 __all__ = [
     "ARC3_PALETTE_RGB",
     "SUBGOAL_ARCHETYPE_LABELS",
+    "RETRODICTION_DSL_SYSTEM_PROMPT",
     "VALID_SYSTEM2_POLICIES",
     "BlueprintComponent",
     "DSLRule",

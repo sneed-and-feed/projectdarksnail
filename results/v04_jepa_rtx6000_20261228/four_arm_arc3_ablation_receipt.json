@@ -1,0 +1,310 @@
+{
+  "skipped": false,
+  "smoke_test": false,
+  "num_games": 25,
+  "max_actions_per_game": 1000,
+  "arc3_seed": 0,
+  "seed": 2026,
+  "diagnostic_plot": "v04_jepa_ablation_diagnostics.png",
+  "arm_summaries": {
+    "arm_a_cpu_v030": {
+      "total_levels_completed": 69,
+      "total_levels_available": 183,
+      "level_completion_rate_pct": 37.7,
+      "full_games_won": 5,
+      "canonical_5_wins_preserved": true,
+      "official_rhae_scorecard_score_pct": 22.744,
+      "total_vlm_calls": 0,
+      "total_verified_dsl_rules": 0,
+      "total_rejected_dsl_rules": 0,
+      "retrodiction_pass_rate": 0.0,
+      "wall_time_sec": 232.16
+    },
+    "arm_b_phase0_stiefel_lora": {
+      "total_levels_completed": 69,
+      "total_levels_available": 183,
+      "level_completion_rate_pct": 37.7,
+      "full_games_won": 5,
+      "canonical_5_wins_preserved": true,
+      "official_rhae_scorecard_score_pct": 22.744,
+      "total_vlm_calls": 225,
+      "total_verified_dsl_rules": 31,
+      "total_rejected_dsl_rules": 127,
+      "retrodiction_pass_rate": 0.1962,
+      "wall_time_sec": 960.28
+    },
+    "arm_c_cpu_online_fork_jepa": {
+      "total_levels_completed": 69,
+      "total_levels_available": 183,
+      "level_completion_rate_pct": 37.7,
+      "full_games_won": 5,
+      "canonical_5_wins_preserved": true,
+      "official_rhae_scorecard_score_pct": 22.744,
+      "total_vlm_calls": 0,
+      "total_verified_dsl_rules": 0,
+      "total_rejected_dsl_rules": 0,
+      "retrodiction_pass_rate": 0.0,
+      "wall_time_sec": 288.36
+    },
+    "arm_d_full_v04": {
+      "total_levels_completed": 69,
+      "total_levels_available": 183,
+      "level_completion_rate_pct": 37.7,
+      "full_games_won": 5,
+      "canonical_5_wins_preserved": true,
+      "official_rhae_scorecard_score_pct": 22.744,
+      "total_vlm_calls": 144,
+      "total_verified_dsl_rules": 13,
+      "total_rejected_dsl_rules": 90,
+      "retrodiction_pass_rate": 0.1262,
+      "wall_time_sec": 814.78
+    }
+  },
+  "paired_comparisons": {
+    "arm_b_phase0_stiefel_lora_vs_arm_a_cpu_v030": {
+      "delta_levels_total": 0,
+      "delta_rhae_pct": 0.0,
+      "delta_vlm_calls": 225,
+      "level_mcnemar": {
+        "n_pairs": 183,
+        "a_only_wins": 0,
+        "b_only_wins": 0,
+        "discordant": 0,
+        "exact_mcnemar_p": 1.0,
+        "chi2_cc": 0.0
+      },
+      "full_win_mcnemar": {
+        "n_pairs": 25,
+        "a_only_wins": 0,
+        "b_only_wins": 0,
+        "discordant": 0,
+        "exact_mcnemar_p": 1.0,
+        "chi2_cc": 0.0
+      },
+      "levels_paired_stats": {
+        "n_pairs": 25,
+        "mean_diff": 0.0,
+        "sum_diff": 0.0,
+        "wins": 0,
+        "losses": 0,
+        "ties": 25,
+        "sign_test_p_value": 1.0,
+        "wilcoxon_p_value": 1.0,
+        "bootstrap_95_ci": [
+          0.0,
+          0.0
+        ]
+      },
+      "rhae_paired_stats": {
+        "n_pairs": 25,
+        "mean_diff": 0.0,
+        "sum_diff": 0.0,
+        "wins": 0,
+        "losses": 0,
+        "ties": 25,
+        "sign_test_p_value": 1.0,
+        "wilcoxon_p_value": 1.0,
+        "bootstrap_95_ci": [
+          0.0,
+          0.0
+        ]
+      }
+    },
+    "arm_c_cpu_online_fork_jepa_vs_arm_a_cpu_v030": {
+      "delta_levels_total": 0,
+      "delta_rhae_pct": 0.0,
+      "delta_vlm_calls": 0,
+      "level_mcnemar": {
+        "n_pairs": 183,
+        "a_only_wins": 0,
+        "b_only_wins": 0,
+        "discordant": 0,
+        "exact_mcnemar_p": 1.0,
+        "chi2_cc": 0.0
+      },
+      "full_win_mcnemar": {
+        "n_pairs": 25,
+        "a_only_wins": 0,
+        "b_only_wins": 0,
+        "discordant": 0,
+        "exact_mcnemar_p": 1.0,
+        "chi2_cc": 0.0
+      },
+      "levels_paired_stats": {
+        "n_pairs": 25,
+        "mean_diff": 0.0,
+        "sum_diff": 0.0,
+        "wins": 0,
+        "losses": 0,
+        "ties": 25,
+        "sign_test_p_value": 1.0,
+        "wilcoxon_p_value": 1.0,
+        "bootstrap_95_ci": [
+          0.0,
+          0.0
+        ]
+      },
+      "rhae_paired_stats": {
+        "n_pairs": 25,
+        "mean_diff": -4.7171490892407574e-05,
+        "sum_diff": -0.0011792872723101894,
+        "wins": 0,
+        "losses": 1,
+        "ties": 24,
+        "sign_test_p_value": 1.0,
+        "wilcoxon_p_value": 0.31731050786291415,
+        "bootstrap_95_ci": [
+          -0.00014151447267722272,
+          0.0
+        ]
+      }
+    },
+    "arm_d_full_v04_vs_arm_a_cpu_v030": {
+      "delta_levels_total": 0,
+      "delta_rhae_pct": 0.0,
+      "delta_vlm_calls": 144,
+      "level_mcnemar": {
+        "n_pairs": 183,
+        "a_only_wins": 0,
+        "b_only_wins": 0,
+        "discordant": 0,
+        "exact_mcnemar_p": 1.0,
+        "chi2_cc": 0.0
+      },
+      "full_win_mcnemar": {
+        "n_pairs": 25,
+        "a_only_wins": 0,
+        "b_only_wins": 0,
+        "discordant": 0,
+        "exact_mcnemar_p": 1.0,
+        "chi2_cc": 0.0
+      },
+      "levels_paired_stats": {
+        "n_pairs": 25,
+        "mean_diff": 0.0,
+        "sum_diff": 0.0,
+        "wins": 0,
+        "losses": 0,
+        "ties": 25,
+        "sign_test_p_value": 1.0,
+        "wilcoxon_p_value": 1.0,
+        "bootstrap_95_ci": [
+          0.0,
+          0.0
+        ]
+      },
+      "rhae_paired_stats": {
+        "n_pairs": 25,
+        "mean_diff": -4.2028923075961565e-05,
+        "sum_diff": -0.0010507230768990392,
+        "wins": 0,
+        "losses": 1,
+        "ties": 24,
+        "sign_test_p_value": 1.0,
+        "wilcoxon_p_value": 0.31731050786291415,
+        "bootstrap_95_ci": [
+          -0.0001260867692278847,
+          0.0
+        ]
+      }
+    },
+    "arm_d_full_v04_vs_arm_b_phase0_stiefel_lora": {
+      "delta_levels_total": 0,
+      "delta_rhae_pct": 0.0,
+      "delta_vlm_calls": -81,
+      "level_mcnemar": {
+        "n_pairs": 183,
+        "a_only_wins": 0,
+        "b_only_wins": 0,
+        "discordant": 0,
+        "exact_mcnemar_p": 1.0,
+        "chi2_cc": 0.0
+      },
+      "full_win_mcnemar": {
+        "n_pairs": 25,
+        "a_only_wins": 0,
+        "b_only_wins": 0,
+        "discordant": 0,
+        "exact_mcnemar_p": 1.0,
+        "chi2_cc": 0.0
+      },
+      "levels_paired_stats": {
+        "n_pairs": 25,
+        "mean_diff": 0.0,
+        "sum_diff": 0.0,
+        "wins": 0,
+        "losses": 0,
+        "ties": 25,
+        "sign_test_p_value": 1.0,
+        "wilcoxon_p_value": 1.0,
+        "bootstrap_95_ci": [
+          0.0,
+          0.0
+        ]
+      },
+      "rhae_paired_stats": {
+        "n_pairs": 25,
+        "mean_diff": -4.2028923075961565e-05,
+        "sum_diff": -0.0010507230768990392,
+        "wins": 0,
+        "losses": 1,
+        "ties": 24,
+        "sign_test_p_value": 1.0,
+        "wilcoxon_p_value": 0.31731050786291415,
+        "bootstrap_95_ci": [
+          -0.0001260867692278847,
+          0.0
+        ]
+      }
+    },
+    "arm_d_full_v04_vs_arm_c_cpu_online_fork_jepa": {
+      "delta_levels_total": 0,
+      "delta_rhae_pct": 0.0,
+      "delta_vlm_calls": 144,
+      "level_mcnemar": {
+        "n_pairs": 183,
+        "a_only_wins": 0,
+        "b_only_wins": 0,
+        "discordant": 0,
+        "exact_mcnemar_p": 1.0,
+        "chi2_cc": 0.0
+      },
+      "full_win_mcnemar": {
+        "n_pairs": 25,
+        "a_only_wins": 0,
+        "b_only_wins": 0,
+        "discordant": 0,
+        "exact_mcnemar_p": 1.0,
+        "chi2_cc": 0.0
+      },
+      "levels_paired_stats": {
+        "n_pairs": 25,
+        "mean_diff": 0.0,
+        "sum_diff": 0.0,
+        "wins": 0,
+        "losses": 0,
+        "ties": 25,
+        "sign_test_p_value": 1.0,
+        "wilcoxon_p_value": 1.0,
+        "bootstrap_95_ci": [
+          0.0,
+          0.0
+        ]
+      },
+      "rhae_paired_stats": {
+        "n_pairs": 25,
+        "mean_diff": 5.142567816446008e-06,
+        "sum_diff": 0.00012856419541115022,
+        "wins": 1,
+        "losses": 0,
+        "ties": 24,
+        "sign_test_p_value": 1.0,
+        "wilcoxon_p_value": 0.31731050786291415,
+        "bootstrap_95_ci": [
+          0.0,
+          1.5427703449338025e-05
+        ]
+      }
+    }
+  }
+}

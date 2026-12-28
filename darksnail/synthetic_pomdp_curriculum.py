@@ -1697,6 +1697,581 @@ def evaluate_dsl_completions_on_episodes(
     }
 
 
+@dataclass
+class ForkCurriculumPair:
+    """
+    Zero-leakage cloned-state counterfactual fork trajectory pair on 64x64 16-color grids.
+
+    Both branches originate from an exact clone of `root_frame`:
+      - `np.array_equal(frames_a[0], root_frame)` and `np.array_equal(frames_b[0], root_frame)`
+      - `np.array_equal(frames_a[0], frames_b[0])`
+      - `actions_a[0] != actions_b[0]`
+      - `len(actions_a) == len(actions_b) == horizon`
+      - `len(frames_a) == len(frames_b) == horizon + 1`
+    """
+
+    fork_id: str
+    mechanic_family: str
+    split: str
+    source_tag: str
+    root_frame: np.ndarray
+    actions_a: List[Any]
+    frames_a: List[np.ndarray]
+    actions_b: List[Any]
+    frames_b: List[np.ndarray]
+    horizon: int
+    metadata: Dict[str, Any] = field(default_factory=dict)
+
+
+# ============================================================================
+# Cloned-State Fork Curriculum Generator (All 5 Mechanic Families)
+# ============================================================================
+
+_FORK_DOMAIN_SALT: int = 0x464F524B  # "FORK"
+_CARDINAL_DELTAS: Dict[int, Tuple[int, int]] = {
+    1: (-1, 0),  # up
+    2: (1, 0),   # down
+    3: (0, -1),  # left
+    4: (0, 1),   # right
+}
+
+
+def _rects_overlap(
+    y0: int, x0: int, h0: int, w0: int,
+    y1: int, x1: int, h1: int, w1: int,
+) -> bool:
+    return not (y0 + h0 <= y1 or y1 + h1 <= y0 or x0 + w0 <= x1 or x1 + w1 <= x0)
+
+
+def _fork_fluent_conservation(
+    rng: np.random.Generator,
+    horizon: int,
+) -> Tuple[np.ndarray, List[Any], List[np.ndarray], List[Any], List[np.ndarray], Dict[str, Any]]:
+    colors = [int(c) for c in rng.choice(NUM_COLORS, size=3, replace=False)]
+    bg, c_obj, c_wall = colors[0], colors[1], colors[2]
+
+    h_obj = int(rng.integers(3, 7))
+    w_obj = int(rng.integers(3, 7))
+    step_mag = int(rng.integers(2, 5))
+
+    wall_on_top = bool(rng.integers(0, 2) == 0)
+    wy0 = int(rng.integers(2, 6)) if wall_on_top else int(rng.integers(54, 58))
+    wx0 = int(rng.integers(6, 48))
+    wh = int(rng.integers(3, 5))
+    ww = int(rng.integers(6, 12))
+
+    # Central starting position guarantees all 4 cardinal moves succeed on step 0
+    sy0 = int(rng.integers(18, 42 - h_obj))
+    sx0 = int(rng.integers(14, 50 - w_obj))
+
+    base = np.full((GRID_HEIGHT, GRID_WIDTH), bg, dtype=np.int32)
+    _draw_rect(base, wy0, wx0, wh, ww, c_wall)
+
+    def _render(y: int, x: int) -> np.ndarray:
+        fr = base.copy()
+        _draw_rect(fr, y, x, h_obj, w_obj, c_obj)
+        return fr
+
+    def _step_state(state: Dict[str, int], action: int) -> Dict[str, int]:
+        dy, dx = _CARDINAL_DELTAS[action]
+        ny = state["y"] + dy * step_mag
+        nx = state["x"] + dx * step_mag
+        if (
+            1 <= ny
+            and ny + h_obj <= GRID_HEIGHT - 1
+            and 1 <= nx
+            and nx + w_obj <= GRID_WIDTH - 1
+            and not _rects_overlap(ny, nx, h_obj, w_obj, wy0, wx0, wh, ww)
+        ):
+            return {"y": ny, "x": nx}
+        return {"y": state["y"], "x": state["x"]}
+
+    init_state = {"y": sy0, "x": sx0}
+    root_frame = _render(sy0, sx0)
+
+    perm = [int(a) for a in rng.permutation([1, 2, 3, 4])]
+    actions_a: List[Any] = [perm[0]] + [int(rng.integers(1, 5)) for _ in range(horizon - 1)]
+    actions_b: List[Any] = [perm[1]] + [int(rng.integers(1, 5)) for _ in range(horizon - 1)]
+
+    def _rollout(actions: Sequence[int]) -> List[np.ndarray]:
+        st = dict(init_state)  # exact state clone
+        frames = [root_frame.copy()]
+        for act in actions:
+            st = _step_state(st, int(act))
+            frames.append(_render(st["y"], st["x"]))
+        return frames
+
+    frames_a = _rollout(actions_a)
+    frames_b = _rollout(actions_b)
+    meta = {
+        "bg": bg,
+        "c_obj": c_obj,
+        "c_wall": c_wall,
+        "step_mag": step_mag,
+        "conserved_colors": [c_obj, c_wall],
+    }
+    return root_frame, actions_a, frames_a, actions_b, frames_b, meta
+
+
+def _fork_fluent_delta(
+    rng: np.random.Generator,
+    horizon: int,
+) -> Tuple[np.ndarray, List[Any], List[np.ndarray], List[Any], List[np.ndarray], Dict[str, Any]]:
+    colors = [int(c) for c in rng.choice(NUM_COLORS, size=4, replace=False)]
+    bg, c_act, c_ref, c_aux = colors[0], colors[1], colors[2], colors[3]
+
+    active_top = bool(rng.integers(0, 2) == 0)
+    ref_y = int(rng.integers(44, 54)) if active_top else int(rng.integers(5, 14))
+    ref_x = int(rng.integers(8, 46))
+    ref_h = int(rng.integers(4, 7))
+    ref_w = int(rng.integers(6, 12))
+
+    # Build a 2D grid of non-overlapping patch slots in the active half (up to 3 rows x 8 cols = 24 slots)
+    patch_h = int(rng.integers(3, 5))
+    patch_w = int(rng.integers(3, 5))
+    gap_y = 2
+    gap_x = 2
+    n_cols = 8
+    n_rows = 3
+    band_y0 = int(rng.integers(4, 10)) if active_top else int(rng.integers(34, 40))
+    total_w = n_cols * patch_w + (n_cols - 1) * gap_x
+    band_x0 = int(rng.integers(4, max(5, GRID_WIDTH - total_w - 4)))
+
+    slots: List[Tuple[int, int, int, int]] = []
+    for r in range(n_rows):
+        py = band_y0 + r * (patch_h + gap_y)
+        if py + patch_h >= GRID_HEIGHT - 1:
+            continue
+        for c in range(n_cols):
+            px = band_x0 + c * (patch_w + gap_x)
+            if px + patch_w < GRID_WIDTH - 1:
+                slots.append((py, px, patch_h, patch_w))
+
+    # Auxiliary conserved marker placed cleanly inside the reference band away from c_ref
+    aux_y = ref_y
+    aux_x0 = 4 if ref_x >= 14 else min(GRID_WIDTH - 10, ref_x + ref_w + 3)
+    aux_x1 = min(GRID_WIDTH - 5, aux_x0 + 3)
+
+    base = np.full((GRID_HEIGHT, GRID_WIDTH), bg, dtype=np.int32)
+    _draw_rect(base, ref_y, ref_x, ref_h, ref_w, c_ref)
+
+    perm = [int(a) for a in rng.permutation([1, 2, 3, 4])]
+    a_spawn, a_consume, a_toggle_aux, a_noop = perm[0], perm[1], perm[2], perm[3]
+
+    init_count = min(max(2, len(slots) // 3), len(slots) - 2)
+    init_state = {"count": init_count, "aux_pos": 0}
+
+    def _render(st: Dict[str, int]) -> np.ndarray:
+        fr = base.copy()
+        for k in range(st["count"]):
+            py, px, ph, pw = slots[k]
+            _draw_rect(fr, py, px, ph, pw, c_act)
+        ax = aux_x0 if st["aux_pos"] == 0 else aux_x1
+        _draw_rect(fr, aux_y, ax, 3, 3, c_aux)
+        return fr
+
+    def _step_state(st: Dict[str, int], action: int) -> Dict[str, int]:
+        cnt = st["count"]
+        aux_pos = st["aux_pos"]
+        if action == a_spawn:
+            cnt = min(len(slots), cnt + 1)
+        elif action == a_consume:
+            cnt = max(0, cnt - 1)
+        elif action == a_toggle_aux:
+            aux_pos = 1 - aux_pos
+        return {"count": cnt, "aux_pos": aux_pos}
+
+    root_frame = _render(init_state)
+
+    # First step strictly diverges: Branch A mutates pixel count, Branch B picks a distinct action
+    first_pair = [a_spawn, a_consume] if bool(rng.integers(0, 2) == 0) else [a_consume, a_spawn]
+    a0 = first_pair[0]
+    b0_choices = [a for a in (a_spawn, a_consume, a_toggle_aux, a_noop) if a != a0]
+    b0 = int(b0_choices[int(rng.integers(0, len(b0_choices)))])
+
+    actions_a: List[Any] = [a0] + [int(perm[int(rng.integers(0, 4))]) for _ in range(horizon - 1)]
+    actions_b: List[Any] = [b0] + [int(perm[int(rng.integers(0, 4))]) for _ in range(horizon - 1)]
+
+    def _rollout(actions: Sequence[int]) -> List[np.ndarray]:
+        st = dict(init_state)  # exact state clone
+        frames = [root_frame.copy()]
+        for act in actions:
+            st = _step_state(st, int(act))
+            frames.append(_render(st))
+        return frames
+
+    frames_a = _rollout(actions_a)
+    frames_b = _rollout(actions_b)
+    meta = {
+        "bg": bg,
+        "c_act": c_act,
+        "c_ref": c_ref,
+        "a_spawn": a_spawn,
+        "a_consume": a_consume,
+    }
+    return root_frame, actions_a, frames_a, actions_b, frames_b, meta
+
+
+def _fork_latch_guard(
+    rng: np.random.Generator,
+    horizon: int,
+) -> Tuple[np.ndarray, List[Any], List[np.ndarray], List[Any], List[np.ndarray], Dict[str, Any]]:
+    colors = [int(c) for c in rng.choice(NUM_COLORS, size=5, replace=False)]
+    bg, c_trig, c_tgt, c_wall, c_aux = colors[0], colors[1], colors[2], colors[3], colors[4]
+
+    is_open_door = bool(rng.integers(0, 2) == 0)
+
+    # Switch in upper-left, spatially disjoint door in lower-right (>=20 cells apart)
+    sw_h, sw_w = int(rng.integers(3, 6)), int(rng.integers(3, 6))
+    sw_y = int(rng.integers(8, 24))
+    sw_x = int(rng.integers(6, 20))
+    sw_cy = sw_y + sw_h // 2
+    sw_cx = sw_x + sw_w // 2
+
+    door_h, door_w = int(rng.integers(6, 11)), int(rng.integers(3, 5))
+    door_y = int(rng.integers(32, 50))
+    door_x = int(rng.integers(42, 56))
+
+    # Static wall in lower-left, small local ego/indicator in upper-right
+    wall_y = int(rng.integers(44, 54))
+    wall_x = int(rng.integers(6, 20))
+    wall_h, wall_w = 4, 6
+
+    aux_y = int(rng.integers(6, 14))
+    aux_x = int(rng.integers(42, 52))
+
+    use_click = bool(rng.integers(0, 2) == 0)
+    perm_actions = [int(a) for a in rng.permutation([1, 2, 3, 4, 5])]
+    if use_click:
+        act_trigger: Any = (6, sw_cx, sw_cy)
+        act_rearm: Any = perm_actions[0]
+        act_local: Any = perm_actions[1]
+        act_noop: Any = (6, wall_x + 1, wall_y + 1)
+    else:
+        act_trigger = perm_actions[0]
+        act_rearm = perm_actions[1]
+        act_local = perm_actions[2]
+        act_noop = perm_actions[3]
+
+    action_pool: List[Any] = [act_trigger, act_rearm, act_local, act_noop]
+    base = np.full((GRID_HEIGHT, GRID_WIDTH), bg, dtype=np.int32)
+    _draw_rect(base, wall_y, wall_x, wall_h, wall_w, c_wall)
+
+    init_state = {"armed": True, "aux_step": 0}
+
+    def _render(st: Dict[str, Any]) -> np.ndarray:
+        fr = base.copy()
+        if st["armed"]:
+            _draw_rect(fr, sw_y, sw_x, sw_h, sw_w, c_trig)
+        door_present = bool(st["armed"]) if is_open_door else (not bool(st["armed"]))
+        if door_present:
+            _draw_rect(fr, door_y, door_x, door_h, door_w, c_tgt)
+        # Local ego-coupled indicator moves without affecting the dormant door
+        _draw_rect(fr, aux_y, aux_x + (st["aux_step"] % 3) * 3, 3, 3, c_aux)
+        return fr
+
+    def _step_state(st: Dict[str, Any], action: Any) -> Dict[str, Any]:
+        armed = bool(st["armed"])
+        aux_step = int(st["aux_step"])
+        if action == act_trigger:
+            if armed:
+                armed = False
+        elif action == act_rearm:
+            if not armed:
+                armed = True
+        elif action == act_local:
+            aux_step = (aux_step + 1) % 3
+        return {"armed": armed, "aux_step": aux_step}
+
+    root_frame = _render(init_state)
+
+    # Branch A triggers the non-local latch on step 0; Branch B takes a non-trigger action
+    b0_pool = [act_rearm, act_local, act_noop]
+    b0 = b0_pool[int(rng.integers(0, len(b0_pool)))]
+    actions_a: List[Any] = [act_trigger] + [
+        action_pool[int(rng.integers(0, len(action_pool)))] for _ in range(horizon - 1)
+    ]
+    actions_b: List[Any] = [b0] + [
+        action_pool[int(rng.integers(0, len(action_pool)))] for _ in range(horizon - 1)
+    ]
+
+    def _rollout(actions: Sequence[Any]) -> List[np.ndarray]:
+        st = dict(init_state)  # exact state clone
+        frames = [root_frame.copy()]
+        for act in actions:
+            st = _step_state(st, act)
+            frames.append(_render(st))
+        return frames
+
+    frames_a = _rollout(actions_a)
+    frames_b = _rollout(actions_b)
+    meta = {
+        "bg": bg,
+        "c_trig": c_trig,
+        "c_tgt": c_tgt,
+        "use_click": use_click,
+        "act_trigger": act_trigger,
+        "is_open_door": is_open_door,
+    }
+    return root_frame, actions_a, frames_a, actions_b, frames_b, meta
+
+
+def _fork_cavity_subgoal(
+    rng: np.random.Generator,
+    horizon: int,
+) -> Tuple[np.ndarray, List[Any], List[np.ndarray], List[Any], List[np.ndarray], Dict[str, Any]]:
+    colors = [int(c) for c in rng.choice(NUM_COLORS, size=4, replace=False)]
+    bg, c_blk, c_frame, c_decoy = colors[0], colors[1], colors[2], colors[3]
+
+    stride = 3
+    directions = [(-1, 0, 1), (1, 0, 2), (0, -1, 3), (0, 1, 4)]
+    uy, ux, a_dock = directions[int(rng.integers(0, 4))]
+
+    # Cavity center with generous margin for multi-step rollouts in all directions
+    gy = int(rng.integers(20, 44))
+    gx = int(rng.integers(20, 44))
+    decoy_y = 5 if gy > 32 else 58
+    decoy_x = 5 if gx > 32 else 58
+
+    base = np.full((GRID_HEIGHT, GRID_WIDTH), bg, dtype=np.int32)
+    base[gy - 2 : gy + 3, gx - 2 : gx + 3] = c_frame
+    base[gy - 1 : gy + 2, gx - 1 : gx + 2] = bg
+    if uy == 1:
+        base[gy - 2, gx - 1 : gx + 2] = bg
+    elif uy == -1:
+        base[gy + 2, gx - 1 : gx + 2] = bg
+    elif ux == 1:
+        base[gy - 1 : gy + 2, gx - 2] = bg
+    else:
+        base[gy - 1 : gy + 2, gx + 2] = bg
+    _draw_rect(base, decoy_y - 1, decoy_x - 1, 3, 3, c_decoy)
+
+    # Start 1 or 2 strides outside the open cavity mouth so ALL 4 cardinal moves are unobstructed on step 0
+    dist_steps = int(rng.integers(1, 3))
+    cy0 = gy - dist_steps * stride * uy
+    cx0 = gx - dist_steps * stride * ux
+    init_state = {"cy": cy0, "cx": cx0}
+
+    def _render(st: Dict[str, int]) -> np.ndarray:
+        fr = base.copy()
+        cy, cx = st["cy"], st["cx"]
+        fr[cy - 1 : cy + 2, cx - 1 : cx + 2] = c_blk
+        return fr
+
+    def _step_state(st: Dict[str, int], action: int) -> Dict[str, int]:
+        dy, dx = _CARDINAL_DELTAS[action]
+        ny = st["cy"] + dy * stride
+        nx = st["cx"] + dx * stride
+        if 2 <= ny <= GRID_HEIGHT - 3 and 2 <= nx <= GRID_WIDTH - 3:
+            patch = base[ny - 1 : ny + 2, nx - 1 : nx + 2]
+            if bool(np.all(patch == bg)):
+                return {"cy": ny, "cx": nx}
+        return {"cy": st["cy"], "cx": st["cx"]}
+
+    root_frame = _render(init_state)
+
+    alt_actions = [a for a in (1, 2, 3, 4) if a != a_dock]
+    b0 = int(alt_actions[int(rng.integers(0, len(alt_actions)))])
+    actions_a: List[Any] = [a_dock] + [int(rng.integers(1, 5)) for _ in range(horizon - 1)]
+    actions_b: List[Any] = [b0] + [int(rng.integers(1, 5)) for _ in range(horizon - 1)]
+
+    def _rollout(actions: Sequence[int]) -> List[np.ndarray]:
+        st = dict(init_state)  # exact state clone
+        frames = [root_frame.copy()]
+        for act in actions:
+            st = _step_state(st, int(act))
+            frames.append(_render(st))
+        return frames
+
+    frames_a = _rollout(actions_a)
+    frames_b = _rollout(actions_b)
+    meta = {
+        "bg": bg,
+        "c_blk": c_blk,
+        "c_frame": c_frame,
+        "cavity_center": (gy, gx),
+        "a_dock": a_dock,
+    }
+    return root_frame, actions_a, frames_a, actions_b, frames_b, meta
+
+
+def _fork_spatial_focus_hud(
+    rng: np.random.Generator,
+    horizon: int,
+) -> Tuple[np.ndarray, List[Any], List[np.ndarray], List[Any], List[np.ndarray], Dict[str, Any]]:
+    colors = [int(c) for c in rng.choice(NUM_COLORS, size=4, replace=False)]
+    bg, c_act, c_hud, c_clutter = colors[0], colors[1], colors[2], colors[3]
+
+    hud_on_top = bool(rng.integers(0, 2) == 0)
+    hy0, hy1 = (1, 4) if hud_on_top else (59, 62)
+    hx0 = 6
+    n_segs = max(5, horizon + 2)
+    seg_w = max(2, 50 // n_segs)
+
+    active_left = bool(rng.integers(0, 2) == 0)
+    ay0 = int(rng.integers(12, 30))
+    ay1 = ay0 + 19  # height 20
+    ax0 = int(rng.integers(6, 12)) if active_left else int(rng.integers(36, 42))
+    ax1 = ax0 + 19  # width 20
+
+    cy0 = int(rng.integers(14, 38))
+    cx0 = int(rng.integers(38, 48)) if active_left else int(rng.integers(6, 16))
+
+    base = np.full((GRID_HEIGHT, GRID_WIDTH), bg, dtype=np.int32)
+    _draw_rect(base, cy0 + 1, cx0 + 1, 3, 3, c_clutter)
+    _draw_rect(base, cy0 + 6, cx0 + 6, 3, 3, c_clutter)
+
+    step_mag = 3
+    # Start near center of active zone so all 4 cardinal moves stay strictly inside [ay0..ay1, ax0..ax1]
+    actor_y0 = ay0 + 8
+    actor_x0 = ax0 + 8
+    init_state = {"y": actor_y0, "x": actor_x0, "segs_left": n_segs}
+
+    def _render(st: Dict[str, int]) -> np.ndarray:
+        fr = base.copy()
+        if st["segs_left"] > 0:
+            _draw_rect(fr, hy0, hx0, hy1 - hy0 + 1, st["segs_left"] * seg_w, c_hud)
+        _draw_rect(fr, st["y"], st["x"], 3, 3, c_act)
+        return fr
+
+    def _step_state(st: Dict[str, int], action: int) -> Dict[str, int]:
+        dy, dx = _CARDINAL_DELTAS[action]
+        ny = st["y"] + dy * step_mag
+        nx = st["x"] + dx * step_mag
+        if not (ay0 <= ny and ny + 3 <= ay1 + 1 and ax0 <= nx and nx + 3 <= ax1 + 1):
+            ny, nx = st["y"], st["x"]
+        # Exogenous HUD countdown ticks identically on BOTH branches (shared additive confound)
+        return {"y": ny, "x": nx, "segs_left": max(0, st["segs_left"] - 1)}
+
+    root_frame = _render(init_state)
+
+    perm = [int(a) for a in rng.permutation([1, 2, 3, 4])]
+    actions_a: List[Any] = [perm[0]] + [int(rng.integers(1, 5)) for _ in range(horizon - 1)]
+    actions_b: List[Any] = [perm[1]] + [int(rng.integers(1, 5)) for _ in range(horizon - 1)]
+
+    def _rollout(actions: Sequence[int]) -> List[np.ndarray]:
+        st = dict(init_state)  # exact state clone
+        frames = [root_frame.copy()]
+        for act in actions:
+            st = _step_state(st, int(act))
+            frames.append(_render(st))
+        return frames
+
+    frames_a = _rollout(actions_a)
+    frames_b = _rollout(actions_b)
+    meta = {
+        "bg": bg,
+        "c_act": c_act,
+        "c_hud": c_hud,
+        "active_bbox": (ay0, ax0, ay1, ax1),
+        "hud_bbox": (hy0, hx0, hy1, hx0 + n_segs * seg_w - 1),
+    }
+    return root_frame, actions_a, frames_a, actions_b, frames_b, meta
+
+
+_FORK_FAMILY_DISPATCH = {
+    "fluent_conservation": _fork_fluent_conservation,
+    "fluent_delta": _fork_fluent_delta,
+    "latch_guard": _fork_latch_guard,
+    "cavity_subgoal": _fork_cavity_subgoal,
+    "spatial_focus_hud": _fork_spatial_focus_hud,
+}
+
+
+def generate_fork_curriculum(
+    n_forks: int = 4096,
+    horizon: int = 4,
+    seed: int = 2026,
+    split: str = "train",
+    *,
+    families: Optional[Sequence[str]] = None,
+) -> List[ForkCurriculumPair]:
+    """
+    Generates `n_forks` zero-leakage cloned-state counterfactual fork pairs across all 5
+    synthetic 64x64 16-color grid-POMDP mechanic families (`fluent_conservation`,
+    `fluent_delta`, `latch_guard`, `cavity_subgoal`, `spatial_focus_hud`).
+
+    Each `ForkCurriculumPair` clones an exact initial 64x64 16-color synthetic grid state
+    (`root_frame`) and rolls out TWO distinct action trajectories `(actions_a, frames_a)`
+    and `(actions_b, frames_b)` of length `horizon` from that exact root state, strictly
+    verifying:
+      - `np.array_equal(frames_a[0], frames_b[0])`
+      - `np.array_equal(frames_a[0], root_frame)`
+      - `actions_a[0] != actions_b[0]`
+      - `_validate_split_and_source_tag(split)` (zero ARC-AGI-3 game IDs or eval/test leakage).
+    """
+    norm_split = str(split).strip().lower()
+    source_tag = _validate_split_and_source_tag(norm_split)
+
+    n = int(n_forks)
+    if n < 0:
+        raise ValueError(f"n_forks must be >= 0, got {n_forks}.")
+    h = int(horizon)
+    if h < 1:
+        raise ValueError(f"horizon must be >= 1, got {horizon}.")
+
+    selected = tuple(MECHANIC_FAMILIES if families is None else families)
+    if not selected:
+        raise ValueError("families must be a non-empty sequence.")
+    for fam in selected:
+        if fam not in _FORK_FAMILY_DISPATCH:
+            raise ValueError(
+                f"Unknown mechanic_family '{fam}'. Expected one of {MECHANIC_FAMILIES}."
+            )
+
+    if n == 0:
+        return []
+
+    split_salt = 0 if norm_split == "train" else VAL_SEED_OFFSET
+    pairs: List[ForkCurriculumPair] = []
+
+    for idx in range(n):
+        fam = selected[idx % len(selected)]
+        ss = np.random.SeedSequence([int(seed), split_salt, _FORK_DOMAIN_SALT, int(idx)])
+        rng = np.random.default_rng(ss)
+
+        root_frame, actions_a, frames_a, actions_b, frames_b, meta = _FORK_FAMILY_DISPATCH[fam](
+            rng, h
+        )
+
+        # Strict cloned-state & action-divergence assertions
+        if not (
+            np.array_equal(frames_a[0], frames_b[0])
+            and np.array_equal(frames_a[0], root_frame)
+        ):
+            raise RuntimeError(
+                f"[{fam} #{idx}] Cloned-state invariant violated: initial fork frames diverged."
+            )
+        if actions_a[0] == actions_b[0]:
+            raise RuntimeError(
+                f"[{fam} #{idx}] Fork divergence invariant violated: actions_a[0] == actions_b[0] == {actions_a[0]!r}."
+            )
+        if len(actions_a) != h or len(actions_b) != h or len(frames_a) != h + 1 or len(frames_b) != h + 1:
+            raise RuntimeError(
+                f"[{fam} #{idx}] Fork horizon mismatch: expected horizon={h}, "
+                f"got actions=({len(actions_a)}, {len(actions_b)}), frames=({len(frames_a)}, {len(frames_b)})."
+            )
+
+        fork_id = f"syn_fork_{norm_split}_{fam}_{idx:05d}"
+        pairs.append(
+            ForkCurriculumPair(
+                fork_id=fork_id,
+                mechanic_family=fam,
+                split=norm_split,
+                source_tag=source_tag,
+                root_frame=root_frame,
+                actions_a=actions_a,
+                frames_a=frames_a,
+                actions_b=actions_b,
+                frames_b=frames_b,
+                horizon=h,
+                metadata=meta,
+            )
+        )
+
+    return pairs
+
+
 __all__ = [
     "ARC3_PALETTE_RGB",
     "GRID_HEIGHT",
@@ -1707,6 +2282,8 @@ __all__ = [
     "DSL_SYSTEM_PROMPT",
     "SyntheticCurriculumEpisode",
     "SyntheticGridPOMDPCurriculum",
+    "ForkCurriculumPair",
+    "generate_fork_curriculum",
     "build_verifier_gated_curriculum_split",
     "format_episode_prompt",
     "encode_episode_prompt_ids",

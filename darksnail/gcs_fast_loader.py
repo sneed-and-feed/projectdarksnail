@@ -220,7 +220,7 @@ def _build_meta_skeleton(
     for cls in candidates:
         try:
             with torch.device("meta"):
-                model = cls.from_config(config)
+                model = cls.from_config(config) if hasattr(cls, "from_config") else cls(config)
             return model, cls
         except Exception as exc_meta:
             last_exc = exc_meta
@@ -228,7 +228,7 @@ def _build_meta_skeleton(
                 from accelerate import init_empty_weights  # type: ignore
 
                 with init_empty_weights():
-                    model = cls.from_config(config)
+                    model = cls.from_config(config) if hasattr(cls, "from_config") else cls(config)
                 return model, cls
             except Exception as exc_acc:
                 last_exc = exc_acc

@@ -2366,6 +2366,7 @@ class SlowFastTriadCascade(nn.Module):
         unroll_steps: int = 1,
         cauchy_halt_eps: Optional[float] = None,
         banach_contraction_alpha: Optional[float] = None,
+        drift_recovery_gain: float = 0.0,
     ):
         super().__init__()
         if d_model is not None:
@@ -2381,6 +2382,7 @@ class SlowFastTriadCascade(nn.Module):
         self.banach_contraction_alpha = (
             float(banach_contraction_alpha) if banach_contraction_alpha is not None else None
         )
+        self.drift_recovery_gain = float(drift_recovery_gain)
         self.triad_op = SkewSymmetricTriadOperator()
 
         self._p_cache: Dict[Any, torch.Tensor] = {}
@@ -2524,6 +2526,117 @@ class SlowFastTriadCascade(nn.Module):
             v_retracted = _exact_sphere_norm_ulp_polish(v_retracted, v_target_norm_ref)
         return v_retracted
 
+    @staticmethod
+    def compute_geodesic_drift(
+        v_pred: torch.Tensor,
+        v_ref: torch.Tensor,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """
+        Drift-JEPA (`arXiv:2612.22331`) geodesic angular drift and spherical tangent excess:
+
+            angle_rad = 2 * atan2(||u_ref - u_pred||_2, ||u_ref + u_pred||_2) in [0, pi]
+            signed_tangent_excess = Pi_{T_{v_pred} S^{M-1}}(v_ref - v_pred)
+                                  = d - (<d, v_pred> / ||v_pred||_2^2) * v_pred
+
+        Two-pass Gram-Schmidt re-orthogonalization followed by `_exact_orthogonality_ulp_polish`
+        guarantees `<v_pred, signed_tangent_excess> == 0` to `<= 1.0e-8` in `float32`
+        (`spherical_tangent_recovery_orthogonal` in `OcclusionTriad.lean`).
+        """
+        vp = v_pred.float()
+        vr = v_ref.to(device=vp.device, dtype=torch.float32)
+
+        vp_norm_sq = (vp * vp).sum(dim=-1, keepdim=True)
+        vr_norm_sq = (vr * vr).sum(dim=-1, keepdim=True)
+        valid_vp = vp_norm_sq > 1e-24
+        valid_both = valid_vp.squeeze(-1) & (vr_norm_sq.squeeze(-1) > 1e-24)
+
+        safe_vp_sq = vp_norm_sq.clamp(min=1e-24)
+        vp_norm = torch.sqrt(safe_vp_sq)
+        vr_norm = torch.sqrt(vr_norm_sq.clamp(min=1e-24))
+
+        u_p = vp / vp_norm
+        u_r = vr / vr_norm
+        diff_sq = ((u_r - u_p) ** 2).sum(dim=-1)
+        sum_sq = ((u_r + u_p) ** 2).sum(dim=-1)
+        if vp.requires_grad or vr.requires_grad:
+            diff_n = torch.sqrt(diff_sq + 1e-24)
+            sum_n = torch.sqrt(sum_sq + 1e-24)
+        else:
+            diff_n = torch.sqrt(diff_sq.clamp(min=0.0))
+            sum_n = torch.sqrt(sum_sq.clamp(min=0.0))
+        angle_rad = torch.where(
+            valid_both,
+            2.0 * torch.atan2(diff_n, sum_n),
+            torch.zeros_like(diff_n),
+        )
+
+        # Tangent projection Pi_{T_{v_pred} S^{M-1}}(v_ref - v_pred)
+        d = vr - vp
+        d_tan = d - ((d * vp).sum(dim=-1, keepdim=True) / safe_vp_sq) * vp
+        d_tan = d_tan - ((d_tan * vp).sum(dim=-1, keepdim=True) / safe_vp_sq) * vp
+        d_tan = torch.where(valid_vp, d_tan, torch.zeros_like(d))
+        if bool(valid_vp.any().item()):
+            d_tan = _exact_orthogonality_ulp_polish(vp, d_tan)
+        return angle_rad, d_tan
+
+    @staticmethod
+    def apply_geodesic_drift_recovery(
+        v_shell: torch.Tensor,
+        tangent_excess: torch.Tensor,
+        gain: Union[float, torch.Tensor],
+        preserve_exact_sphere_norm: bool = True,
+    ) -> torch.Tensor:
+        """
+        Applies spherical tangent drift recovery `v_shell + gain * tangent_excess` and retracts
+        onto the sphere of `v_shell` via `_retract_to_sphere`, preserving radial norm to
+        `0.000e+00` (`<= 1e-6` float32) and exact Step-0 homotopy at `gain == 0.0`
+        (`drift_recovery_step0_homotopy` in `OcclusionTriad.lean`).
+        """
+        if isinstance(gain, (int, float)):
+            gain_val = float(gain)
+            if gain_val == 0.0:
+                return v_shell
+            v_f = v_shell.float()
+            t_f = tangent_excess.to(device=v_f.device, dtype=torch.float32)
+            v_updated = v_f + gain_val * t_f
+        else:
+            gain_t = gain.to(device=v_shell.device, dtype=torch.float32)
+            if (
+                not (gain_t.requires_grad or v_shell.requires_grad or tangent_excess.requires_grad)
+                and float(gain_t.detach().abs().max().item()) == 0.0
+            ):
+                return v_shell
+            v_f = v_shell.float()
+            t_f = tangent_excess.to(device=v_f.device, dtype=torch.float32)
+            v_updated = v_f + gain_t * t_f
+
+        v_recovered = SlowFastTriadCascade._retract_to_sphere(
+            v_updated,
+            v_f,
+            polish_exact_float32=bool(preserve_exact_sphere_norm),
+        )
+        return v_recovered.to(v_shell.dtype)
+
+    def _resolve_ref_v_shell(
+        self,
+        ref_v_shell: Union[torch.Tensor, Sequence[torch.Tensor]],
+        v_target: torch.Tensor,
+        P: torch.Tensor,
+    ) -> torch.Tensor:
+        """Normalizes an optional reference shell or reasoner trajectory to match `v_target` `(..., M)`."""
+        if isinstance(ref_v_shell, (list, tuple)):
+            ref_t = ref_v_shell[-1]
+        else:
+            ref_t = ref_v_shell
+        ref_f = ref_t.to(device=v_target.device, dtype=torch.float32)
+        if ref_f.dim() == v_target.dim() + 1 and ref_f.shape[0] == v_target.shape[0]:
+            ref_f = ref_f[:, -1]
+        if ref_f.shape[-1] == self.d_reasoner and self.d_reasoner != self.d_shell:
+            ref_f = torch.matmul(ref_f, P)
+        if ref_f.shape != v_target.shape:
+            ref_f = ref_f.expand_as(v_target)
+        return ref_f
+
     def forward(
         self,
         z_H: Union[torch.Tensor, Sequence[Any]],
@@ -2535,6 +2648,8 @@ class SlowFastTriadCascade(nn.Module):
         lm_weight: Optional[torch.Tensor] = None,
         cauchy_halt_eps: Optional[float] = None,
         banach_contraction_alpha: Optional[float] = None,
+        drift_recovery_gain: Optional[float] = None,
+        ref_v_shell: Optional[Union[torch.Tensor, Sequence[torch.Tensor]]] = None,
     ) -> Union[torch.Tensor, Tuple[torch.Tensor, Dict[str, Any]]]:
         """
         Couples slow state `z_H` and fast state `z_L` across `K` unrolled recurrent cascade steps
@@ -2612,20 +2727,66 @@ class SlowFastTriadCascade(nn.Module):
             step_indices = list(range(16 - K, 16))
 
         v_shell_0 = torch.matmul(z_L_ref.float(), P)  # (B, ..., M)
+        eff_drift_gain = float(
+            self.drift_recovery_gain if drift_recovery_gain is None else drift_recovery_gain
+        )
 
         if delta_z is None or (
             not (delta_z.requires_grad or z_L_ref.requires_grad)
             and float(delta_z.detach().abs().max().item()) == 0.0
         ):
             zero_step = torch.zeros((*z_L_ref.shape[:-1], self.d_shell), device=device, dtype=torch.float32)
+            v_out_shell = v_shell_0
+            z_L_out = z_L_ref
+            geodesic_drift_rad = 0.0
+            drift_tangent_ortho_err = 0.0
+            drift_risk_score = 0.0
+            norm_drift_step0 = 0.0
+
+            if ref_v_shell is not None:
+                v_ref_target = self._resolve_ref_v_shell(ref_v_shell, v_shell_0, P)
+                angle_pre, tangent_excess = self.compute_geodesic_drift(v_shell_0, v_ref_target)
+                drift_tangent_ortho_err = float(
+                    (v_shell_0 * tangent_excess).sum(dim=-1).abs().max().item()
+                )
+                if eff_drift_gain != 0.0:
+                    v_out_shell = self.apply_geodesic_drift_recovery(
+                        v_shell_0,
+                        tangent_excess,
+                        eff_drift_gain,
+                        preserve_exact_sphere_norm=self.preserve_exact_sphere_norm,
+                    )
+                    angle_post, _ = self.compute_geodesic_drift(v_out_shell, v_ref_target)
+                    geodesic_drift_rad = float(angle_post.mean().item())
+                    drift_risk_score = float(
+                        torch.clamp(angle_post / math.pi, 0.0, 1.0).mean().item()
+                    )
+                    shell_diff_0 = v_out_shell - v_shell_0
+                    z_L_out = (z_L_ref.float() + torch.matmul(shell_diff_0, P.t())).to(orig_dtype)
+                    if self.preserve_exact_sphere_norm:
+                        norm_drift_step0 = float(
+                            torch.max(
+                                torch.abs((v_out_shell ** 2).sum(dim=-1) - (v_shell_0 ** 2).sum(dim=-1))
+                            ).item()
+                        )
+                    else:
+                        norm_drift_step0 = float(
+                            (v_out_shell.norm(dim=-1) - v_shell_0.norm(dim=-1)).abs().max().item()
+                        )
+                else:
+                    geodesic_drift_rad = float(angle_pre.mean().item())
+                    drift_risk_score = float(
+                        torch.clamp(angle_pre / math.pi, 0.0, 1.0).mean().item()
+                    )
+
             self.last_tangent_step = zero_step
             self.last_v_shell_0 = v_shell_0.detach()
-            self.last_v_retracted = v_shell_0.detach()
-            self._last_z_L_tilde = z_L_ref.detach()
+            self.last_v_retracted = v_out_shell.detach()
+            self._last_z_L_tilde = z_L_out.detach()
             diag = {
                 "max_orthogonality_error": 0.0,
                 "max_abs_inner_product": 0.0,
-                "max_norm_drift": 0.0,
+                "max_norm_drift": norm_drift_step0,
                 "unroll_steps": int(K),
                 "steps_executed": 0,
                 "cauchy_halted": True,
@@ -2635,13 +2796,16 @@ class SlowFastTriadCascade(nn.Module):
                 "step_orthogonality_errors": [0.0 for _ in range(K)],
                 "alpha_t": torch.zeros((B, K), device=device, dtype=torch.float32),
                 "beta_t": torch.zeros((B, K), device=device, dtype=torch.float32),
-                "v_retracted": v_shell_0,
+                "v_retracted": v_out_shell,
                 "v_shell_0": v_shell_0,
+                "geodesic_drift_rad": geodesic_drift_rad,
+                "drift_tangent_ortho_err": drift_tangent_ortho_err,
+                "drift_risk_score": drift_risk_score,
             }
             self.last_diagnostics = diag
             if return_diagnostics:
-                return z_L_ref, diag
-            return z_L_ref
+                return z_L_out, diag
+            return z_L_out
 
         dz_dev = delta_z.to(device=device)
         W_rec_base = self.extract_w_rec(dz_dev, B)  # (B, M, M, M)
@@ -2784,6 +2948,36 @@ class SlowFastTriadCascade(nn.Module):
                 v_cur = v_tilde_t
             v_retracted = v_cur
 
+        # Drift-JEPA geodesic angular drift tracking & optional spherical tangent recovery
+        v_ref_target = (
+            self._resolve_ref_v_shell(ref_v_shell, v_retracted, P)
+            if ref_v_shell is not None
+            else v_shell_0
+        )
+        angle_pre, drift_tangent_excess = self.compute_geodesic_drift(v_retracted, v_ref_target)
+        drift_tangent_ortho_err = float(
+            (v_retracted * drift_tangent_excess).sum(dim=-1).abs().max().item()
+        )
+        if eff_drift_gain != 0.0:
+            v_retracted = self.apply_geodesic_drift_recovery(
+                v_retracted,
+                drift_tangent_excess,
+                eff_drift_gain,
+                preserve_exact_sphere_norm=self.preserve_exact_sphere_norm,
+            )
+            if self.preserve_exact_sphere_norm:
+                v_retracted = self._retract_to_sphere(
+                    v_retracted,
+                    v_shell_0,
+                    polish_exact_float32=True,
+                )
+            angle_post, _ = self.compute_geodesic_drift(v_retracted, v_ref_target)
+            geodesic_drift_rad = float(angle_post.mean().item())
+            drift_risk_score = float(torch.clamp(angle_post / math.pi, 0.0, 1.0).mean().item())
+        else:
+            geodesic_drift_rad = float(angle_pre.mean().item())
+            drift_risk_score = float(torch.clamp(angle_pre / math.pi, 0.0, 1.0).mean().item())
+
         self.last_tangent_step = delta_v
         self.last_v_shell_0 = v_shell_0
         self.last_v_retracted = v_retracted
@@ -2826,6 +3020,9 @@ class SlowFastTriadCascade(nn.Module):
             "beta_t": beta[:, executed_indices].detach() if executed_indices else beta[:, step_indices].detach(),
             "v_retracted": v_retracted,
             "v_shell_0": v_shell_0,
+            "geodesic_drift_rad": geodesic_drift_rad,
+            "drift_tangent_ortho_err": drift_tangent_ortho_err,
+            "drift_risk_score": drift_risk_score,
         }
         self.last_diagnostics = diag
 

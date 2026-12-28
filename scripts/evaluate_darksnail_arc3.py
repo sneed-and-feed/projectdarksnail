@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import inspect
 import json
 import math
 from pathlib import Path
@@ -310,16 +311,195 @@ def resolve_torch_dtype(dtype_name: str) -> Any:
     raise ValueError(f"Unsupported --gemma4-dtype: {dtype_name}")
 
 
+def _json_safe(obj: Any) -> Any:
+    """Recursively converts numpy/torch scalars and arrays into JSON-serializable primitives."""
+    if obj is None or isinstance(obj, (bool, int, float, str)):
+        return obj
+    if isinstance(obj, np.generic):
+        return obj.item()
+    if isinstance(obj, np.ndarray):
+        return obj.tolist()
+    if hasattr(obj, "detach") and hasattr(obj, "cpu") and hasattr(obj, "tolist"):
+        try:
+            t = obj.detach().cpu()
+            return t.item() if getattr(t, "ndim", 0) == 0 else t.tolist()
+        except Exception:
+            return str(obj)
+    if isinstance(obj, dict):
+        return {str(k): _json_safe(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple, set)):
+        return [_json_safe(v) for v in obj]
+    return str(obj)
+
+
+def _instantiate_darksnail_agent(
+    *,
+    max_actions: int,
+    seed: int,
+    system2_policy: str = "retrodiction_compiler",
+    enable_jepa_sidecar: bool = False,
+    jepa_checkpoint: Optional[str] = None,
+    enable_vljepa_gate: bool = False,
+) -> Any:
+    """Instantiates `DarkSnailArc3Agent`, forwarding optional JEPA/System-2 kwargs safely."""
+    desired_kwargs: Dict[str, Any] = {
+        "max_actions": max_actions,
+        "seed": seed,
+        "system2_policy": system2_policy,
+        "enable_jepa_sidecar": bool(enable_jepa_sidecar),
+        "jepa_checkpoint": jepa_checkpoint,
+        "enable_vljepa_gate": bool(enable_vljepa_gate),
+    }
+    try:
+        sig = inspect.signature(DarkSnailArc3Agent.__init__)
+        params = sig.parameters
+        accepts_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+        filtered = (
+            dict(desired_kwargs)
+            if accepts_var_kw
+            else {k: v for k, v in desired_kwargs.items() if k in params}
+        )
+    except (TypeError, ValueError):
+        filtered = {"max_actions": max_actions, "seed": seed}
+
+    agent = DarkSnailArc3Agent(**filtered)
+    for attr_name in (
+        "system2_policy",
+        "enable_jepa_sidecar",
+        "jepa_checkpoint",
+        "enable_vljepa_gate",
+    ):
+        if attr_name not in filtered and not hasattr(agent, attr_name):
+            setattr(agent, attr_name, desired_kwargs[attr_name])
+    return agent
+
+
+def _extract_per_game_telemetry(agent: Any, res: Dict[str, Any]) -> None:
+    """Populates per-game DSL rule counts and JEPA sidecar diagnostics on `res`."""
+    bridge = getattr(agent, "system2_bridge", None)
+    if "verified_dsl_rules_count" not in res:
+        if bridge is not None:
+            if hasattr(bridge, "get_verified_rules"):
+                verified_rules = bridge.get_verified_rules()
+            else:
+                verified_rules = getattr(bridge, "verified_rules", [])
+            res["verified_dsl_rules_count"] = int(len(verified_rules or []))
+        else:
+            res["verified_dsl_rules_count"] = 0
+
+    if "rejected_dsl_rules_count" not in res:
+        if bridge is not None:
+            if hasattr(bridge, "rejected_rules_count"):
+                res["rejected_dsl_rules_count"] = int(getattr(bridge, "rejected_rules_count", 0))
+            elif getattr(bridge, "last_result", None) is not None:
+                res["rejected_dsl_rules_count"] = int(
+                    len(getattr(bridge.last_result, "rejected_rules", []) or [])
+                )
+            else:
+                res["rejected_dsl_rules_count"] = 0
+        else:
+            res["rejected_dsl_rules_count"] = 0
+
+    if "jepa_diagnostics" not in res or res["jepa_diagnostics"] is None:
+        raw_diag: Any = None
+        if hasattr(agent, "get_jepa_diagnostics") and callable(agent.get_jepa_diagnostics):
+            try:
+                raw_diag = agent.get_jepa_diagnostics()
+            except Exception:
+                raw_diag = None
+        if raw_diag is None:
+            raw_diag = getattr(agent, "jepa_diagnostics", None)
+        if raw_diag is None:
+            sidecar = getattr(agent, "jepa_sidecar", None)
+            if sidecar is None:
+                wm = getattr(agent, "world_model", None)
+                sidecar = getattr(wm, "jepa_sidecar", None) if wm is not None else None
+            if sidecar is not None:
+                for method_name in ("get_diagnostics", "diagnostics"):
+                    attr = getattr(sidecar, method_name, None)
+                    if callable(attr):
+                        try:
+                            raw_diag = attr()
+                            break
+                        except Exception:
+                            raw_diag = None
+                    elif isinstance(attr, dict):
+                        raw_diag = attr
+                        break
+        res["jepa_diagnostics"] = _json_safe(raw_diag) if isinstance(raw_diag, dict) else {}
+    else:
+        res["jepa_diagnostics"] = _json_safe(res["jepa_diagnostics"])
+
+
+def apply_stiefel_lora_adapter(lh_model: Any, stiefel_lora_path: str) -> Dict[str, Any]:
+    """
+    Injects matching Stiefel-LoRA modules (if not already present) using checkpoint metadata
+    and loads the pinned `.safetensors` adapter weights via `load_stiefel_lora_adapter`.
+    """
+    import torch
+    import torch.nn as nn
+
+    from darksnail.auto_finetune import (
+        StiefelLoRAConfig,
+        inject_stiefel_lora,
+        iter_stiefel_lora_modules,
+        load_stiefel_lora_adapter,
+    )
+
+    path_str = str(stiefel_lora_path)
+    if isinstance(lh_model, nn.Module) and not list(iter_stiefel_lora_modules(lh_model)):
+        cfg: Optional[StiefelLoRAConfig] = None
+        if Path(path_str).is_file():
+            meta: Dict[str, Any] = {}
+            try:
+                from safetensors import safe_open
+
+                with safe_open(path_str, framework="pt", device="cpu") as f:
+                    meta = dict(f.metadata() or {})
+            except Exception:
+                try:
+                    ckpt = torch.load(path_str, map_location="cpu", weights_only=False)
+                    if isinstance(ckpt, dict):
+                        meta = dict(ckpt.get("metadata", {}) or {})
+                except Exception:
+                    meta = {}
+            raw_cfg = meta.get("config")
+            if raw_cfg is not None:
+                parsed_cfg = json.loads(raw_cfg) if isinstance(raw_cfg, str) else raw_cfg
+                if isinstance(parsed_cfg, dict):
+                    cfg = StiefelLoRAConfig.from_dict(parsed_cfg)
+        inject_stiefel_lora(lh_model, cfg if cfg is not None else StiefelLoRAConfig())
+
+    load_info = load_stiefel_lora_adapter(lh_model, path_str, strict=True)
+    if hasattr(lh_model, "parameters") and callable(lh_model.parameters):
+        for p in lh_model.parameters():
+            if getattr(p, "requires_grad", False):
+                p.requires_grad_(False)
+    if hasattr(lh_model, "eval") and callable(lh_model.eval):
+        lh_model.eval()
+    print(
+        f"Loaded Stiefel-LoRA adapter '{path_str}' "
+        f"(modules={load_info.get('loaded_modules', 0)}, "
+        f"tensors={load_info.get('loaded_tensors', 0)}).",
+        flush=True,
+    )
+    return load_info
+
+
 def load_gemma4_system2_bundle(
     model_id: str,
     dtype_name: str = "bfloat16",
     system2_mode: str = "multimodal",
+    gcs_model_uri: Optional[str] = None,
 ) -> Tuple[Any, Any, Optional[Any]]:
     """
     Loads `(model, tokenizer, processor)` for Gemma 4 System-2 deliberation.
     Uses `AutoProcessor` + multimodal conditional generation when `system2_mode == 'multimodal'`,
     falling back gracefully to `AutoTokenizer` + `AutoModelForCausalLM` when needed.
+    When `gcs_model_uri` (`gs://...`) is provided, streams weights directly via
+    `darksnail.gcs_fast_loader.load_hf_model_fast_from_gcs` (0 B tmpfs writes on Cloud Run).
     """
+    import torch
     import transformers
 
     torch_dtype = resolve_torch_dtype(dtype_name)
@@ -337,11 +517,44 @@ def load_gemma4_system2_bundle(
     if tokenizer is None:
         tokenizer = transformers.AutoTokenizer.from_pretrained(model_id)
 
+    if gcs_model_uri:
+        from darksnail.gcs_fast_loader import load_hf_model_fast_from_gcs
+
+        preferred_cls: Optional[Any] = None
+        if system2_mode == "multimodal":
+            for cls_name in (
+                "AutoModelForImageTextToText",
+                "Gemma4ForConditionalGeneration",
+                "AutoModelForCausalLM",
+            ):
+                preferred_cls = getattr(transformers, cls_name, None)
+                if preferred_cls is not None:
+                    break
+        else:
+            preferred_cls = getattr(transformers, "AutoModelForCausalLM", None)
+
+        eff_dtype = torch.bfloat16 if torch_dtype == "auto" else torch_dtype
+        target_device = "cuda:0" if torch.cuda.is_available() else "cpu"
+        model, telemetry = load_hf_model_fast_from_gcs(
+            model_id,
+            gcs_model_uri=gcs_model_uri,
+            model_class=preferred_cls,
+            torch_dtype=eff_dtype,
+            device=target_device,
+            fallback_to_from_pretrained=True,
+        )
+        print(
+            f"Loaded Gemma 4 via gcs_fast_loader (mode={telemetry.get('loader_mode')}, "
+            f"elapsed={telemetry.get('elapsed_sec', 0.0):.2f}s, "
+            f"throughput={telemetry.get('throughput_mb_s', 0.0):.1f} MB/s).",
+            flush=True,
+        )
+
     load_kwargs: Dict[str, Any] = {"device_map": "auto"}
     if torch_dtype != "auto":
         load_kwargs["torch_dtype"] = torch_dtype
 
-    if system2_mode == "multimodal":
+    if model is None and system2_mode == "multimodal":
         for cls_name in (
             "Gemma4ForConditionalGeneration",
             "AutoModelForImageTextToText",
@@ -375,6 +588,9 @@ def evaluate_condition(
     system2_mode: str = "symbolic_offline",
     hook_layer: int = 29,
     system2_policy: str = "retrodiction_compiler",
+    enable_jepa_sidecar: bool = False,
+    jepa_checkpoint: Optional[str] = None,
+    enable_vljepa_gate: bool = False,
 ) -> Dict[str, Any]:
     _require_arc_runtime()
     arc = Arcade(operation_mode=OperationMode.OFFLINE, environments_dir=str(env_dir))
@@ -387,18 +603,23 @@ def evaluate_condition(
         env = arc.make(gid, scorecard_id=scorecard_id)
         if condition_name == "random_legal":
             res = run_random_legal_episode(env, max_actions=max_actions, seed=seed + idx)
+            res.setdefault("verified_dsl_rules_count", 0)
+            res.setdefault("rejected_dsl_rules_count", 0)
+            res.setdefault("jepa_diagnostics", {})
         elif condition_name == "unshielded_greedy":
             res = run_unshielded_greedy_episode(env, max_actions=max_actions, seed=seed + idx)
+            res.setdefault("verified_dsl_rules_count", 0)
+            res.setdefault("rejected_dsl_rules_count", 0)
+            res.setdefault("jepa_diagnostics", {})
         elif condition_name == "darksnail_v2_arc3":
-            try:
-                agent = DarkSnailArc3Agent(
-                    max_actions=max_actions,
-                    seed=seed,
-                    system2_policy=system2_policy,
-                )
-            except TypeError:
-                agent = DarkSnailArc3Agent(max_actions=max_actions, seed=seed)
-                setattr(agent, "system2_policy", system2_policy)
+            agent = _instantiate_darksnail_agent(
+                max_actions=max_actions,
+                seed=seed,
+                system2_policy=system2_policy,
+                enable_jepa_sidecar=enable_jepa_sidecar,
+                jepa_checkpoint=jepa_checkpoint,
+                enable_vljepa_gate=enable_vljepa_gate,
+            )
             if lh_model is not None and system2_mode != "symbolic_offline":
                 try:
                     agent.attach_gemma4_system2(
@@ -437,6 +658,7 @@ def evaluate_condition(
                             48 if system2_policy == "retrodiction_compiler" else 96
                         )
             res = agent.play_game(env, max_actions=max_actions)
+            _extract_per_game_telemetry(agent, res)
         else:
             raise ValueError(f"Unknown condition: {condition_name}")
         res["wall_time_sec"] = round(time.perf_counter() - gt0, 3)
@@ -447,6 +669,8 @@ def evaluate_condition(
             f"actions={res['actions_taken']} clock_px={res['clock_pixels_masked']} "
             f"trop_rules={res.get('tropical_rules_induced', 0)} "
             f"latch_states={res.get('fsa_latch_states_discovered', 0)} "
+            f"dsl_ok={res.get('verified_dsl_rules_count', 0)} "
+            f"dsl_rej={res.get('rejected_dsl_rules_count', 0)} "
             f"({res['wall_time_sec']:.2f}s)",
             flush=True,
         )
@@ -466,6 +690,8 @@ def evaluate_condition(
     total_actions = sum(int(g["actions_taken"]) for g in per_game)
     total_tropical_rules = sum(int(g.get("tropical_rules_induced", 0)) for g in per_game)
     total_latch_states = sum(int(g.get("fsa_latch_states_discovered", 0)) for g in per_game)
+    total_verified_dsl_rules = sum(int(g.get("verified_dsl_rules_count", 0)) for g in per_game)
+    total_rejected_dsl_rules = sum(int(g.get("rejected_dsl_rules_count", 0)) for g in per_game)
 
     return {
         "condition": condition_name,
@@ -485,6 +711,8 @@ def evaluate_condition(
         "total_actions_taken": total_actions,
         "total_tropical_rules_induced": total_tropical_rules,
         "total_fsa_latch_states_discovered": total_latch_states,
+        "total_verified_dsl_rules": total_verified_dsl_rules,
+        "total_rejected_dsl_rules": total_rejected_dsl_rules,
         "mean_actions_per_completed_level": round(
             float(total_actions) / float(total_levels_completed), 2
         )
@@ -575,6 +803,40 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=29,
         help="Decoder layer index for Gemma 4 Callosal shell hook (default: 29).",
     )
+    parser.add_argument(
+        "--stiefel-lora",
+        type=str,
+        default=None,
+        help=(
+            "Optional path to a pinned Stiefel-LoRA safetensors adapter "
+            "(e.g. checkpoints/weight_space_surgery/gemma4_arc3_dsl_stageB1_offline_stiefel_lora.safetensors) "
+            "applied onto lh_model via darksnail.auto_finetune.load_stiefel_lora_adapter."
+        ),
+    )
+    parser.add_argument(
+        "--gcs-model-uri",
+        type=str,
+        default=None,
+        help="Optional GCS URI (gs://...) passed to darksnail.gcs_fast_loader when loading Gemma 4 31B on Cloud Run.",
+    )
+    parser.add_argument(
+        "--enable-jepa-sidecar",
+        action="store_true",
+        default=False,
+        help="Enable online Spherical Fork-JEPA sidecar on DarkSnailArc3Agent.",
+    )
+    parser.add_argument(
+        "--jepa-checkpoint",
+        type=str,
+        default=None,
+        help="Optional path to a pretrained SphericalForkJEPA / VLJEPACallosalGate checkpoint.",
+    )
+    parser.add_argument(
+        "--enable-vljepa-gate",
+        action="store_true",
+        default=False,
+        help="Enable VL-JEPA Callosal Wake Gate on DarkSnailArc3Agent / Arc3System2Bridge.",
+    )
     return parser
 
 
@@ -595,14 +857,18 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
     if args.gemma4_model and effective_system2_mode != "symbolic_offline":
         print(
             f"Loading Gemma 4 System-2 model '{args.gemma4_model}' "
-            f"(mode={effective_system2_mode}, dtype={args.gemma4_dtype})...",
+            f"(mode={effective_system2_mode}, dtype={args.gemma4_dtype}, "
+            f"gcs_model_uri={args.gcs_model_uri})...",
             flush=True,
         )
         lh_model, tokenizer, processor = load_gemma4_system2_bundle(
             args.gemma4_model,
             dtype_name=args.gemma4_dtype,
             system2_mode=effective_system2_mode,
+            gcs_model_uri=args.gcs_model_uri,
         )
+        if args.stiefel_lora:
+            apply_stiefel_lora_adapter(lh_model, args.stiefel_lora)
 
     _require_arc_runtime()
     env_dir = Path(args.env_dir)
@@ -644,6 +910,9 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
             system2_mode=effective_system2_mode if cond == "darksnail_v2_arc3" else "symbolic_offline",
             hook_layer=args.hook_layer,
             system2_policy=args.system2_policy,
+            enable_jepa_sidecar=bool(args.enable_jepa_sidecar) if cond == "darksnail_v2_arc3" else False,
+            jepa_checkpoint=args.jepa_checkpoint if cond == "darksnail_v2_arc3" else None,
+            enable_vljepa_gate=bool(args.enable_vljepa_gate) if cond == "darksnail_v2_arc3" else False,
         )
         if cond in existing_summary.get("conditions", {}) and len(game_ids) < len(all_game_ids):
             prev_games = {g["game_id"].split("-")[0]: g for g in existing_summary["conditions"][cond].get("per_game", [])}
@@ -659,6 +928,12 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
             cond_res["games_with_at_least_1_level_pct"] = round(100.0 * float(cond_res["games_with_at_least_1_level_completed"]) / float(max(1, len(merged_per_game))), 2)
             cond_res["full_games_won"] = sum(1 for g in merged_per_game if bool(g["won"]))
             cond_res["total_actions_taken"] = sum(int(g["actions_taken"]) for g in merged_per_game)
+            cond_res["total_verified_dsl_rules"] = sum(
+                int(g.get("verified_dsl_rules_count", 0)) for g in merged_per_game
+            )
+            cond_res["total_rejected_dsl_rules"] = sum(
+                int(g.get("rejected_dsl_rules_count", 0)) for g in merged_per_game
+            )
             cond_res["mean_actions_per_completed_level"] = (
                 round(float(cond_res["total_actions_taken"]) / float(cond_res["total_levels_completed"]), 2)
                 if cond_res["total_levels_completed"] > 0
@@ -702,6 +977,11 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         "system2_policy": args.system2_policy,
         "gemma4_model": args.gemma4_model,
         "gemma4_dtype": args.gemma4_dtype if args.gemma4_model else None,
+        "gcs_model_uri": args.gcs_model_uri,
+        "stiefel_lora_path": args.stiefel_lora,
+        "enable_jepa_sidecar": bool(args.enable_jepa_sidecar),
+        "jepa_checkpoint": args.jepa_checkpoint,
+        "enable_vljepa_gate": bool(args.enable_vljepa_gate),
         "conditions": results_by_cond,
         "paired_statistics": paired_stats,
     }

@@ -394,3 +394,74 @@ def test_single_shard_and_unaligned_packing(tmp_path: Path) -> None:
     x_ids = torch.tensor([[0, 7, 14, 21]], dtype=torch.long)
     with torch.no_grad():
         assert float((loaded_model(x_ids).float() - ref_model(x_ids).float()).abs().max().item()) == 0.0
+
+
+class _TinyConcretePreTrainedModel(nn.Module):
+    """Concrete `PreTrainedModel`-style class without `.from_config` (like `Gemma4ForConditionalGeneration`)."""
+
+    config_class = _TinyHFConfig
+
+    def __init__(self, config: _TinyHFConfig):
+        super().__init__()
+        self.config = config
+        self.embed_tokens = nn.Embedding(config.vocab_size, config.hidden_size)
+        self.proj = nn.Linear(config.hidden_size, config.hidden_size, bias=False)
+        self.lm_head = nn.Linear(config.hidden_size, config.vocab_size, bias=False)
+        self.tie_weights()
+
+    def get_input_embeddings(self) -> nn.Module:
+        return self.embed_tokens
+
+    def get_output_embeddings(self) -> nn.Module:
+        return self.lm_head
+
+    def tie_weights(self) -> None:
+        if self.config.tie_word_embeddings:
+            self.lm_head.weight = self.embed_tokens.weight
+
+    def forward(self, input_ids: torch.Tensor) -> torch.Tensor:
+        return self.lm_head(torch.tanh(self.proj(self.embed_tokens(input_ids))))
+
+
+def test_concrete_pretrained_model_without_from_config(tmp_path: Path) -> None:
+    """Verifies `_build_meta_skeleton` constructs concrete `cls(config)` models with no `.from_config`."""
+    assert not hasattr(_TinyConcretePreTrainedModel, "from_config")
+
+    ckpt_dir = tmp_path / "tiny_concrete_pretrained"
+    ckpt_dir.mkdir(parents=True, exist_ok=True)
+    cfg = _TinyHFConfig()
+    cfg.save_pretrained(ckpt_dir)
+
+    torch.manual_seed(99)
+    ref_model = _TinyConcretePreTrainedModel(cfg)
+    with torch.no_grad():
+        for p in ref_model.parameters():
+            if p.is_floating_point():
+                p.data = p.data.to(dtype=torch.bfloat16)
+        ref_model.tie_weights()
+
+    sd = {
+        k: v.detach().cpu().contiguous()
+        for k, v in ref_model.state_dict().items()
+        if k != "lm_head.weight"
+    }
+    safetensors_save_file(sd, str(ckpt_dir / "model.safetensors"))
+
+    loaded_model, telemetry = load_hf_model_fast_from_gcs(
+        ckpt_dir,
+        model_class=_TinyConcretePreTrainedModel,
+        torch_dtype=torch.bfloat16,
+        device="cpu",
+        fallback_to_from_pretrained=False,
+        verbose=False,
+    )
+    assert isinstance(loaded_model, _TinyConcretePreTrainedModel)
+    assert telemetry["loader_mode"] == "local_parallel"
+    assert loaded_model.lm_head.weight is loaded_model.embed_tokens.weight
+    assert not any(p.is_meta for p in loaded_model.parameters())
+    assert not any(b.is_meta for b in loaded_model.buffers())
+
+    x_ids = torch.tensor([[1, 3, 5, 7]], dtype=torch.long)
+    with torch.no_grad():
+        diff = float((loaded_model(x_ids).float() - ref_model(x_ids).float()).abs().max().item())
+    assert diff == 0.0

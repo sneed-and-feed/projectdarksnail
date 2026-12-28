@@ -1,0 +1,53 @@
+{
+  "resolved_model_source": "/mnt/models/gemma-4-31B-it",
+  "model_is_local": true,
+  "gcs_model_uri": "gs://darksnail-gpu-gen-lang-client-0071781906/gemma-4-31B-it",
+  "hf_hub_offline": "1",
+  "model_class": "Gemma4ForConditionalGeneration",
+  "load_elapsed_sec": 1119.64,
+  "vram_allocated_gib": 58.269,
+  "tmpfs_delta_bytes": 2520,
+  "loader_telemetry": {
+    "elapsed_sec": 1114.2852,
+    "bytes_loaded": 62546338248,
+    "throughput_mb_s": 53.531031,
+    "num_shards": 2,
+    "num_range_requests": 571,
+    "chunk_size_bytes": 134217728,
+    "loader_mode": "gcs_sdk_parallel",
+    "model_class_resolved": "Gemma4ForConditionalGeneration",
+    "num_tensors_loaded": 1188,
+    "unexpected_keys_count": 0,
+    "materialized_meta_buffers": [
+      "model.vision_tower.encoder.rotary_emb.inv_freq",
+      "model.vision_tower.encoder.rotary_emb.original_inv_freq",
+      "model.language_model.embed_tokens.embed_scale",
+      "model.language_model.rotary_emb.full_attention_inv_freq",
+      "model.language_model.rotary_emb.full_attention_original_inv_freq",
+      "model.language_model.rotary_emb.sliding_attention_inv_freq",
+      "model.language_model.rotary_emb.sliding_attention_original_inv_freq"
+    ],
+    "device": "cuda:0",
+    "torch_dtype": "torch.bfloat16",
+    "max_workers": 16,
+    "max_inflight_chunks": 20,
+    "gcs_model_uri": "gs://darksnail-gpu-gen-lang-client-0071781906/gemma-4-31B-it"
+  },
+  "stiefel_lora": {
+    "loaded": true,
+    "path": "checkpoints/weight_space_surgery/gemma4_arc3_dsl_stageB1_offline_stiefel_lora.safetensors",
+    "bytes": 19501648,
+    "loaded_tensors": 28,
+    "loaded_modules": 14,
+    "missing_keys": [],
+    "unexpected_keys": [],
+    "metadata": {
+      "format": "darksnail-stiefel-lora-v1",
+      "adapter_params": "4874240",
+      "module_names": "[\"model.language_model.layers.23.self_attn.o_proj\", \"model.language_model.layers.23.self_attn.q_proj\", \"model.language_model.layers.29.self_attn.o_proj\", \"model.language_model.layers.29.self_attn.q_proj\", \"model.language_model.layers.35.self_attn.o_proj\", \"model.language_model.layers.35.self_attn.q_proj\", \"model.language_model.layers.41.self_attn.o_proj\", \"model.language_model.layers.41.self_attn.q_proj\", \"model.language_model.layers.47.self_attn.o_proj\", \"model.language_model.layers.47.self_attn.q_proj\", \"model.language_model.layers.53.self_attn.o_proj\", \"model.language_model.layers.53.self_attn.q_proj\", \"model.language_model.layers.59.self_attn.o_proj\", \"model.language_model.layers.59.self_attn.q_proj\"]",
+      "num_modules": "14",
+      "adapter_bytes": "19496960",
+      "config": "{\"rank\": 16, \"alpha\": 16.0, \"dropout\": 0.0, \"target_modules\": [\"q_proj\", \"k_proj\", \"o_proj\"], \"only_global_layers\": true, \"layer_indices\": [23, 29, 35, 41, 47, 53, 59], \"skip_k_eq_v_k_proj\": true, \"adapter_dtype\": \"float32\", \"seed\": 20260404}"
+    }
+  }
+}

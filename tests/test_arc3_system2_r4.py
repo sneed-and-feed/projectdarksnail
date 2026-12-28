@@ -580,12 +580,14 @@ def test_single_forward_pass_skips_blank_ablation_and_early_stops_after_dsl():
         recent_transitions=transitions,
     )
 
-    # Exactly 1 forward pass + 1 generate call + 1 processor call (vs 2 in `prior_injection` mode!)
-    assert stub.forward_calls == 1
+    # Single-prefill fix: 0 redundant forward passes + 1 generate call + 1 processor call
+    # (vs 2 forward passes + 1 generate call in `prior_injection` mode!)
+    assert stub.forward_calls == 0
     assert stub.generate_calls == 1
     assert proc.calls == 1
     assert stub.last_generate_kwargs["max_new_tokens"] == 48
     assert res.diagnostics["skipped_blank_ablation"] is True
+    assert res.diagnostics["skipped_unused_prefill"] is True
     assert res.diagnostics["effective_max_new_tokens"] == 48
     assert "Verbose explanation" not in res.raw_generation
     assert len(res.verified_rules) == 2
@@ -607,3 +609,240 @@ def test_single_forward_pass_skips_blank_ablation_and_early_stops_after_dsl():
             [prefix + tok.encode("@fluent(color=5,op=conserved)\n\nExtra")], dtype=torch.long
         )
         assert bool(stop_list(done_ids, torch.zeros(1, 64))) is True
+
+
+def test_retrodiction_compiler_dsl_system_prompt_and_disable_thinking():
+    """Verifies Stage B1 DSL prompt alignment (`DSL_SYSTEM_PROMPT`, no `Best[0-9]:`, `enable_thinking=False`)."""
+    from darksnail.arc3_system2 import RETRODICTION_DSL_SYSTEM_PROMPT
+    from darksnail.synthetic_pomdp_curriculum import DSL_SYSTEM_PROMPT
+
+    assert RETRODICTION_DSL_SYSTEM_PROMPT == DSL_SYSTEM_PROMPT
+
+    f0, f1, _ = _build_synthetic_frames(seed=41)
+    transitions = [ObservedTransition("s0", 4, "s1", prev_frame=f0, next_frame=f1)]
+    tok = _SyntheticTokenizer()
+
+    class _ThinkingChatProcessor(_SyntheticMultimodalProcessor):
+        def __init__(self, tokenizer: _SyntheticTokenizer) -> None:
+            super().__init__(tokenizer)
+            self.chat_calls: List[Dict[str, Any]] = []
+
+        def apply_chat_template(
+            self,
+            messages: List[Dict[str, Any]],
+            *,
+            add_generation_prompt: bool = True,
+            tokenize: bool = False,
+            enable_thinking: Optional[bool] = None,
+        ) -> str:
+            self.chat_calls.append(
+                {
+                    "messages": messages,
+                    "add_generation_prompt": add_generation_prompt,
+                    "tokenize": tokenize,
+                    "enable_thinking": enable_thinking,
+                }
+            )
+            txt = "".join(
+                p["text"] for p in messages[0]["content"] if isinstance(p, dict) and p.get("type") == "text"
+            )
+            return f"<|image|>\n{txt}\n<model>\n"
+
+    proc = _ThinkingChatProcessor(tok)
+    stub = _NoisyVLMStub(generated_text="@fluent(color=5, op=conserved)", skew_digit=0)
+    bridge = Arc3System2Bridge(
+        lh_model=stub,
+        tokenizer=tok,
+        processor=proc,
+        hook_layer=2,
+        d_callosal=64,
+        stiefel_rank=4,
+        enable_dsl_generation=True,
+        system2_mode="multimodal",
+        system2_policy="retrodiction_compiler",
+    )
+
+    res = bridge.deliberate(
+        grid_64x64=f1,
+        candidate_actions=[(0.8, 1, None), (0.7, 4, None)],
+        state_summary={"state_hash": "s1"},
+        recent_transitions=transitions,
+    )
+
+    assert len(proc.chat_calls) == 1
+    assert proc.chat_calls[0]["enable_thinking"] is False
+    assert proc.chat_calls[0]["add_generation_prompt"] is True
+    assert proc.chat_calls[0]["tokenize"] is False
+    encoded_txt = bridge._last_encoded_text
+    for predicate in ("@fluent", "@latch_guard", "@subgoal", "@spatial_focus"):
+        assert predicate in encoded_txt
+    assert "Output ONLY 1-2 verified" in encoded_txt
+    assert "Best[0-9]:" not in res.briefing_text
+    assert "Verified @... rules:" in res.briefing_text
+    assert len(res.verified_rules) == 1
+
+
+def test_compile_retrodiction_guidance_hard_veto_support_floor_and_bounded_guidance():
+    """Verifies hard veto support_count >= 3 floor, bounded spatial/action guidance, and level rule pruning."""
+    from darksnail.arc3_system2 import DSLRule
+
+    f0, _, _ = _build_synthetic_frames(seed=53)
+    cands = [(0.9, 1, None), (0.8, (6, 28, 28), None), (0.7, (6, 15, 15), None)]
+
+    # Support=1 and Support=2 latch_guard/hazard_zone rules MUST NOT emit hard vetoes on unseen states
+    weak_latch = DSLRule(
+        kind="latch_guard",
+        raw="@latch_guard(action=1, require_color=5, op=gt, value=0, effect=noop)",
+        params={"action": 1, "require_color": 5, "op": "gt", "value": 0, "effect": "noop"},
+        verified=True,
+        support_count=2,
+        retrodiction_accuracy=1.0,
+    )
+    weak_hazard = DSLRule(
+        kind="hazard_zone",
+        raw="@hazard_zone(y0=26, x0=26, y1=30, x1=30)",
+        params={"y0": 26, "x0": 26, "y1": 30, "x1": 30},
+        verified=True,
+        support_count=2,
+        retrodiction_accuracy=1.0,
+    )
+    spatial_focus = DSLRule(
+        kind="spatial_focus",
+        raw="@spatial_focus(y0=10, x0=10, y1=20, x1=20, weight=2.0)",
+        params={"y0": 10, "x0": 10, "y1": 20, "x1": 20, "weight": 2.0},
+        verified=True,
+        support_count=2,
+        retrodiction_accuracy=1.0,
+    )
+    compiled_weak = compile_retrodiction_guidance(
+        f0, cands, [weak_latch, weak_hazard, spatial_focus], recent_transitions=[], cur_hash="h_new"
+    )
+    assert 1 not in compiled_weak["verified_action_vetoes"]
+    assert (6, 28, 28) not in compiled_weak["verified_action_vetoes"]
+    # Hybrid discrete+click candidates or under-supported/broad spatial_focus must NOT inflate clicks
+    assert (6, 15, 15) not in compiled_weak["verified_action_bonuses"]
+    assert float(compiled_weak["spatial_precision_map"].max()) <= 1.50 + 1e-6
+    assert float(compiled_weak["spatial_precision_map"].min()) >= 0.35 - 1e-6
+
+    # Localized (<= 64 px) strongly supported (support >= 3) spatial_focus on pure-click board gives <= 0.05 tie-break
+    local_focus = DSLRule(
+        kind="spatial_focus",
+        raw="@spatial_focus(y0=12, x0=12, y1=18, x1=18, weight=2.0)",
+        params={"y0": 12, "x0": 12, "y1": 18, "x1": 18, "weight": 2.0},
+        verified=True,
+        support_count=3,
+        retrodiction_accuracy=1.0,
+    )
+    compiled_click = compile_retrodiction_guidance(
+        f0, [(0.8, (6, 15, 15), None), (0.7, (6, 40, 40), None)], [local_focus], recent_transitions=[], cur_hash="h_new"
+    )
+    assert compiled_click["spatial_map_verified"] is False
+    assert 0.0 < compiled_click["verified_action_bonuses"][(6, 15, 15)] <= 0.05 + 1e-6
+    assert (6, 40, 40) not in compiled_click["verified_action_bonuses"]
+
+    # Support=3 DOES emit hard vetoes cleanly
+    strong_latch = DSLRule(
+        kind="latch_guard",
+        raw=weak_latch.raw,
+        params=dict(weak_latch.params),
+        verified=True,
+        support_count=3,
+        retrodiction_accuracy=1.0,
+    )
+    strong_hazard = DSLRule(
+        kind="hazard_zone",
+        raw=weak_hazard.raw,
+        params=dict(weak_hazard.params),
+        verified=True,
+        support_count=3,
+        retrodiction_accuracy=1.0,
+    )
+    compiled_strong = compile_retrodiction_guidance(
+        f0, cands, [strong_latch, strong_hazard], recent_transitions=[], cur_hash="h_new"
+    )
+    assert compiled_strong["verified_action_vetoes"][1] == "verified_latch_noop"
+    assert compiled_strong["verified_action_vetoes"][(6, 28, 28)] == "verified_hazard_zone"
+
+    # reset_level_state() prunes level-local rules while preserving cross-level @fluent invariants
+    bridge = Arc3System2Bridge(system2_policy="retrodiction_compiler", system2_mode="symbolic_offline")
+    fluent_rule = DSLRule(
+        kind="fluent",
+        raw="@fluent(color=5, op=conserved)",
+        params={"color": 5, "op": "conserved"},
+        verified=True,
+        support_count=4,
+        retrodiction_accuracy=1.0,
+    )
+    bridge.verified_rules = [fluent_rule, spatial_focus, strong_latch]
+    bridge.reset_level_state()
+    assert [r.kind for r in bridge.verified_rules] == ["fluent"]
+
+
+def test_should_wake_system2_strict_selective_filter_semantics():
+    """Verifies `jepa_gate_strict=True` acts strictly as a selective filter ON TOP of OPINE/stall wake."""
+    from darksnail.arc3_system2 import should_wake_system2
+
+    # 1. No base OPINE/stall condition -> MUST NOT wake even with high JEPA shift & drift!
+    w_nom, r_nom = should_wake_system2(
+        prediction_error=0.0,
+        surprise_count=0,
+        recent_state_hashes=["s0", "s1", "s2"],
+        clock_ratio=0.1,
+        steps_since_progress=1,
+        jepa_shift_score=0.95,
+        drift_risk=0.95,
+        jepa_gate_strict=True,
+    )
+    assert w_nom is False and r_nom == "nominal"
+
+    # 2. Base OPINE/stall fires, but JEPA shift & drift are below thresholds -> suppressed!
+    w_sup, r_sup = should_wake_system2(
+        prediction_error=0.90,
+        surprise_count=2,
+        recent_state_hashes=["s0", "s1", "s0", "s1"],
+        clock_ratio=0.8,
+        steps_since_progress=15,
+        jepa_shift_score=0.10,
+        drift_risk=0.10,
+        jepa_gate_strict=True,
+    )
+    assert w_sup is False and r_sup == "nominal"
+
+    # 3. Base OPINE/stall fires AND jepa_shift_score >= threshold -> wakes with vljepa_callosal_shift
+    w_sh, r_sh = should_wake_system2(
+        prediction_error=0.0,
+        surprise_count=0,
+        recent_state_hashes=["s0"],
+        clock_ratio=0.1,
+        steps_since_progress=12,
+        jepa_shift_score=0.50,
+        drift_risk=0.10,
+        jepa_gate_strict=True,
+    )
+    assert w_sh is True and r_sh == "vljepa_callosal_shift"
+
+    # 4. Base OPINE/stall fires AND drift_risk >= threshold -> wakes with drift_jepa_risk
+    w_dr, r_dr = should_wake_system2(
+        prediction_error=0.0,
+        surprise_count=0,
+        recent_state_hashes=["s0"],
+        clock_ratio=0.1,
+        steps_since_progress=12,
+        jepa_shift_score=0.10,
+        drift_risk=0.60,
+        jepa_gate_strict=True,
+    )
+    assert w_dr is True and r_dr == "drift_jepa_risk"
+
+    # 5. Non-strict mode still preserves additive JEPA wake when base_wake is False
+    w_add, r_add = should_wake_system2(
+        prediction_error=0.0,
+        surprise_count=0,
+        recent_state_hashes=["s0"],
+        clock_ratio=0.1,
+        steps_since_progress=1,
+        jepa_shift_score=0.50,
+        drift_risk=0.10,
+        jepa_gate_strict=False,
+    )
+    assert w_add is True and r_add == "vljepa_callosal_shift"
