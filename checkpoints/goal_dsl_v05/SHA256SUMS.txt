@@ -1,0 +1,1 @@
+fd4c5a98238606be649f2c629535dae3c92adca929d899b36c1251626f66cae2  gemma4_arc3_v05_goal_dsl_stiefel_lora.safetensors

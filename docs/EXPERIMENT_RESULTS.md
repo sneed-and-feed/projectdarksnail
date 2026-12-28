@@ -1,4 +1,4 @@
-# Project DarkSnail (`v0.4.0`) — Comprehensive Experimental & Formal Results
+# Project DarkSnail (`v0.5.0`) — Comprehensive Experimental & Formal Results
 
 **Target Backbones:**
 1. Frozen **`google/gemma-4-31B-it`** ($L=60$ heterogeneous `5:1` Local/Global layers, $d=5376$, `global_head_dim=512`, `H_kv_global=4`, `attention_k_eq_v=True`, 25% `p-RoPE` on Global layers `[5, 11, 17, 23, 29, 35, 41, 47, 53, 59]`, `30 MB` `v0.3.0` KV-grouped binary `D-LSA` `gemma4_31b_router_v5_dec2026.safetensors` sidecar & `85.38 MB` `v0.2.0` `gemma4_31b_router_v4.safetensors` sidecar).
@@ -341,3 +341,24 @@ Full architecture, provenance, and scientific discussion in [`docs/DARKSNAIL_V04
 All pairwise arm comparisons show **`0` discordant levels out of `183`** (`exact_mcnemar_p = 1.000`, `25 / 25` game ties), with **`0` VLM calls** on all 5 winning games (`cn04`, `re86`, `sb26`, `sk48`, `tr87`) plus complete VLM suppression on `sc25` (`18 -> 0`), `lp85` (`7 -> 0`), and `tn36` (`7 -> 0`).
 
 ![DarkSnail v0.4 JEPA 4-Arm Ablation Diagnostics](../results/v04_jepa_rtx6000_20261228/v04_jepa_ablation_diagnostics.png)
+
+---
+
+## 9. DarkSnail `v0.5.0` Stall-Activated Goal Solver & Executable `@goal_*` VLM DSL: Stage 2 RTX PRO 6000 4-Arm Ablation (`71 / 183`)
+
+Full architecture, Option 3 / Option 4 breakdown, and SHA-256 provenance in [`docs/DARKSNAIL_V05_STALL_GOAL_SOLVER.md`](DARKSNAIL_V05_STALL_GOAL_SOLVER.md); verified Stage 2 receipts in [`results/v05_goal_solver_rtx6000_20261228/`](../results/v05_goal_solver_rtx6000_20261228/) and pinned Goal-DSL `Stiefel-LoRA` (`18.60 MiB`) in [`checkpoints/goal_dsl_v05/SHA256SUMS.txt`](../checkpoints/goal_dsl_v05/SHA256SUMS.txt) (executed on GCP Cloud Run Jobs **NVIDIA RTX PRO 6000 Blackwell `96 GiB`** via [`notebooks/darksnail_v05_goal_solver_colab.ipynb`](../notebooks/darksnail_v05_goal_solver_colab.ipynb), `elapsed_sec = 4,108.72s` [`68.5 min`], `gcs_sdk_parallel` `62.55 GB` @ `53.92 MB/s`, `tmpfs_delta_bytes = 2,732 B`).
+
+- **In-Notebook `v0.5.0` Goal-DSL `Stiefel-LoRA` ([`v05_goal_lora_train_receipt.json`](../results/v05_goal_solver_rtx6000_20261228/v05_goal_lora_train_receipt.json)):** `360` train / `60` val zero-leakage synthetic `@goal_*` episodes (`30` steps @ `batch_episodes = 12`, `0/30` rollbacks, `849.26s`, **`peak_vram_gib = 60.828 / 96 GiB`**, `use_cache_restored = true`, `max_stiefel_error <= 2.01e-5`) lifts held-out 6-family clean pass **`68.3%` (`41/60`, CI `[55.77%, 78.69%]`) -> `80.0%` (`48/60`, CI `[68.22%, 88.17%]`, `+11.7 pp`)** and verified rule rate **`74.4% -> 83.3%`** (`val_loss_after: 0.23441 -> 0.02981`; `goal_clear 100%`, `goal_contact 80% -> 100%`, `goal_sequence 60% -> 100%`, `goal_match_color_count 90%`, `goal_merge 10% -> 30%`, `goal_align_bbox 70% -> 60%`).
+
+### 9.1 Full 25-Game (`183`-Level) 4-Arm Paired ARC-AGI-3 Ladder (`ARC3_SEED = 0`, `max_actions = 1000`)
+
+| Arm ([`four_arm_v05_ablation_receipt.json`](../results/v05_goal_solver_rtx6000_20261228/four_arm_v05_ablation_receipt.json)) | Levels Solved (`/ 183`) | Full Wins (`/ 25`) | Official RHAE (%) | VLM Calls | Peak Verified `@goal_*` (End) | Live JEPA Forks (Max Radial Drift) | Wall Time (`s`) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| `arm_a_v04_cpu_baseline` (`v0.4` CPU Baseline) | `69 / 183` (`37.70%`) | `5 / 25` (PASS) | `22.7440%` | `0` | `0` (`0`) | — | `237.17` |
+| `arm_b_v05_option3_cpu` (`v0.5` Option 3 CPU) | `70 / 183` (`38.25%`, `+1`) | `5 / 25` (PASS) | `22.7485%` | `0` | `0` (`0`) | — | `388.10` |
+| `arm_c_v05_zeroshot_vlm_goal_dsl` (`v0.5` Opt3+Opt4 Zero-Shot Gemma-4) | `71 / 183` (`38.80%`, `+2`) | `5 / 25` (PASS) | `22.7488%` | `161` | `15` / `12` games (`6`) | `19,375` (`1.192e-7`) | `728.90` |
+| **`arm_d_v05_goal_lora_full` (`v0.5` Full + Goal-DSL `Stiefel-LoRA`)** | **`71 / 183` (`38.80%`, `+2`)** | **`5 / 25` (PASS)** | **`22.7494%`** | **`159` (`-29.3%`)** | **`12` / `12` games (`4`)** | **`19,368` (`1.192e-7`)** | **`740.93` (`-28.3%` vs. `v0.3.0`)** |
+
+Zero regressions across all 25/25 games and all 4 arms (all 5 canonical wins bit-identical with `0` VLM calls): Option 3 cracks **`sc25` L3 (`2/6 -> 3/6`, L2 accelerated `517 -> 400`, L3@787)** on CPU, and Option 4 cracks **`ar25` L2 (`1/8 -> 2/8`, L2@933 Arm C / L2@953 Arm D with `25%` fewer VLM calls `9` vs. `12`)** — DarkSnail's first live Gemma-4-31B solve — while Arm D holds `tu93` L3 at `494` actions (`22.7494%` RHAE, `3` RHAE wins / `0` losses vs. Arm A).
+
+![DarkSnail v0.5 Stall-Activated Goal Solver 4-Arm Diagnostics](../results/v05_goal_solver_rtx6000_20261228/v05_goal_solver_diagnostics.png)

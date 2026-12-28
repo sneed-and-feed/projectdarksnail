@@ -1,0 +1,24 @@
+{
+  "timestamp_utc": "20261228_155653",
+  "repo_root": "/workspace/darksnail",
+  "input_notebook": "/workspace/darksnail/notebooks/darksnail_v05_goal_solver_colab.ipynb",
+  "cell_count": 16,
+  "executed_notebook": "/tmp/darksnail_run/darksnail_v05_goal_solver_colab_executed_20261228_155653.ipynb",
+  "output_dir": "/tmp/darksnail_run",
+  "model_source": "local_dir:/mnt/models/gemma-4-31B-it",
+  "gcs_upload": "gs://darksnail-gpu-gen-lang-client-0071781906/darksnail-runs/v05-goal-full",
+  "kernel": "python3",
+  "timeout_sec": -1,
+  "parameters": {
+    "SMOKE_TEST": false,
+    "ARC3_SEED": 0,
+    "GCS_MODEL_URI": "gs://darksnail-gpu-gen-lang-client-0071781906/gemma-4-31B-it"
+  },
+  "dry_run": false,
+  "status": "success",
+  "engine": "papermill",
+  "elapsed_sec": 4108.72,
+  "html_exported": true,
+  "html_path": "/tmp/darksnail_run/darksnail_v05_goal_solver_colab_executed_20261228_155653.html",
+  "error": null
+}

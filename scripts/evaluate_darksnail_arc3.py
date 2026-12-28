@@ -340,8 +340,10 @@ def _instantiate_darksnail_agent(
     enable_jepa_sidecar: bool = False,
     jepa_checkpoint: Optional[str] = None,
     enable_vljepa_gate: bool = False,
+    enable_v05_stall_solver: bool = False,
+    enable_vlm_goal_dsl: bool = False,
 ) -> Any:
-    """Instantiates `DarkSnailArc3Agent`, forwarding optional JEPA/System-2 kwargs safely."""
+    """Instantiates `DarkSnailArc3Agent`, forwarding optional JEPA/System-2/v0.5 kwargs safely."""
     desired_kwargs: Dict[str, Any] = {
         "max_actions": max_actions,
         "seed": seed,
@@ -349,6 +351,8 @@ def _instantiate_darksnail_agent(
         "enable_jepa_sidecar": bool(enable_jepa_sidecar),
         "jepa_checkpoint": jepa_checkpoint,
         "enable_vljepa_gate": bool(enable_vljepa_gate),
+        "enable_v05_stall_solver": bool(enable_v05_stall_solver),
+        "enable_vlm_goal_dsl": bool(enable_vlm_goal_dsl),
     }
     try:
         sig = inspect.signature(DarkSnailArc3Agent.__init__)
@@ -368,6 +372,8 @@ def _instantiate_darksnail_agent(
         "enable_jepa_sidecar",
         "jepa_checkpoint",
         "enable_vljepa_gate",
+        "enable_v05_stall_solver",
+        "enable_vlm_goal_dsl",
     ):
         if attr_name not in filtered and not hasattr(agent, attr_name):
             setattr(agent, attr_name, desired_kwargs[attr_name])
@@ -375,7 +381,7 @@ def _instantiate_darksnail_agent(
 
 
 def _extract_per_game_telemetry(agent: Any, res: Dict[str, Any]) -> None:
-    """Populates per-game DSL rule counts and JEPA sidecar diagnostics on `res`."""
+    """Populates per-game DSL rule counts, JEPA diagnostics, and v0.5 goal diagnostics on `res`."""
     bridge = getattr(agent, "system2_bridge", None)
     if "verified_dsl_rules_count" not in res:
         if bridge is not None:
@@ -386,6 +392,16 @@ def _extract_per_game_telemetry(agent: Any, res: Dict[str, Any]) -> None:
             res["verified_dsl_rules_count"] = int(len(verified_rules or []))
         else:
             res["verified_dsl_rules_count"] = 0
+
+    if "verified_goal_rules_count" not in res:
+        if bridge is not None:
+            if hasattr(bridge, "get_verified_goal_rules"):
+                verified_goal_rules = bridge.get_verified_goal_rules()
+            else:
+                verified_goal_rules = getattr(bridge, "verified_goal_rules", [])
+            res["verified_goal_rules_count"] = int(len(verified_goal_rules or []))
+        else:
+            res["verified_goal_rules_count"] = 0
 
     if "rejected_dsl_rules_count" not in res:
         if bridge is not None:
@@ -429,6 +445,36 @@ def _extract_per_game_telemetry(agent: Any, res: Dict[str, Any]) -> None:
         res["jepa_diagnostics"] = _json_safe(raw_diag) if isinstance(raw_diag, dict) else {}
     else:
         res["jepa_diagnostics"] = _json_safe(res["jepa_diagnostics"])
+
+    if "v05_diagnostics" not in res or res["v05_diagnostics"] is None:
+        raw_v05: Any = None
+        if hasattr(agent, "get_v05_diagnostics") and callable(agent.get_v05_diagnostics):
+            try:
+                raw_v05 = agent.get_v05_diagnostics()
+            except Exception:
+                raw_v05 = None
+        if raw_v05 is None:
+            raw_v05 = getattr(agent, "v05_diagnostics", None)
+        if raw_v05 is None:
+            distiller = getattr(agent, "goal_distiller_v5", None)
+            if distiller is None:
+                wm = getattr(agent, "world_model", None)
+                distiller = getattr(wm, "goal_distiller_v5", None) if wm is not None else None
+            if distiller is not None:
+                for method_name in ("get_diagnostics", "diagnostics"):
+                    attr = getattr(distiller, method_name, None)
+                    if callable(attr):
+                        try:
+                            raw_v05 = attr()
+                            break
+                        except Exception:
+                            raw_v05 = None
+                    elif isinstance(attr, dict):
+                        raw_v05 = attr
+                        break
+        res["v05_diagnostics"] = _json_safe(raw_v05) if isinstance(raw_v05, dict) else {}
+    else:
+        res["v05_diagnostics"] = _json_safe(res["v05_diagnostics"])
 
 
 def apply_stiefel_lora_adapter(lh_model: Any, stiefel_lora_path: str) -> Dict[str, Any]:
@@ -591,6 +637,8 @@ def evaluate_condition(
     enable_jepa_sidecar: bool = False,
     jepa_checkpoint: Optional[str] = None,
     enable_vljepa_gate: bool = False,
+    enable_v05_stall_solver: bool = False,
+    enable_vlm_goal_dsl: bool = False,
 ) -> Dict[str, Any]:
     _require_arc_runtime()
     arc = Arcade(operation_mode=OperationMode.OFFLINE, environments_dir=str(env_dir))
@@ -604,13 +652,17 @@ def evaluate_condition(
         if condition_name == "random_legal":
             res = run_random_legal_episode(env, max_actions=max_actions, seed=seed + idx)
             res.setdefault("verified_dsl_rules_count", 0)
+            res.setdefault("verified_goal_rules_count", 0)
             res.setdefault("rejected_dsl_rules_count", 0)
             res.setdefault("jepa_diagnostics", {})
+            res.setdefault("v05_diagnostics", {})
         elif condition_name == "unshielded_greedy":
             res = run_unshielded_greedy_episode(env, max_actions=max_actions, seed=seed + idx)
             res.setdefault("verified_dsl_rules_count", 0)
+            res.setdefault("verified_goal_rules_count", 0)
             res.setdefault("rejected_dsl_rules_count", 0)
             res.setdefault("jepa_diagnostics", {})
+            res.setdefault("v05_diagnostics", {})
         elif condition_name == "darksnail_v2_arc3":
             agent = _instantiate_darksnail_agent(
                 max_actions=max_actions,
@@ -619,6 +671,8 @@ def evaluate_condition(
                 enable_jepa_sidecar=enable_jepa_sidecar,
                 jepa_checkpoint=jepa_checkpoint,
                 enable_vljepa_gate=enable_vljepa_gate,
+                enable_v05_stall_solver=enable_v05_stall_solver,
+                enable_vlm_goal_dsl=enable_vlm_goal_dsl,
             )
             if lh_model is not None and system2_mode != "symbolic_offline":
                 try:
@@ -649,10 +703,13 @@ def evaluate_condition(
                         hook_layer=hook_layer,
                         system2_mode=system2_mode,
                         system2_policy=system2_policy,
+                        goal_dsl_mode=bool(enable_vlm_goal_dsl),
                         seed=seed,
                     )
                 else:
                     agent.system2_bridge.system2_policy = system2_policy
+                    if enable_vlm_goal_dsl:
+                        agent.system2_bridge.goal_dsl_mode = True
                     if not getattr(agent.system2_bridge, "_explicit_max_new_tokens", False):
                         agent.system2_bridge.max_new_tokens = (
                             48 if system2_policy == "retrodiction_compiler" else 96
@@ -691,6 +748,7 @@ def evaluate_condition(
     total_tropical_rules = sum(int(g.get("tropical_rules_induced", 0)) for g in per_game)
     total_latch_states = sum(int(g.get("fsa_latch_states_discovered", 0)) for g in per_game)
     total_verified_dsl_rules = sum(int(g.get("verified_dsl_rules_count", 0)) for g in per_game)
+    total_verified_goal_rules = sum(int(g.get("verified_goal_rules_count", 0)) for g in per_game)
     total_rejected_dsl_rules = sum(int(g.get("rejected_dsl_rules_count", 0)) for g in per_game)
 
     return {
@@ -712,6 +770,7 @@ def evaluate_condition(
         "total_tropical_rules_induced": total_tropical_rules,
         "total_fsa_latch_states_discovered": total_latch_states,
         "total_verified_dsl_rules": total_verified_dsl_rules,
+        "total_verified_goal_rules": total_verified_goal_rules,
         "total_rejected_dsl_rules": total_rejected_dsl_rules,
         "mean_actions_per_completed_level": round(
             float(total_actions) / float(total_levels_completed), 2
@@ -837,6 +896,18 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=False,
         help="Enable VL-JEPA Callosal Wake Gate on DarkSnailArc3Agent / Arc3System2Bridge.",
     )
+    parser.add_argument(
+        "--enable-v05-stall-solver",
+        action="store_true",
+        default=False,
+        help="Enable DarkSnail v0.5 Stall-Activated Cross-Level Goal Distiller & Prefix Tabu solver.",
+    )
+    parser.add_argument(
+        "--enable-vlm-goal-dsl",
+        action="store_true",
+        default=False,
+        help="Enable DarkSnail v0.5 Executable @goal_* Predicate DSL compilation on System-2.",
+    )
     return parser
 
 
@@ -913,6 +984,8 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
             enable_jepa_sidecar=bool(args.enable_jepa_sidecar) if cond == "darksnail_v2_arc3" else False,
             jepa_checkpoint=args.jepa_checkpoint if cond == "darksnail_v2_arc3" else None,
             enable_vljepa_gate=bool(args.enable_vljepa_gate) if cond == "darksnail_v2_arc3" else False,
+            enable_v05_stall_solver=bool(args.enable_v05_stall_solver) if cond == "darksnail_v2_arc3" else False,
+            enable_vlm_goal_dsl=bool(args.enable_vlm_goal_dsl) if cond == "darksnail_v2_arc3" else False,
         )
         if cond in existing_summary.get("conditions", {}) and len(game_ids) < len(all_game_ids):
             prev_games = {g["game_id"].split("-")[0]: g for g in existing_summary["conditions"][cond].get("per_game", [])}
@@ -930,6 +1003,9 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
             cond_res["total_actions_taken"] = sum(int(g["actions_taken"]) for g in merged_per_game)
             cond_res["total_verified_dsl_rules"] = sum(
                 int(g.get("verified_dsl_rules_count", 0)) for g in merged_per_game
+            )
+            cond_res["total_verified_goal_rules"] = sum(
+                int(g.get("verified_goal_rules_count", 0)) for g in merged_per_game
             )
             cond_res["total_rejected_dsl_rules"] = sum(
                 int(g.get("rejected_dsl_rules_count", 0)) for g in merged_per_game
@@ -982,6 +1058,8 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         "enable_jepa_sidecar": bool(args.enable_jepa_sidecar),
         "jepa_checkpoint": args.jepa_checkpoint,
         "enable_vljepa_gate": bool(args.enable_vljepa_gate),
+        "enable_v05_stall_solver": bool(args.enable_v05_stall_solver),
+        "enable_vlm_goal_dsl": bool(args.enable_vlm_goal_dsl),
         "conditions": results_by_cond,
         "paired_statistics": paired_stats,
     }

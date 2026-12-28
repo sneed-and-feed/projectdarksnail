@@ -1,0 +1,325 @@
+{
+  "skipped": false,
+  "smoke_test": false,
+  "num_games": 25,
+  "max_actions_per_game": 1000,
+  "arc3_seed": 0,
+  "seed": 2026,
+  "diagnostic_plot": "v05_goal_solver_diagnostics.png",
+  "arm_summaries": {
+    "arm_a_v04_cpu_baseline": {
+      "total_levels_completed": 69,
+      "total_levels_available": 183,
+      "level_completion_rate_pct": 37.7,
+      "full_games_won": 5,
+      "canonical_5_wins_preserved": true,
+      "official_rhae_scorecard_score_pct": 22.744,
+      "total_vlm_calls": 0,
+      "total_verified_goal_rules": 0,
+      "total_verified_dsl_rules": 0,
+      "total_rejected_dsl_rules": 0,
+      "wall_time_sec": 237.17
+    },
+    "arm_b_v05_option3_cpu": {
+      "total_levels_completed": 70,
+      "total_levels_available": 183,
+      "level_completion_rate_pct": 38.25,
+      "full_games_won": 5,
+      "canonical_5_wins_preserved": true,
+      "official_rhae_scorecard_score_pct": 22.7485,
+      "total_vlm_calls": 0,
+      "total_verified_goal_rules": 0,
+      "total_verified_dsl_rules": 0,
+      "total_rejected_dsl_rules": 0,
+      "wall_time_sec": 388.1
+    },
+    "arm_c_v05_zeroshot_vlm_goal_dsl": {
+      "total_levels_completed": 71,
+      "total_levels_available": 183,
+      "level_completion_rate_pct": 38.8,
+      "full_games_won": 5,
+      "canonical_5_wins_preserved": true,
+      "official_rhae_scorecard_score_pct": 22.7488,
+      "total_vlm_calls": 161,
+      "total_verified_goal_rules": 6,
+      "total_verified_dsl_rules": 6,
+      "total_rejected_dsl_rules": 83,
+      "wall_time_sec": 728.9
+    },
+    "arm_d_v05_goal_lora_full": {
+      "total_levels_completed": 71,
+      "total_levels_available": 183,
+      "level_completion_rate_pct": 38.8,
+      "full_games_won": 5,
+      "canonical_5_wins_preserved": true,
+      "official_rhae_scorecard_score_pct": 22.7494,
+      "total_vlm_calls": 159,
+      "total_verified_goal_rules": 4,
+      "total_verified_dsl_rules": 4,
+      "total_rejected_dsl_rules": 97,
+      "wall_time_sec": 740.93
+    }
+  },
+  "paired_comparisons": {
+    "arm_b_v05_option3_cpu_vs_arm_a_v04_cpu_baseline": {
+      "delta_levels_total": 1,
+      "delta_rhae_pct": 0.0045,
+      "delta_vlm_calls": 0,
+      "per_game_level_deltas": {
+        "sc25": 1
+      },
+      "level_mcnemar": {
+        "n_pairs": 183,
+        "a_only_wins": 1,
+        "b_only_wins": 0,
+        "discordant": 1,
+        "exact_mcnemar_p": 1.0,
+        "chi2_cc": 0.0
+      },
+      "full_win_mcnemar": {
+        "n_pairs": 25,
+        "a_only_wins": 0,
+        "b_only_wins": 0,
+        "discordant": 0,
+        "exact_mcnemar_p": 1.0,
+        "chi2_cc": 0.0
+      },
+      "levels_paired_stats": {
+        "n_pairs": 25,
+        "mean_diff": 0.04,
+        "sum_diff": 1.0,
+        "wins": 1,
+        "losses": 0,
+        "ties": 24,
+        "sign_test_p_value": 1.0,
+        "wilcoxon_p_value": 0.31731050786291415,
+        "bootstrap_95_ci": [
+          0.0,
+          0.12
+        ]
+      },
+      "rhae_paired_stats": {
+        "n_pairs": 25,
+        "mean_diff": 0.004437209788278711,
+        "sum_diff": 0.11093024470696777,
+        "wins": 2,
+        "losses": 0,
+        "ties": 23,
+        "sign_test_p_value": 0.5,
+        "wilcoxon_p_value": 0.17971249487899976,
+        "bootstrap_95_ci": [
+          0.0,
+          0.012888826602585288
+        ]
+      }
+    },
+    "arm_c_v05_zeroshot_vlm_goal_dsl_vs_arm_a_v04_cpu_baseline": {
+      "delta_levels_total": 2,
+      "delta_rhae_pct": 0.0048,
+      "delta_vlm_calls": 161,
+      "per_game_level_deltas": {
+        "ar25": 1,
+        "sc25": 1
+      },
+      "level_mcnemar": {
+        "n_pairs": 183,
+        "a_only_wins": 2,
+        "b_only_wins": 0,
+        "discordant": 2,
+        "exact_mcnemar_p": 0.5,
+        "chi2_cc": 0.5
+      },
+      "full_win_mcnemar": {
+        "n_pairs": 25,
+        "a_only_wins": 0,
+        "b_only_wins": 0,
+        "discordant": 0,
+        "exact_mcnemar_p": 1.0,
+        "chi2_cc": 0.0
+      },
+      "levels_paired_stats": {
+        "n_pairs": 25,
+        "mean_diff": 0.08,
+        "sum_diff": 2.0,
+        "wins": 2,
+        "losses": 0,
+        "ties": 23,
+        "sign_test_p_value": 0.5,
+        "wilcoxon_p_value": 0.15729920705028502,
+        "bootstrap_95_ci": [
+          0.0,
+          0.2
+        ]
+      },
+      "rhae_paired_stats": {
+        "n_pairs": 25,
+        "mean_diff": 0.004761318254653656,
+        "sum_diff": 0.11903295636634141,
+        "wins": 2,
+        "losses": 1,
+        "ties": 22,
+        "sign_test_p_value": 1.0,
+        "wilcoxon_p_value": 0.28504940740261275,
+        "bootstrap_95_ci": [
+          -0.0004247940514074244,
+          0.013749440561038892
+        ]
+      }
+    },
+    "arm_d_v05_goal_lora_full_vs_arm_a_v04_cpu_baseline": {
+      "delta_levels_total": 2,
+      "delta_rhae_pct": 0.0054,
+      "delta_vlm_calls": 159,
+      "per_game_level_deltas": {
+        "ar25": 1,
+        "sc25": 1
+      },
+      "level_mcnemar": {
+        "n_pairs": 183,
+        "a_only_wins": 2,
+        "b_only_wins": 0,
+        "discordant": 2,
+        "exact_mcnemar_p": 0.5,
+        "chi2_cc": 0.5
+      },
+      "full_win_mcnemar": {
+        "n_pairs": 25,
+        "a_only_wins": 0,
+        "b_only_wins": 0,
+        "discordant": 0,
+        "exact_mcnemar_p": 1.0,
+        "chi2_cc": 0.0
+      },
+      "levels_paired_stats": {
+        "n_pairs": 25,
+        "mean_diff": 0.08,
+        "sum_diff": 2.0,
+        "wins": 2,
+        "losses": 0,
+        "ties": 23,
+        "sign_test_p_value": 0.5,
+        "wilcoxon_p_value": 0.15729920705028502,
+        "bootstrap_95_ci": [
+          0.0,
+          0.2
+        ]
+      },
+      "rhae_paired_stats": {
+        "n_pairs": 25,
+        "mean_diff": 0.005348014832462775,
+        "sum_diff": 0.13370037081156938,
+        "wins": 3,
+        "losses": 0,
+        "ties": 22,
+        "sign_test_p_value": 0.25,
+        "wilcoxon_p_value": 0.10880943004054568,
+        "bootstrap_95_ci": [
+          0.0,
+          0.014222434409020197
+        ]
+      }
+    },
+    "arm_d_v05_goal_lora_full_vs_arm_b_v05_option3_cpu": {
+      "delta_levels_total": 1,
+      "delta_rhae_pct": 0.0009,
+      "delta_vlm_calls": 159,
+      "per_game_level_deltas": {
+        "ar25": 1
+      },
+      "level_mcnemar": {
+        "n_pairs": 183,
+        "a_only_wins": 1,
+        "b_only_wins": 0,
+        "discordant": 1,
+        "exact_mcnemar_p": 1.0,
+        "chi2_cc": 0.0
+      },
+      "full_win_mcnemar": {
+        "n_pairs": 25,
+        "a_only_wins": 0,
+        "b_only_wins": 0,
+        "discordant": 0,
+        "exact_mcnemar_p": 1.0,
+        "chi2_cc": 0.0
+      },
+      "levels_paired_stats": {
+        "n_pairs": 25,
+        "mean_diff": 0.04,
+        "sum_diff": 1.0,
+        "wins": 1,
+        "losses": 0,
+        "ties": 24,
+        "sign_test_p_value": 1.0,
+        "wilcoxon_p_value": 0.31731050786291415,
+        "bootstrap_95_ci": [
+          0.0,
+          0.12
+        ]
+      },
+      "rhae_paired_stats": {
+        "n_pairs": 25,
+        "mean_diff": 0.0009108050441840637,
+        "sum_diff": 0.022770126104601593,
+        "wins": 1,
+        "losses": 0,
+        "ties": 24,
+        "sign_test_p_value": 1.0,
+        "wilcoxon_p_value": 0.31731050786291415,
+        "bootstrap_95_ci": [
+          0.0,
+          0.002732415132552191
+        ]
+      }
+    },
+    "arm_d_v05_goal_lora_full_vs_arm_c_v05_zeroshot_vlm_goal_dsl": {
+      "delta_levels_total": 0,
+      "delta_rhae_pct": 0.0006,
+      "delta_vlm_calls": -2,
+      "per_game_level_deltas": {},
+      "level_mcnemar": {
+        "n_pairs": 183,
+        "a_only_wins": 0,
+        "b_only_wins": 0,
+        "discordant": 0,
+        "exact_mcnemar_p": 1.0,
+        "chi2_cc": 0.0
+      },
+      "full_win_mcnemar": {
+        "n_pairs": 25,
+        "a_only_wins": 0,
+        "b_only_wins": 0,
+        "discordant": 0,
+        "exact_mcnemar_p": 1.0,
+        "chi2_cc": 0.0
+      },
+      "levels_paired_stats": {
+        "n_pairs": 25,
+        "mean_diff": 0.0,
+        "sum_diff": 0.0,
+        "wins": 0,
+        "losses": 0,
+        "ties": 25,
+        "sign_test_p_value": 1.0,
+        "wilcoxon_p_value": 1.0,
+        "bootstrap_95_ci": [
+          0.0,
+          0.0
+        ]
+      },
+      "rhae_paired_stats": {
+        "n_pairs": 25,
+        "mean_diff": 0.0005866965778091182,
+        "sum_diff": 0.014667414445227955,
+        "wins": 1,
+        "losses": 1,
+        "ties": 23,
+        "sign_test_p_value": 1.0,
+        "wilcoxon_p_value": 0.6547208460185769,
+        "bootstrap_95_ci": [
+          -0.00014550963043631572,
+          0.0019055993638636703
+        ]
+      }
+    }
+  }
+}

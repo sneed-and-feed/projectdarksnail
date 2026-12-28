@@ -38,7 +38,7 @@ from collections import Counter, deque
 from dataclasses import dataclass, field
 import math
 import re
-from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple, Union
+from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple, Union
 
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
@@ -92,6 +92,29 @@ RETRODICTION_DSL_SYSTEM_PROMPT: str = (
     "- @spatial_focus(y0=Y0, x0=X0, y1=Y1, x1=X1, weight=2.0)\n"
     "Use integer IDs like color=4, action=1 (no c/A prefix); use A6(x,y) for click actions in @latch_guard. "
     "Output ONLY 1-2 verified `@...` rules separated by spaces. No prose."
+)
+
+# DarkSnail v0.5 Executable Goal-Predicate DSL (Option 4)
+GOAL_DSL_KINDS: Tuple[str, ...] = (
+    "goal_clear",
+    "goal_contact",
+    "goal_match_color_count",
+    "goal_merge",
+    "goal_align_bbox",
+    "goal_sequence",
+)
+
+GOAL_DSL_SYSTEM_PROMPT: str = (
+    "64x64 16-color grid POMDP executable goal compiler. "
+    "Emit verifiable goal predicates using ONLY these schemas:\n"
+    "- @goal_clear(color=C)\n"
+    "- @goal_contact(color_a=C1, color_b=C2)\n"
+    "- @goal_match_color_count(color_a=C1, color_b=C2)\n"
+    "- @goal_merge(color=C)\n"
+    "- @goal_align_bbox(color_a=C1, color_b=C2)\n"
+    "- @goal_sequence(first_color=C1, then_color=C2)\n"
+    "Use integer color IDs in 0..15 (no c prefix, never background color). "
+    "Output ONLY 1-2 verified `@goal_*` predicates separated by spaces. No prose."
 )
 
 VALID_SYSTEM2_POLICIES: Tuple[str, str] = (
@@ -197,6 +220,8 @@ class System2DeliberationResult:
     subgoal_weights_verified: bool = False
     spatial_map_verified: bool = False
     callosal_embedding: Optional[torch.Tensor] = None
+    verified_goal_rules: List[DSLRule] = field(default_factory=list)
+    executable_goal_heuristic: Optional[Callable[[np.ndarray], float]] = None
 
     def to_legacy_dict(self) -> Dict[str, Any]:
         """Compatibility adapter for telemetry loggers expecting legacy dict fields."""
@@ -496,6 +521,43 @@ def _format_action_key(action_key: Any) -> str:
     return f"A{action_key}"
 
 
+def _format_prior_win_summary(item: Any, idx: int) -> str:
+    if isinstance(item, str):
+        return item.strip()[:80]
+    if isinstance(item, Mapping):
+        lvl = item.get("level", idx)
+        parts: List[str] = []
+        for k_clr in ("cleared_colors", "cleared", "colors_cleared"):
+            vals = item.get(k_clr)
+            if vals:
+                parts.append("clr=" + ",".join(f"c{int(c)}" for c in list(vals)[:4]))
+                break
+        for k_dec in ("decreased_colors", "shrunk_colors"):
+            vals = item.get(k_dec)
+            if vals:
+                parts.append("dec=" + ",".join(f"c{int(c)}" for c in list(vals)[:4]))
+                break
+        for k_cnt in ("contact_pairs", "contacts"):
+            vals = item.get(k_cnt)
+            if vals:
+                pairs_s = ",".join(f"c{int(p[0])}-c{int(p[1])}" for p in list(vals)[:3] if len(p) >= 2)
+                if pairs_s:
+                    parts.append(f"cnt={pairs_s}")
+                break
+        if item.get("merged_colors"):
+            parts.append("mrg=" + ",".join(f"c{int(c)}" for c in list(item["merged_colors"])[:3]))
+        if item.get("matched_count_pairs"):
+            mp = ",".join(f"c{int(p[0])}=c{int(p[1])}" for p in list(item["matched_count_pairs"])[:2] if len(p) >= 2)
+            if mp:
+                parts.append(f"eq={mp}")
+        if item.get("summary") and not parts:
+            parts.append(str(item["summary"])[:60])
+        if not parts:
+            parts.append("win")
+        return f"L{lvl}:" + ",".join(parts)
+    return str(item).strip()[:80]
+
+
 def build_measured_guessed_briefing(
     state_summary: Mapping[str, Any],
     recent_transitions: Sequence[Any],
@@ -503,6 +565,8 @@ def build_measured_guessed_briefing(
     candidate_actions: Sequence[Any],
     max_tokens: int = 380,
     extended_dsl: bool = False,
+    prior_win_summaries: Optional[Sequence[Any]] = None,
+    goal_dsl_mode: bool = False,
 ) -> str:
     """
     Constructs a compact (< 400-token) SARBLOH Measured-Guessed Relational Briefing
@@ -598,8 +662,23 @@ def build_measured_guessed_briefing(
         else:
             cand_lines.append(f"[{idx_k}] {_format_action_key(cand)}")
 
+    # Prior level-win summaries (compact domain-general relational deltas from Levels 1..k)
+    win_parts: List[str] = []
+    if prior_win_summaries:
+        for w_idx, w_item in enumerate(list(prior_win_summaries)[:3]):
+            ws = _format_prior_win_summary(w_item, w_idx)
+            if ws:
+                win_parts.append(ws)
+
     subgoal_block = " ".join(SUBGOAL_ARCHETYPE_LABELS)
-    if extended_dsl:
+    if goal_dsl_mode:
+        dsl_cue = (
+            "GOAL_DSL: @goal_clear(color=C) @goal_contact(color_a=C1,color_b=C2) "
+            "@goal_match_color_count(color_a=C1,color_b=C2) @goal_merge(color=C) "
+            "@goal_align_bbox(color_a=C1,color_b=C2) @goal_sequence(first_color=C1,then_color=C2)"
+        )
+        tail_cue = "Verified @goal_* predicates:"
+    elif extended_dsl:
         dsl_cue = (
             "DSL: @fluent(color=c,op=conserved|delta_pos|delta_neg,action=a) "
             "@latch_guard(action=a,require_color=c,op=gt|eq,value=0,target_color=c2,effect=change|noop|delta_pos|delta_neg) "
@@ -622,6 +701,8 @@ def build_measured_guessed_briefing(
         sections.append("TRANS " + " ; ".join(trans_strs))
     if inv_parts:
         sections.append("INV " + " ; ".join(inv_parts))
+    if win_parts:
+        sections.append("PRIOR_LEVEL_WINS " + " ; ".join(win_parts))
     sections.append("GOALS " + subgoal_block)
     sections.append("CANDS\n" + ("\n".join(cand_lines) if cand_lines else "[0] A1 p=0.00"))
     sections.append(dsl_cue)
@@ -632,13 +713,17 @@ def build_measured_guessed_briefing(
     # Enforce strict token budget (< max_tokens <= 400) by trimming optional OBJ/TRANS/INV first,
     # always preserving GOALS, CANDS, and trailing cue markers for exact span alignment.
     budget = min(395, max(120, int(max_tokens)))
-    while estimate_token_count(briefing) > budget and (len(obj_strs) > 2 or len(trans_strs) > 1 or len(inv_parts) > 1):
+    while estimate_token_count(briefing) > budget and (
+        len(obj_strs) > 2 or len(trans_strs) > 1 or len(inv_parts) > 1 or len(win_parts) > 1
+    ):
         if len(obj_strs) > 2:
             obj_strs.pop()
         elif len(trans_strs) > 1:
             trans_strs.pop(0)
         elif len(inv_parts) > 1:
             inv_parts.pop()
+        elif len(win_parts) > 1:
+            win_parts.pop(0)
         sections = [header]
         if obj_strs:
             sections.append("OBJ " + " ".join(obj_strs))
@@ -646,6 +731,8 @@ def build_measured_guessed_briefing(
             sections.append("TRANS " + " ; ".join(trans_strs))
         if inv_parts:
             sections.append("INV " + " ; ".join(inv_parts))
+        if win_parts:
+            sections.append("PRIOR_LEVEL_WINS " + " ; ".join(win_parts))
         sections.append("GOALS " + subgoal_block)
         sections.append("CANDS\n" + ("\n".join(cand_lines) if cand_lines else "[0] A1 p=0.00"))
         sections.append(dsl_cue)
@@ -660,6 +747,8 @@ def build_measured_guessed_briefing(
             sections.append("OBJ " + " ".join(obj_strs[:2]))
         if trans_strs:
             sections.append("TRANS " + " ; ".join(trans_strs[-1:]))
+        if win_parts:
+            sections.append("PRIOR_LEVEL_WINS " + " ; ".join(win_parts[-1:]))
         sections.append("GOALS " + subgoal_block)
         sections.append("CANDS\n" + "\n".join(cand_lines))
         sections.append(tail_cue)
@@ -858,9 +947,34 @@ def should_wake_system2(
 # ---------------------------------------------------------------------------
 
 _DSL_PATTERN = re.compile(
-    r"@(fluent|latch_guard|hazard_zone|operator_delta|subgoal_match|subgoal|spatial_focus)\s*\(((?:\([^()\n]*\)|[^()\n]){1,280})\)",
+    r"@(fluent|latch_guard|hazard_zone|operator_delta|subgoal_match|subgoal|spatial_focus|"
+    r"goal_clear|goal_contact|goal_match_color_count|goal_merge|goal_align_bbox|goal_sequence)"
+    r"\s*\(((?:\([^()\n]*\)|[^()\n]){1,280})\)",
     flags=re.IGNORECASE,
 )
+
+
+def _parse_color_id(raw: Any) -> Optional[int]:
+    """Parses a 16-color grid integer ID in `[0, 15]` (also tolerating `'c4'` strings)."""
+    if raw is None or isinstance(raw, bool):
+        return None
+    if isinstance(raw, (int, np.integer)):
+        ci = int(raw)
+        return ci if 0 <= ci <= 15 else None
+    if isinstance(raw, (float, np.floating)):
+        if not math.isfinite(float(raw)):
+            return None
+        ci = int(round(float(raw)))
+        return ci if 0 <= ci <= 15 else None
+    s = str(raw).strip().lower()
+    if s.startswith("c") and len(s) >= 2 and s[1:].isdigit():
+        ci = int(s[1:])
+        return ci if 0 <= ci <= 15 else None
+    try:
+        ci = int(round(float(s)))
+        return ci if 0 <= ci <= 15 else None
+    except ValueError:
+        return None
 
 _ACTION6_CALL_RE = re.compile(
     r"^[Aa]?6\s*\(\s*(-?\d+)\s*,\s*(-?\d+)\s*\)$"
@@ -1247,6 +1361,58 @@ def parse_dsl_hypotheses(text: str) -> List[DSLRule]:
                 "weight": float(min(5.0, max(0.05, wf))),
             }
 
+        elif kind in ("goal_clear", "goal_merge"):
+            raw_c = kw.get("color", kw.get("c", pos[0] if len(pos) >= 1 else None))
+            ci = _parse_color_id(raw_c)
+            if ci is None:
+                continue
+            params = {"color": ci}
+            if "weight" in kw or "w" in kw:
+                try:
+                    wf = float(kw.get("weight", kw.get("w", 1.0)))
+                    if wf > 0.0 and math.isfinite(wf):
+                        params["weight"] = float(min(5.0, max(0.05, wf)))
+                except (TypeError, ValueError):
+                    pass
+
+        elif kind in ("goal_contact", "goal_match_color_count", "goal_align_bbox"):
+            raw_a = kw.get("color_a", kw.get("a", kw.get("c1", pos[0] if len(pos) >= 1 else None)))
+            raw_b = kw.get("color_b", kw.get("b", kw.get("c2", pos[1] if len(pos) >= 2 else None)))
+            ca = _parse_color_id(raw_a)
+            cb = _parse_color_id(raw_b)
+            if ca is None or cb is None or ca == cb:
+                continue
+            params = {"color_a": ca, "color_b": cb}
+            if "weight" in kw or "w" in kw:
+                try:
+                    wf = float(kw.get("weight", kw.get("w", 1.0)))
+                    if wf > 0.0 and math.isfinite(wf):
+                        params["weight"] = float(min(5.0, max(0.05, wf)))
+                except (TypeError, ValueError):
+                    pass
+
+        elif kind == "goal_sequence":
+            raw_first = kw.get(
+                "first_color",
+                kw.get("first", kw.get("color_a", kw.get("c1", pos[0] if len(pos) >= 1 else None))),
+            )
+            raw_then = kw.get(
+                "then_color",
+                kw.get("then", kw.get("color_b", kw.get("c2", pos[1] if len(pos) >= 2 else None))),
+            )
+            c1 = _parse_color_id(raw_first)
+            c2 = _parse_color_id(raw_then)
+            if c1 is None or c2 is None or c1 == c2:
+                continue
+            params = {"first_color": c1, "then_color": c2}
+            if "weight" in kw or "w" in kw:
+                try:
+                    wf = float(kw.get("weight", kw.get("w", 1.0)))
+                    if wf > 0.0 and math.isfinite(wf):
+                        params["weight"] = float(min(5.0, max(0.05, wf)))
+                except (TypeError, ValueError):
+                    pass
+
         rule = DSLRule(kind=kind, raw=m.group(0).strip(), params=params)
         sig = rule.signature()
         if sig not in seen:
@@ -1395,17 +1561,382 @@ def _action_matches(rule_action: Any, observed_action: Any) -> bool:
     return False
 
 
+def _boundary_coords(mask: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+    """Returns `(ys, xs)` of 4-connected boundary pixels of a boolean 2D mask (exact for L1 distance)."""
+    if not np.any(mask):
+        empty = np.empty(0, dtype=np.int32)
+        return empty, empty
+    h, w = mask.shape
+    interior = np.zeros_like(mask, dtype=bool)
+    if h >= 3 and w >= 3:
+        interior[1:-1, 1:-1] = (
+            mask[1:-1, 1:-1]
+            & mask[:-2, 1:-1]
+            & mask[2:, 1:-1]
+            & mask[1:-1, :-2]
+            & mask[1:-1, 2:]
+        )
+    bmask = mask & (~interior)
+    if not np.any(bmask):
+        bmask = mask
+    ys, xs = np.nonzero(bmask)
+    return ys.astype(np.int32), xs.astype(np.int32)
+
+
+def _min_l1_distance_masks(mask_a: np.ndarray, mask_b: np.ndarray) -> float:
+    """Exact minimum 4-connected L1 distance between two non-empty boolean 2D masks."""
+    ya, xa = _boundary_coords(mask_a)
+    yb, xb = _boundary_coords(mask_b)
+    if ya.size == 0 or yb.size == 0:
+        return 128.0
+    if ya.size * yb.size > 16384:
+        step_a = max(1, ya.size // 128)
+        step_b = max(1, yb.size // 128)
+        ya, xa = ya[::step_a], xa[::step_a]
+        yb, xb = yb[::step_b], xb[::step_b]
+    dy = np.abs(ya[:, None] - yb[None, :])
+    dx = np.abs(xa[:, None] - xb[None, :])
+    return float(np.min(dy + dx))
+
+
+def _count_color_components_and_min_gap(mask: np.ndarray) -> Tuple[int, float]:
+    """Counts 4-connected components of a boolean mask and returns `(n_cc, min_inter_cc_l1_gap)`."""
+    ys, xs = np.nonzero(mask)
+    if ys.size == 0:
+        return 0, 64.0
+    h, w = mask.shape
+    visited = np.zeros((h, w), dtype=bool)
+    comp_bounds: List[Tuple[np.ndarray, np.ndarray]] = []
+    for y0, x0 in zip(ys.tolist(), xs.tolist()):
+        if visited[y0, x0]:
+            continue
+        stack = [(y0, x0)]
+        visited[y0, x0] = True
+        c_ys: List[int] = []
+        c_xs: List[int] = []
+        while stack:
+            cy, cx = stack.pop()
+            c_ys.append(cy)
+            c_xs.append(cx)
+            if cy > 0 and mask[cy - 1, cx] and not visited[cy - 1, cx]:
+                visited[cy - 1, cx] = True
+                stack.append((cy - 1, cx))
+            if cy + 1 < h and mask[cy + 1, cx] and not visited[cy + 1, cx]:
+                visited[cy + 1, cx] = True
+                stack.append((cy + 1, cx))
+            if cx > 0 and mask[cy, cx - 1] and not visited[cy, cx - 1]:
+                visited[cy, cx - 1] = True
+                stack.append((cy, cx - 1))
+            if cx + 1 < w and mask[cy, cx + 1] and not visited[cy, cx + 1]:
+                visited[cy, cx + 1] = True
+                stack.append((cy, cx + 1))
+        ay = np.asarray(c_ys, dtype=np.int32)
+        ax = np.asarray(c_xs, dtype=np.int32)
+        if ay.size > 64:
+            step = max(1, ay.size // 64)
+            ay, ax = ay[::step], ax[::step]
+        comp_bounds.append((ay, ax))
+    n_cc = len(comp_bounds)
+    if n_cc <= 1:
+        return n_cc, 0.0
+    min_gap = 128.0
+    limit = min(n_cc, 12)
+    for i in range(limit):
+        yi, xi = comp_bounds[i]
+        for j in range(i + 1, limit):
+            yj, xj = comp_bounds[j]
+            d = float(np.min(np.abs(yi[:, None] - yj[None, :]) + np.abs(xi[:, None] - xj[None, :])))
+            if d < min_gap:
+                min_gap = d
+    return n_cc, max(0.0, min_gap - 1.0)
+
+
+def _goal_rule_referenced_colors(rule: DSLRule) -> List[int]:
+    p = rule.params
+    if rule.kind in ("goal_clear", "goal_merge"):
+        c = _parse_color_id(p.get("color"))
+        return [c] if c is not None else []
+    if rule.kind in ("goal_contact", "goal_match_color_count", "goal_align_bbox"):
+        ca = _parse_color_id(p.get("color_a"))
+        cb = _parse_color_id(p.get("color_b"))
+        return [ca, cb] if (ca is not None and cb is not None) else []
+    if rule.kind == "goal_sequence":
+        c1 = _parse_color_id(p.get("first_color"))
+        c2 = _parse_color_id(p.get("then_color"))
+        return [c1, c2] if (c1 is not None and c2 is not None) else []
+    return []
+
+
+def eval_goal_predicate_distance(rule: DSLRule, grid_2d: np.ndarray) -> float:
+    """
+    Evaluates a non-negative executable A* distance heuristic `h(grid) >= 0.0` (`0.0` at goal
+    satisfaction) for any of the 6 DarkSnail v0.5 `@goal_*` predicates.
+    """
+    grid = _normalize_grid_2d(grid_2d)
+    p = rule.params
+    kind = rule.kind
+
+    if kind == "goal_clear":
+        c = int(p["color"])
+        return float(np.count_nonzero(grid == c))
+
+    if kind == "goal_contact":
+        ca, cb = int(p["color_a"]), int(p["color_b"])
+        ma = grid == ca
+        mb = grid == cb
+        na = int(np.count_nonzero(ma))
+        nb = int(np.count_nonzero(mb))
+        if na == 0 and nb == 0:
+            return 128.0
+        if na == 0 or nb == 0:
+            return 0.0
+        min_l1 = _min_l1_distance_masks(ma, mb)
+        return float(max(0.0, min_l1 - 1.0))
+
+    if kind == "goal_match_color_count":
+        ca, cb = int(p["color_a"]), int(p["color_b"])
+        na = int(np.count_nonzero(grid == ca))
+        nb = int(np.count_nonzero(grid == cb))
+        return float(abs(na - nb))
+
+    if kind == "goal_merge":
+        c = int(p["color"])
+        n_cc, min_gap = _count_color_components_and_min_gap(grid == c)
+        if n_cc == 0:
+            return 64.0
+        if n_cc == 1:
+            return 0.0
+        return float((n_cc - 1) * 16.0 + 0.25 * min_gap)
+
+    if kind == "goal_align_bbox":
+        ca, cb = int(p["color_a"]), int(p["color_b"])
+        ya, xa = np.nonzero(grid == ca)
+        yb, xb = np.nonzero(grid == cb)
+        if ya.size == 0 and yb.size == 0:
+            return 128.0
+        if ya.size == 0 or yb.size == 0:
+            return 0.0
+        dist = 0.5 * (
+            abs(int(ya.min()) - int(yb.min()))
+            + abs(int(xa.min()) - int(xb.min()))
+            + abs(int(ya.max()) - int(yb.max()))
+            + abs(int(xa.max()) - int(xb.max()))
+        )
+        return float(dist)
+
+    if kind == "goal_sequence":
+        c1, c2 = int(p["first_color"]), int(p["then_color"])
+        n1 = int(np.count_nonzero(grid == c1))
+        n2 = int(np.count_nonzero(grid == c2))
+        if n1 > 0:
+            return float(64.0 + float(n1) + 0.5 * float(n2))
+        return float(n2)
+
+    raise ValueError(f"Unsupported goal predicate kind: {kind!r}")
+
+
+def _extract_win_frame_pair(item: Any) -> Optional[Tuple[np.ndarray, np.ndarray]]:
+    """Extracts `(F_init, F_win)` from duck-typed prior-win transitions, dicts, or tuples."""
+    if isinstance(item, (tuple, list)):
+        if len(item) == 2 and item[0] is not None and item[1] is not None:
+            return _normalize_grid_2d(item[0]), _normalize_grid_2d(item[1])
+        if len(item) >= 4 and item[0] is not None and item[3] is not None:
+            return _normalize_grid_2d(item[0]), _normalize_grid_2d(item[3])
+        return None
+    if isinstance(item, Mapping):
+        f_init = item.get(
+            "init_frame",
+            item.get("frame_init", item.get("F_init", item.get("prev_frame", item.get("frame_before")))),
+        )
+        f_win = item.get(
+            "win_frame",
+            item.get("frame_win", item.get("F_win", item.get("next_frame", item.get("frame_after")))),
+        )
+        if f_init is not None and f_win is not None:
+            return _normalize_grid_2d(f_init), _normalize_grid_2d(f_win)
+        return None
+    f_init = getattr(
+        item,
+        "init_frame",
+        getattr(item, "frame_init", getattr(item, "prev_frame", getattr(item, "frame_before", None))),
+    )
+    f_win = getattr(
+        item,
+        "win_frame",
+        getattr(item, "frame_win", getattr(item, "next_frame", getattr(item, "frame_after", None))),
+    )
+    if f_init is not None and f_win is not None:
+        return _normalize_grid_2d(f_init), _normalize_grid_2d(f_win)
+    return None
+
+
+def verify_goal_predicate(
+    rule: DSLRule,
+    observed_transitions: Sequence[Any],
+    prior_win_transitions: Optional[Sequence[Any]] = None,
+) -> Tuple[bool, float, int]:
+    """
+    Deterministic Executable Goal-Predicate Verifier (DarkSnail v0.5 Option 4):
+      (a) Prior `level_up` consistency: if prior `level_up` frames `(F_init, F_win)` exist
+          (from `prior_win_transitions` or `level_advanced=True` transitions), enforces
+          `h(F_win) < h(F_init)` or `h(F_win) == 0` on every prior win pair.
+      (b) Grounded non-background presence & controllability: every referenced color must
+          exist on non-background `H_nope` pixels, must not be the dominant background color,
+          and at least one observed non-reset transition must strictly change `h(grid)`
+          (rejecting hallucinated or uncontrollable predicates).
+    """
+    if rule.kind not in GOAL_DSL_KINDS:
+        rule.verified = False
+        rule.retrodiction_accuracy = 0.0
+        rule.support_count = 0
+        return False, 0.0, 0
+
+    ref_colors = _goal_rule_referenced_colors(rule)
+    if not ref_colors or any(not (0 <= c <= 15) for c in ref_colors):
+        rule.verified = False
+        rule.retrodiction_accuracy = 0.0
+        rule.support_count = 0
+        return False, 0.0, 0
+
+    tfs = [_extract_transition_fields(tr) for tr in (observed_transitions or [])]
+    valid_frames: List[np.ndarray] = []
+    first_prev_frame: Optional[np.ndarray] = None
+    for tf in tfs:
+        pf, nf = tf["prev_frame"], tf["next_frame"]
+        if pf is not None:
+            if first_prev_frame is None:
+                first_prev_frame = pf
+            valid_frames.append(pf)
+        if nf is not None:
+            valid_frames.append(nf)
+
+    win_pairs: List[Tuple[np.ndarray, np.ndarray]] = []
+    if prior_win_transitions:
+        for item in prior_win_transitions:
+            pair = _extract_win_frame_pair(item)
+            if pair is not None:
+                win_pairs.append(pair)
+    for tf in tfs:
+        if tf["level_advanced"] and tf["next_frame"] is not None:
+            f_start = first_prev_frame if first_prev_frame is not None else tf["prev_frame"]
+            if f_start is not None:
+                win_pairs.append((f_start, tf["next_frame"]))
+
+    if not valid_frames and not win_pairs:
+        rule.verified = False
+        rule.retrodiction_accuracy = 0.0
+        rule.support_count = 0
+        return False, 0.0, 0
+
+    # Check (b1): all referenced colors must exist on non-background H_nope pixels
+    bg_source = valid_frames[0] if valid_frames else win_pairs[0][0]
+    bg_color = int(np.argmax(np.bincount(bg_source.ravel(), minlength=16)))
+    if any(c == bg_color for c in ref_colors):
+        rule.verified = False
+        rule.retrodiction_accuracy = 0.0
+        rule.support_count = 0
+        return False, 0.0, 0
+
+    presence_frames = valid_frames if valid_frames else [p[0] for p in win_pairs]
+    present_colors: set = set()
+    for fr in presence_frames:
+        present_colors.update(int(c) for c in np.unique(fr))
+    if not all(c in present_colors for c in ref_colors):
+        rule.verified = False
+        rule.retrodiction_accuracy = 0.0
+        rule.support_count = 0
+        return False, 0.0, 0
+
+    # Check (b2): empirical controllability — at least one observed non-reset transition changes h(grid)
+    changed_count = 0
+    for tf in tfs:
+        if tf["reset_occurred"]:
+            continue
+        pf, nf = tf["prev_frame"], tf["next_frame"]
+        if pf is None or nf is None:
+            continue
+        h_prev = eval_goal_predicate_distance(rule, pf)
+        h_next = eval_goal_predicate_distance(rule, nf)
+        if abs(h_next - h_prev) > 1e-6:
+            changed_count += 1
+
+    if changed_count == 0:
+        rule.verified = False
+        rule.retrodiction_accuracy = 0.0
+        rule.support_count = 0
+        return False, 0.0, 0
+
+    # Check (a): prior level_up consistency — h(F_win) < h(F_init) or h(F_win) == 0
+    win_applicable = 0
+    win_matched = 0
+    for f_init, f_win in win_pairs:
+        h_init = eval_goal_predicate_distance(rule, f_init)
+        h_win = eval_goal_predicate_distance(rule, f_win)
+        win_applicable += 1
+        if (h_win < h_init - 1e-6) or (h_win <= 1e-6):
+            win_matched += 1
+
+    if win_applicable > 0 and win_matched < win_applicable:
+        acc_w = float(win_matched) / float(win_applicable)
+        rule.verified = False
+        rule.retrodiction_accuracy = acc_w
+        rule.support_count = changed_count
+        return False, acc_w, changed_count
+
+    support = int(changed_count + win_matched)
+    rule.verified = True
+    rule.retrodiction_accuracy = 1.0
+    rule.support_count = support
+    return True, 1.0, support
+
+
+def compile_executable_goal_heuristic(
+    verified_goal_rules: Sequence[DSLRule],
+) -> Optional[Callable[[np.ndarray], float]]:
+    """
+    Compiles verified `@goal_*` DSL rules into a fast executable A* / best-first heuristic
+    `h(grid_nope) -> float` (`>= 0.0`, `0.0` at goal satisfaction). Returns `None` if no
+    verified `@goal_*` rules are active.
+    """
+    active_rules = [
+        r
+        for r in verified_goal_rules
+        if r.kind in GOAL_DSL_KINDS
+        and r.verified
+        and r.support_count >= 1
+        and r.retrodiction_accuracy >= 1.0 - 1e-9
+    ]
+    if not active_rules:
+        return None
+
+    weights = [float(r.params.get("weight", 1.0)) for r in active_rules]
+    w_sum = max(1e-6, sum(weights))
+    norm_rules = tuple((r, w / w_sum) for r, w in zip(active_rules, weights))
+
+    def _goal_heuristic(grid_2d: np.ndarray) -> float:
+        g = _normalize_grid_2d(grid_2d)
+        total = 0.0
+        for r, w_norm in norm_rules:
+            total += w_norm * eval_goal_predicate_distance(r, g)
+        return float(max(0.0, total))
+
+    setattr(_goal_heuristic, "rules", tuple(active_rules))
+    setattr(_goal_heuristic, "rule_signatures", tuple(r.signature() for r in active_rules))
+    return _goal_heuristic
+
+
 def verify_hypothesis_retrodiction(
     rule: DSLRule,
     transition_buffer: Sequence[Any],
     *,
     strict_retrodiction: bool = False,
+    prior_win_transitions: Optional[Sequence[Any]] = None,
 ) -> Tuple[bool, float, int]:
     """
     Deterministic 100% Retrodiction Verifier (Kepler, arXiv:2610.00834).
 
-    Checks any proposed `@fluent`, `@latch_guard`, `@hazard_zone`, `@operator_delta`, or
-    `@subgoal_match` hypothesis against EVERY applicable observed transition in
+    Checks any proposed `@fluent`, `@latch_guard`, `@hazard_zone`, `@operator_delta`,
+    `@subgoal_match`, or `@goal_*` hypothesis against EVERY applicable observed transition in
     `transition_buffer`. A rule is accepted ONLY IF:
       - `support_count >= 1` (at least one non-vacuous applicable empirical observation), AND
       - `matched_count == support_count` (strict 100.0% retrodiction accuracy, zero counterexamples).
@@ -1413,7 +1944,14 @@ def verify_hypothesis_retrodiction(
     When `strict_retrodiction=True` (`system2_policy="retrodiction_compiler"`), geometric
     `@subgoal` and `@spatial_focus` rules ALSO require non-trivial empirical transition support
     (`support_count >= 1`) and 100.0% non-reset consistency across `transition_buffer`.
+    Dispatches `@goal_*` rules directly to `verify_goal_predicate`.
     """
+    if rule.kind in GOAL_DSL_KINDS:
+        return verify_goal_predicate(
+            rule,
+            transition_buffer,
+            prior_win_transitions=prior_win_transitions,
+        )
     if rule.kind in ("subgoal", "spatial_focus"):
         p = rule.params
         if rule.kind == "subgoal":
@@ -1828,13 +2366,17 @@ def verify_rules_batch(
     transition_buffer: Sequence[Any],
     *,
     strict_retrodiction: bool = False,
+    prior_win_transitions: Optional[Sequence[Any]] = None,
 ) -> Tuple[List[DSLRule], List[DSLRule]]:
     """Partitions parsed DSL rules into `(verified_rules, rejected_rules)`."""
     verified: List[DSLRule] = []
     rejected: List[DSLRule] = []
     for r in rules:
         ok, _, _ = verify_hypothesis_retrodiction(
-            r, transition_buffer, strict_retrodiction=strict_retrodiction
+            r,
+            transition_buffer,
+            strict_retrodiction=strict_retrodiction,
+            prior_win_transitions=prior_win_transitions,
         )
         if ok:
             verified.append(r)
@@ -2772,6 +3314,7 @@ class Arc3System2Bridge:
         system2_mode: str = "multimodal",
         system2_policy: str = "prior_injection",
         enable_prior_injection: Optional[bool] = None,
+        goal_dsl_mode: bool = False,
         seed: int = 1729,
     ):
         if enable_prior_injection is not None:
@@ -2803,6 +3346,7 @@ class Arc3System2Bridge:
         self.ontology_threshold = float(ontology_threshold)
         self.stall_steps_threshold = int(stall_steps_threshold)
         self.system2_mode = str(system2_mode)
+        self.goal_dsl_mode = bool(goal_dsl_mode)
         self.seed = int(seed)
 
         self.ontology_tracker = OpineOntologyTracker()
@@ -2812,6 +3356,7 @@ class Arc3System2Bridge:
             seed=self.seed,
         )
         self.verified_rules: List[DSLRule] = []
+        self.verified_goal_rules: List[DSLRule] = []
         self.rejected_rules_count: int = 0
         self.failure_buffer: deque = deque(maxlen=64)
         self.calls_made: int = 0
@@ -2834,10 +3379,11 @@ class Arc3System2Bridge:
             self.hook_layer = int(hook_layer)
 
     def reset_level_state(self) -> None:
-        """Clears per-level counters & level-local geometry/action rules while preserving cross-level Stiefel alignment & `@fluent` invariants."""
+        """Clears per-level counters & level-local rules while preserving cross-level Stiefel alignment & `@fluent` invariants."""
         self.calls_this_level = 0
         self.ontology_tracker.reset()
         self.verified_rules = [r for r in self.verified_rules if r.kind == "fluent"]
+        self.verified_goal_rules.clear()
 
     def should_wake(
         self,
@@ -2888,12 +3434,15 @@ class Arc3System2Bridge:
         invariants: Mapping[str, Any] | Sequence[Any],
         candidate_actions: Sequence[Any],
         extended_dsl: Optional[bool] = None,
+        prior_win_summaries: Optional[Sequence[Any]] = None,
+        goal_dsl_mode: Optional[bool] = None,
     ) -> str:
         use_ext = (
             (self.system2_policy == "retrodiction_compiler")
             if extended_dsl is None
             else bool(extended_dsl)
         )
+        use_goal = self.goal_dsl_mode if goal_dsl_mode is None else bool(goal_dsl_mode)
         return build_measured_guessed_briefing(
             state_summary=state_summary,
             recent_transitions=recent_transitions,
@@ -2901,6 +3450,8 @@ class Arc3System2Bridge:
             candidate_actions=candidate_actions,
             max_tokens=self.briefing_max_tokens,
             extended_dsl=use_ext,
+            prior_win_summaries=prior_win_summaries,
+            goal_dsl_mode=use_goal,
         )
 
     def record_failure_episode(
@@ -2934,6 +3485,12 @@ class Arc3System2Bridge:
     def get_verified_rules(self) -> List[DSLRule]:
         return list(self.verified_rules)
 
+    def get_verified_goal_rules(self) -> List[DSLRule]:
+        return list(self.verified_goal_rules)
+
+    def get_executable_goal_heuristic(self) -> Optional[Callable[[np.ndarray], float]]:
+        return compile_executable_goal_heuristic(self.verified_goal_rules)
+
     def _encode_inputs(
         self,
         briefing: str,
@@ -2941,17 +3498,20 @@ class Arc3System2Bridge:
         device: torch.device,
         *,
         include_dsl_system_prompt: bool = False,
+        goal_dsl_mode: bool = False,
     ) -> Tuple[Dict[str, Any], bool]:
         """Encodes multimodal or text-only inputs safely for HuggingFace or mock models."""
         used_image = False
         enc: Any = None
-        if include_dsl_system_prompt and RETRODICTION_DSL_SYSTEM_PROMPT not in briefing:
-            body_text = f"{RETRODICTION_DSL_SYSTEM_PROMPT}\n\n{briefing}"
+        sys_prompt = GOAL_DSL_SYSTEM_PROMPT if goal_dsl_mode else RETRODICTION_DSL_SYSTEM_PROMPT
+        use_sys = bool(include_dsl_system_prompt or goal_dsl_mode)
+        if use_sys and sys_prompt not in briefing:
+            body_text = f"{sys_prompt}\n\n{briefing}"
         else:
             body_text = briefing
         prompt_text = (
             f"{body_text}\nDSL Rules:\n"
-            if include_dsl_system_prompt and not body_text.rstrip().endswith("DSL Rules:")
+            if use_sys and not body_text.rstrip().endswith("DSL Rules:")
             else body_text
         )
         if self.processor is not None and image is not None and self.system2_mode == "multimodal":
@@ -2998,7 +3558,7 @@ class Arc3System2Bridge:
         if enc is None:
             tok = self.tokenizer if self.tokenizer is not None else getattr(self.processor, "tokenizer", None)
             if (
-                include_dsl_system_prompt
+                use_sys
                 and tok is not None
                 and hasattr(tok, "apply_chat_template")
                 and callable(tok.apply_chat_template)
@@ -3023,7 +3583,7 @@ class Arc3System2Bridge:
                         prompt_text = templated_txt
                 except Exception:
                     pass
-            elif not include_dsl_system_prompt:
+            elif not use_sys:
                 prompt_text = briefing
             if tok is not None:
                 try:
@@ -3111,6 +3671,9 @@ class Arc3System2Bridge:
         wake_reason: str = "explicit",
         system2_policy: Optional[str] = None,
         return_callosal_embedding: bool = False,
+        prior_win_transitions: Optional[Sequence[Any]] = None,
+        prior_win_summaries: Optional[Sequence[Any]] = None,
+        goal_dsl_mode: Optional[bool] = None,
     ) -> System2DeliberationResult:
         """
         Executes a full grounded multimodal System-2 deliberation pass and returns a calibrated
@@ -3126,6 +3689,7 @@ class Arc3System2Bridge:
                 f"Unsupported system2_policy={active_policy!r}; expected one of {VALID_SYSTEM2_POLICIES}"
             )
         is_retro_compiler = active_policy == "retrodiction_compiler"
+        active_goal_dsl = self.goal_dsl_mode if goal_dsl_mode is None else bool(goal_dsl_mode)
 
         grid = _normalize_grid_2d(grid_64x64)
         h_grid, w_grid = grid.shape
@@ -3145,6 +3709,8 @@ class Arc3System2Bridge:
             invariants=inv_payload,
             candidate_actions=cands_list,
             extended_dsl=is_retro_compiler,
+            prior_win_summaries=prior_win_summaries,
+            goal_dsl_mode=active_goal_dsl,
         )
         approx_tokens = estimate_token_count(briefing)
 
@@ -3155,6 +3721,7 @@ class Arc3System2Bridge:
         action_priors: Dict[Any, float] = {}
 
         if self.lh_model is None or self.system2_mode == "symbolic_offline":
+            exec_goal_off = compile_executable_goal_heuristic(self.verified_goal_rules)
             if is_retro_compiler:
                 compiled_off = compile_retrodiction_guidance(
                     grid,
@@ -3178,12 +3745,19 @@ class Arc3System2Bridge:
                     blueprint_image=blueprint_img,
                     z_H_modulated=z_H_super,
                     stiefel_orthogonality_error=self.stiefel_aligner.orthogonality_error(),
-                    diagnostics={"mode": "symbolic_offline", "system2_policy": active_policy},
+                    diagnostics={
+                        "mode": "symbolic_offline",
+                        "system2_policy": active_policy,
+                        "goal_dsl_mode": active_goal_dsl,
+                        "verified_goal_rules_count": len(self.verified_goal_rules),
+                    },
                     system2_policy=active_policy,
                     verified_action_vetoes=compiled_off["verified_action_vetoes"],
                     verified_action_bonuses=compiled_off["verified_action_bonuses"],
                     subgoal_weights_verified=compiled_off["subgoal_weights_verified"],
                     spatial_map_verified=compiled_off["spatial_map_verified"],
+                    verified_goal_rules=list(self.verified_goal_rules),
+                    executable_goal_heuristic=exec_goal_off,
                 )
                 self.last_result = res
                 return res
@@ -3206,8 +3780,15 @@ class Arc3System2Bridge:
                 blueprint_image=blueprint_img,
                 z_H_modulated=z_H_super,
                 stiefel_orthogonality_error=self.stiefel_aligner.orthogonality_error(),
-                diagnostics={"mode": "symbolic_offline", "system2_policy": active_policy},
+                diagnostics={
+                    "mode": "symbolic_offline",
+                    "system2_policy": active_policy,
+                    "goal_dsl_mode": active_goal_dsl,
+                    "verified_goal_rules_count": len(self.verified_goal_rules),
+                },
                 system2_policy=active_policy,
+                verified_goal_rules=list(self.verified_goal_rules),
+                executable_goal_heuristic=exec_goal_off,
             )
             self.last_result = res
             return res
@@ -3230,6 +3811,7 @@ class Arc3System2Bridge:
             blueprint_img,
             dev,
             include_dsl_system_prompt=is_retro_compiler,
+            goal_dsl_mode=active_goal_dsl,
         )
         tok_for_spans = self.tokenizer if self.tokenizer is not None else getattr(self.processor, "tokenizer", None)
 
@@ -3450,14 +4032,24 @@ class Arc3System2Bridge:
         if raw_generation:
             parsed_rules = parse_dsl_hypotheses(raw_generation)
             new_verified, new_rejected = verify_rules_batch(
-                parsed_rules, trans_list, strict_retrodiction=is_retro_compiler
+                parsed_rules,
+                trans_list,
+                strict_retrodiction=is_retro_compiler,
+                prior_win_transitions=prior_win_transitions,
             )
             self.rejected_rules_count += len(new_rejected)
             existing_sigs = {r.signature() for r in self.verified_rules}
+            existing_goal_sigs = {r.signature() for r in self.verified_goal_rules}
             for vr in new_verified:
-                if vr.signature() not in existing_sigs:
+                sig_vr = vr.signature()
+                if sig_vr not in existing_sigs:
                     self.verified_rules.append(vr)
-                    existing_sigs.add(vr.signature())
+                    existing_sigs.add(sig_vr)
+                if vr.kind in GOAL_DSL_KINDS and sig_vr not in existing_goal_sigs:
+                    self.verified_goal_rules.append(vr)
+                    existing_goal_sigs.add(sig_vr)
+
+        exec_goal_h = compile_executable_goal_heuristic(self.verified_goal_rules)
 
         if is_retro_compiler:
             compiled = compile_retrodiction_guidance(
@@ -3488,6 +4080,7 @@ class Arc3System2Bridge:
                 stiefel_orthogonality_error=self.stiefel_aligner.orthogonality_error(),
                 diagnostics={
                     "system2_policy": active_policy,
+                    "goal_dsl_mode": active_goal_dsl,
                     "used_image": used_image,
                     "skipped_blank_ablation": skipped_blank_ablation,
                     "skipped_unused_prefill": skip_unused_prefill,
@@ -3495,6 +4088,7 @@ class Arc3System2Bridge:
                     "num_components": len(comp_list),
                     "new_verified_count": len(new_verified),
                     "new_rejected_count": len(new_rejected),
+                    "verified_goal_rules_count": len(self.verified_goal_rules),
                     "verified_veto_count": len(compiled["verified_action_vetoes"]),
                     "verified_bonus_count": len(compiled["verified_action_bonuses"]),
                     "calls_made": self.calls_made,
@@ -3506,6 +4100,8 @@ class Arc3System2Bridge:
                 subgoal_weights_verified=compiled["subgoal_weights_verified"],
                 spatial_map_verified=compiled["spatial_map_verified"],
                 callosal_embedding=callosal_embedding,
+                verified_goal_rules=list(self.verified_goal_rules),
+                executable_goal_heuristic=exec_goal_h,
             )
             self.last_result = res
             return res
@@ -3588,6 +4184,7 @@ class Arc3System2Bridge:
             stiefel_orthogonality_error=self.stiefel_aligner.orthogonality_error(),
             diagnostics={
                 "system2_policy": active_policy,
+                "goal_dsl_mode": active_goal_dsl,
                 "used_image": used_image,
                 "vision_confidence": vision_conf,
                 "skipped_unused_prefill": False,
@@ -3595,6 +4192,7 @@ class Arc3System2Bridge:
                 "num_components": len(comp_list),
                 "new_verified_count": len(new_verified),
                 "new_rejected_count": len(new_rejected),
+                "verified_goal_rules_count": len(self.verified_goal_rules),
                 "calls_made": self.calls_made,
                 "calls_this_level": self.calls_this_level,
             },
@@ -3602,6 +4200,8 @@ class Arc3System2Bridge:
             subgoal_weights_verified=True,
             spatial_map_verified=True,
             callosal_embedding=callosal_embedding,
+            verified_goal_rules=list(self.verified_goal_rules),
+            executable_goal_heuristic=exec_goal_h,
         )
         self.last_result = res
         return res
@@ -3611,6 +4211,8 @@ __all__ = [
     "ARC3_PALETTE_RGB",
     "SUBGOAL_ARCHETYPE_LABELS",
     "RETRODICTION_DSL_SYSTEM_PROMPT",
+    "GOAL_DSL_KINDS",
+    "GOAL_DSL_SYSTEM_PROMPT",
     "VALID_SYSTEM2_POLICIES",
     "BlueprintComponent",
     "DSLRule",
@@ -3626,6 +4228,9 @@ __all__ = [
     "build_measured_guessed_briefing",
     "should_wake_system2",
     "parse_dsl_hypotheses",
+    "eval_goal_predicate_distance",
+    "verify_goal_predicate",
+    "compile_executable_goal_heuristic",
     "verify_hypothesis_retrodiction",
     "verify_rules_batch",
     "compile_retrodiction_guidance",

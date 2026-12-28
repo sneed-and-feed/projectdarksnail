@@ -846,3 +846,172 @@ def test_should_wake_system2_strict_selective_filter_semantics():
         jepa_gate_strict=False,
     )
     assert w_add is True and r_add == "vljepa_callosal_shift"
+
+
+def test_executable_goal_dsl_parse_verify_compile_and_cli_flags():
+    """Verifies DarkSnail v0.5 Option 4: all 6 `@goal_*` predicates, verification, compilation, briefing, & CLI."""
+    from darksnail.arc3_system2 import (
+        GOAL_DSL_KINDS,
+        GOAL_DSL_SYSTEM_PROMPT,
+        build_measured_guessed_briefing,
+        compile_executable_goal_heuristic,
+        eval_goal_predicate_distance,
+        verify_goal_predicate,
+    )
+
+    assert len(GOAL_DSL_KINDS) == 6
+    for pred in (
+        "@goal_clear",
+        "@goal_contact",
+        "@goal_match_color_count",
+        "@goal_merge",
+        "@goal_align_bbox",
+        "@goal_sequence",
+    ):
+        assert pred in GOAL_DSL_SYSTEM_PROMPT
+
+    # 1. Parse all 6 schemas cleanly
+    all_six_text = " ".join(
+        [
+            "@goal_clear(color=3)",
+            "@goal_contact(color_a=2, color_b=5)",
+            "@goal_match_color_count(color_a=4, color_b=6)",
+            "@goal_merge(color=7)",
+            "@goal_align_bbox(color_a=2, color_b=5)",
+            "@goal_sequence(first_color=8, then_color=9)",
+        ]
+    )
+    parsed = parse_dsl_hypotheses(all_six_text)
+    assert [r.kind for r in parsed] == list(GOAL_DSL_KINDS)
+
+    # 2. Construct synthetic 64x64 grids verifying monotone distance -> 0.0 at goal for every predicate
+    f_init = np.zeros((64, 64), dtype=np.int32)
+    f_init[10:12, 10:12] = 2   # ego / mover
+    f_init[10:12, 20:22] = 5   # target
+    f_init[30:32, 30:32] = 3   # clearable anomaly
+    f_init[40:42, 10:12] = 4   # 4 px of color 4
+    f_init[40:42, 20:24] = 6   # 8 px of color 6
+    f_init[50:52, 10:12] = 7   # component 1 of color 7
+    f_init[50:52, 18:20] = 7   # component 2 of color 7
+    f_init[5:7, 50:52] = 8     # stage-1 key color 8
+    f_init[15:17, 50:52] = 9   # stage-2 door color 9
+
+    f_mid = f_init.copy()
+    f_mid[10:12, 10:12] = 0
+    f_mid[10:12, 14:16] = 2    # color 2 moved closer to color 5
+    f_mid[30:31, 30:32] = 0    # color 3 shrank
+    f_mid[40:42, 12:13] = 4    # color 4 grew toward color 6 count
+    f_mid[50:52, 18:20] = 0
+    f_mid[50:52, 14:16] = 7    # color 7 blobs moved closer
+    f_mid[5:7, 50:52] = 0      # stage-1 color 8 cleared!
+
+    f_win = f_mid.copy()
+    f_win[10:12, 14:16] = 0
+    f_win[10:12, 18:20] = 2    # adjacent to color 5 (contact=0)
+    f_win[30:32, 30:32] = 0    # color 3 cleared (clear=0)
+    f_win[40:42, 12:14] = 4    # count(4)==8==count(6) (match=0)
+    f_win[50:52, 12:14] = 7    # color 7 merged into 1 component (merge=0)
+    f_win[15:17, 50:52] = 0    # stage-2 color 9 cleared (sequence=0)
+
+    f_win_align = f_win.copy()
+    f_win_align[10:12, 18:20] = 0
+    f_win_align[10:12, 20:22] = 2  # overlaid color 5 -> align_bbox=0
+
+    obs_trs = [
+        ObservedTransition("s0", 4, "s1", prev_frame=f_init, next_frame=f_mid),
+        ObservedTransition("s1", 4, "s2", prev_frame=f_mid, next_frame=f_win, level_advanced=True),
+    ]
+    prior_wins = [{"init_frame": f_init, "win_frame": f_win}]
+
+    # Check exact distances & strict decrease from f_init -> f_mid -> f_win
+    by_kind = {r.kind: r for r in parsed}
+    assert eval_goal_predicate_distance(by_kind["goal_clear"], f_init) == 4.0
+    assert eval_goal_predicate_distance(by_kind["goal_clear"], f_mid) == 2.0
+    assert eval_goal_predicate_distance(by_kind["goal_clear"], f_win) == 0.0
+
+    assert eval_goal_predicate_distance(by_kind["goal_contact"], f_init) > eval_goal_predicate_distance(by_kind["goal_contact"], f_mid)
+    assert eval_goal_predicate_distance(by_kind["goal_contact"], f_win) == 0.0
+
+    assert eval_goal_predicate_distance(by_kind["goal_match_color_count"], f_init) == 4.0
+    assert eval_goal_predicate_distance(by_kind["goal_match_color_count"], f_win) == 0.0
+
+    assert eval_goal_predicate_distance(by_kind["goal_merge"], f_init) > eval_goal_predicate_distance(by_kind["goal_merge"], f_mid)
+    assert eval_goal_predicate_distance(by_kind["goal_merge"], f_win) == 0.0
+
+    assert eval_goal_predicate_distance(by_kind["goal_align_bbox"], f_init) > eval_goal_predicate_distance(by_kind["goal_align_bbox"], f_win)
+    assert eval_goal_predicate_distance(by_kind["goal_align_bbox"], f_win_align) == 0.0
+
+    assert eval_goal_predicate_distance(by_kind["goal_sequence"], f_init) > 64.0
+    assert eval_goal_predicate_distance(by_kind["goal_sequence"], f_mid) == 4.0
+    assert eval_goal_predicate_distance(by_kind["goal_sequence"], f_win) == 0.0
+
+    # 3. Verification accepts all 6 true predicates (both direct & via verify_hypothesis_retrodiction dispatch!)
+    for r in parsed:
+        ok, acc, sup = verify_goal_predicate(r, obs_trs, prior_wins)
+        assert ok is True and acc == 1.0 and sup >= 2
+        ok2, acc2, _ = verify_hypothesis_retrodiction(r, obs_trs, strict_retrodiction=True)
+        assert ok2 is True and acc2 == 1.0
+
+    # Rejects background color, absent/hallucinated color, uncontrollable static color, & anti-win predicate
+    f_static = f_init.copy()
+    f_static[60:62, 60:62] = 11  # never changes
+    f_mid_s = f_mid.copy(); f_mid_s[60:62, 60:62] = 11
+    f_win_s = f_win.copy(); f_win_s[60:62, 60:62] = 11
+    obs_s = [ObservedTransition("s0", 4, "s1", prev_frame=f_static, next_frame=f_mid_s)]
+    prior_s = [{"init_frame": f_static, "win_frame": f_win_s}]
+
+    bad_bg = parse_dsl_hypotheses("@goal_clear(color=0)")[0]
+    bad_absent = parse_dsl_hypotheses("@goal_clear(color=14)")[0]
+    bad_static = parse_dsl_hypotheses("@goal_clear(color=11)")[0]
+    bad_antiwin = parse_dsl_hypotheses("@goal_clear(color=4)")[0]  # color 4 GREW from 4 -> 8 on win!
+    for bad in (bad_bg, bad_absent, bad_static, bad_antiwin):
+        ok_b, _, _ = verify_goal_predicate(bad, obs_s, prior_s)
+        assert ok_b is False
+
+    # 4. Compile executable heuristic + end-to-end Arc3System2Bridge.deliberate(goal_dsl_mode=True)
+    h_fn = compile_executable_goal_heuristic(parsed)
+    assert h_fn is not None
+    assert h_fn(f_init) > h_fn(f_mid) > h_fn(f_win) >= 0.0
+
+    brief = build_measured_guessed_briefing(
+        state_summary={"level": 1, "step": 10, "state_hash": "abc12345"},
+        recent_transitions=obs_trs,
+        invariants={},
+        candidate_actions=[(0.8, 1, None), (0.7, 4, None)],
+        prior_win_summaries=[{"level": 0, "cleared_colors": [3], "contact_pairs": [(2, 5)]}],
+        goal_dsl_mode=True,
+    )
+    assert "PRIOR_LEVEL_WINS" in brief and "L0:clr=c3,cnt=c2-c5" in brief
+    assert "Verified @goal_* predicates:" in brief
+
+    tok = _SyntheticTokenizer()
+    stub = _NoisyVLMStub(generated_text="@goal_clear(color=3) @goal_contact(color_a=2, color_b=5)")
+    bridge = Arc3System2Bridge(
+        lh_model=stub,
+        tokenizer=tok,
+        hook_layer=2,
+        system2_mode="text_only",
+        system2_policy="retrodiction_compiler",
+        goal_dsl_mode=True,
+    )
+    res = bridge.deliberate(
+        grid_64x64=f_mid,
+        candidate_actions=[(0.8, 1, None), (0.7, 4, None)],
+        state_summary={"level": 1, "step": 10, "state_hash": "s1"},
+        recent_transitions=obs_trs,
+        prior_win_transitions=prior_wins,
+        prior_win_summaries=[{"level": 0, "cleared_colors": [3]}],
+    )
+    assert GOAL_DSL_SYSTEM_PROMPT in bridge._last_encoded_text
+    assert len(res.verified_goal_rules) == 2
+    assert res.executable_goal_heuristic is not None
+    assert res.executable_goal_heuristic(f_init) > res.executable_goal_heuristic(f_win) == 0.0
+    assert res.diagnostics["verified_goal_rules_count"] == 2
+
+    # 5. CLI flags `--enable-v05-stall-solver` and `--enable-vlm-goal-dsl`
+    mod = _load_eval_cli_module()
+    parser = mod.build_arg_parser()
+    a_def = parser.parse_args([])
+    assert a_def.enable_v05_stall_solver is False and a_def.enable_vlm_goal_dsl is False
+    a_v05 = parser.parse_args(["--enable-v05-stall-solver", "--enable-vlm-goal-dsl"])
+    assert a_v05.enable_v05_stall_solver is True and a_v05.enable_vlm_goal_dsl is True
