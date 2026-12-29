@@ -1,0 +1,46 @@
+{
+  "skipped": false,
+  "resolved_model_source": "/mnt/models/gemma-4-31B-it",
+  "model_source": "gcs",
+  "model_is_local": true,
+  "gcs_model_uri": "gs://darksnail-gpu-gen-lang-client-0071781906/gemma-4-31B-it",
+  "model_class": "Gemma4ForConditionalGeneration",
+  "load_elapsed_sec": 1134.93,
+  "vram_allocated_gib": 58.259,
+  "tmpfs_delta_bytes": 2166,
+  "loader_telemetry": {
+    "elapsed_sec": 1131.1694,
+    "bytes_loaded": 62546338248,
+    "throughput_mb_s": 52.732009,
+    "num_shards": 2,
+    "num_range_requests": 571,
+    "chunk_size_bytes": 134217728,
+    "loader_mode": "gcs_sdk_parallel",
+    "model_class_resolved": "Gemma4ForConditionalGeneration",
+    "num_tensors_loaded": 1188,
+    "unexpected_keys_count": 0,
+    "materialized_meta_buffers": [
+      "model.vision_tower.encoder.rotary_emb.inv_freq",
+      "model.vision_tower.encoder.rotary_emb.original_inv_freq",
+      "model.language_model.embed_tokens.embed_scale",
+      "model.language_model.rotary_emb.full_attention_inv_freq",
+      "model.language_model.rotary_emb.full_attention_original_inv_freq",
+      "model.language_model.rotary_emb.sliding_attention_inv_freq",
+      "model.language_model.rotary_emb.sliding_attention_original_inv_freq"
+    ],
+    "device": "cuda:0",
+    "torch_dtype": "torch.bfloat16",
+    "max_workers": 16,
+    "max_inflight_chunks": 20,
+    "gcs_model_uri": "gs://darksnail-gpu-gen-lang-client-0071781906/gemma-4-31B-it"
+  },
+  "pinned_v04_jepa": {
+    "path": "checkpoints/jepa_v04/spherical_fork_jepa_v04_wide.safetensors",
+    "bytes": 20805100,
+    "sha256": "2c0a3ee5d655212a7d19761fd1e8f9d5d968c6306fac3f9943e6987db7dfbb64",
+    "sha256_verified": true,
+    "backbone_mode": "wide",
+    "tau_wake": 0.58905,
+    "drift_risk_threshold": 0.89711
+  }
+}

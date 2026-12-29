@@ -1,0 +1,29 @@
+{
+  "timestamp_utc": "20261229_104551",
+  "repo_root": "/workspace/darksnail",
+  "input_notebook": "/workspace/darksnail/notebooks/darksnail_v06_macro_causal_colab.ipynb",
+  "cell_count": 15,
+  "executed_notebook": "/tmp/darksnail_run/darksnail_v06_macro_causal_colab_executed_20261229_104551.ipynb",
+  "output_dir": "/tmp/darksnail_run",
+  "model_source": "local_dir:/mnt/models/gemma-4-31B-it",
+  "gcs_upload": "gs://darksnail-gpu-gen-lang-client-0071781906/darksnail-runs/v061b-macro-causal-phase2",
+  "kernel": "python3",
+  "timeout_sec": -1,
+  "parameters": {
+    "SMOKE_TEST": false,
+    "ARC3_SEED": 0,
+    "MAX_ACTIONS": 1000,
+    "RUN_GOAL_LORA_TRAIN": false,
+    "PRETRAINED_V06_LORA_PATH": "/mnt/models/darksnail-runs/v061-macro-causal-full/gemma4_arc3_v061_goal_dsl_stiefel_lora.safetensors",
+    "MODEL_SOURCE": "gcs",
+    "MOUNT_GOOGLE_DRIVE": false,
+    "GCS_MODEL_URI": "gs://darksnail-gpu-gen-lang-client-0071781906/gemma-4-31B-it"
+  },
+  "dry_run": false,
+  "status": "success",
+  "engine": "papermill",
+  "elapsed_sec": 4002.88,
+  "html_exported": true,
+  "html_path": "/tmp/darksnail_run/darksnail_v06_macro_causal_colab_executed_20261229_104551.html",
+  "error": null
+}
