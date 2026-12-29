@@ -17179,9 +17179,9 @@ class DarkSnailArc3Agent:
         v05_stall_step_threshold: int = 240,
         v05_stall_reset_threshold: int = 6,
         enable_v06_macro_causal: bool = False,
-        v06_adaptive_stall_min_steps: int = 180,
+        v06_adaptive_stall_min_steps: int = 320,
         v06_saturation_window: int = 48,
-        v06_saturation_max_unique: int = 3,
+        v06_saturation_max_unique: int = 12,
     ):
         self.max_actions = int(max_actions)
         self.initial_medoid_budget = int(initial_medoid_budget)
@@ -17263,7 +17263,7 @@ class DarkSnailArc3Agent:
                 max_macro_depth=5,
                 beam_width=10,
                 max_primitive_len=64,
-                time_budget_ms=40.0,
+                time_budget_ms=500.0,
             )
 
         self.lh_model: Optional[nn.Module] = None
@@ -17385,7 +17385,11 @@ class DarkSnailArc3Agent:
                 self.v05_activations_count += 1
             return bool(self.v05_stall_active)
 
-        # v0.6 Adaptive Saturation + Early Reset + Verified-VLM-Goal Wake (Level 2+ only):
+        # v0.6.1 Hard-Stall Isolation (Level 2+ only):
+        # Reset-based hard stall reverts strictly to v0.5 thresholds (`v05_stall_reset_threshold=6` /
+        # `zero_nov_streak >= 3`). Adaptive saturation activates ONLY on zero-reset stagnation plateaus
+        # (`resets == 0`, `step >= 320`, `steps_since_progress >= 160`, `unique_hashes <= 12`, `delta_trop == 0`).
+        # Soft non-stall VLM guidance is handled separately in `_score_frontier_subset` (zero tabu/click-flood).
         if is_pure_click:
             trigger_v05 = bool(self.v05_level_resets >= 4 or self.level_step_count >= 190)
         else:
@@ -17400,41 +17404,19 @@ class DarkSnailArc3Agent:
         trigger_sat = False
         win = self._v06_saturation_window
         if (
-            self.level_step_count >= self.v06_adaptive_stall_min_steps
+            self.v05_level_resets == 0
+            and self.level_step_count >= max(320, self.v06_adaptive_stall_min_steps)
+            and self.steps_since_progress >= 160
             and len(win) >= self.v06_saturation_window
-            and (
-                self.v05_level_resets == 0
-                or zero_nov_streak >= 1
-                or self.steps_since_progress >= 96
-            )
         ):
             unique_hashes = len({item[0] for item in win})
             delta_trop = int(win[-1][1]) - int(win[0][1])
             if unique_hashes <= self.v06_saturation_max_unique and delta_trop == 0:
                 trigger_sat = True
-        trigger_early_reset = bool(self.v05_level_resets >= 3 and zero_nov_streak >= 2)
-        trigger_vlm_wake = bool(
-            self.level_step_count >= self.v06_adaptive_stall_min_steps
-            and self.v05_vlm_goal_heuristic is not None
-            and self.steps_since_progress >= self.v06_saturation_window
-        )
-        trigger_long_no_reset = bool(
-            self.level_step_count >= 460
-            and self.v05_level_resets == 0
-            and self.steps_since_progress >= self.v06_saturation_window
-        )
-        if (
-            trigger_v05
-            or trigger_sat
-            or trigger_early_reset
-            or trigger_vlm_wake
-            or trigger_long_no_reset
-        ):
+        if trigger_v05 or trigger_sat:
             self.v05_stall_active = True
             self.v05_activations_count += 1
-            if not trigger_v05 and (
-                trigger_sat or trigger_early_reset or trigger_vlm_wake or trigger_long_no_reset
-            ):
+            if not trigger_v05 and trigger_sat:
                 self.v06_adaptive_saturation_triggers += 1
         return bool(self.v05_stall_active)
 
@@ -17958,11 +17940,29 @@ class DarkSnailArc3Agent:
                     from .goal_distiller_v5 import format_topological_hud
 
                     nope_hud = self.world_model.splitter.project_nope(frame_2d)
-                    state_summary["topo_hud"] = format_topological_hud(
+                    hud_str = format_topological_hud(
                         nope_hud,
                         ego_colors=ego_c_hud,
                         moved_colors=moved_c_hud,
                     )
+                    if init_f_hud is not None:
+                        init_hud_lines = format_topological_hud(
+                            init_f_hud,
+                            ego_colors=ego_c_hud,
+                            moved_colors=moved_c_hud,
+                        ).splitlines()
+                        init_roles_line = next(
+                            (ln for ln in init_hud_lines if ln.startswith("ROLES:")), None
+                        )
+                        if init_roles_line is not None:
+                            hud_lines = [
+                                (init_roles_line if ln.startswith("ROLES:") else ln)
+                                for ln in hud_str.splitlines()
+                            ]
+                            if not any(ln.startswith("ROLES:") for ln in hud_lines):
+                                hud_lines.append(init_roles_line)
+                            hud_str = "\n".join(hud_lines)
+                    state_summary["topo_hud"] = hud_str
                     s2_extra_kwargs["goal_dsl_mode"] = True
                     s2_extra_kwargs["ego_colors"] = ego_c_hud
                     s2_extra_kwargs["moved_colors"] = moved_c_hud
@@ -19308,13 +19308,29 @@ class DarkSnailArc3Agent:
                     if hasattr(self.world_model, "relational_dreamer")
                     else None
                 )
-                pop_res = self.v06_subgoal_stack.step_and_check_pop(
-                    cur_nope_sg_step,
-                    getattr(self.world_model, "jepa_sidecar", None),
-                    step_idx=self.level_step_count,
-                    state_hash=cur_hash,
-                    ego_colors=ego_c_sg_step,
+                macro_q_active = (
+                    bool(self.planned_bfs_queue)
+                    and getattr(self, "_planned_bfs_mode", "") == "v06_option_macro"
                 )
+                macro_diverged = macro_q_active and (self.planned_bfs_queue[0][0] != cur_hash)
+                active_macro_advancing = macro_q_active and not macro_diverged
+                try:
+                    pop_res = self.v06_subgoal_stack.step_and_check_pop(
+                        cur_nope_sg_step,
+                        getattr(self.world_model, "jepa_sidecar", None),
+                        step_idx=self.level_step_count,
+                        state_hash=cur_hash,
+                        ego_colors=ego_c_sg_step,
+                        active_macro_advancing=active_macro_advancing,
+                    )
+                except TypeError:
+                    pop_res = self.v06_subgoal_stack.step_and_check_pop(
+                        cur_nope_sg_step,
+                        getattr(self.world_model, "jepa_sidecar", None),
+                        step_idx=self.level_step_count,
+                        state_hash=cur_hash,
+                        ego_colors=ego_c_sg_step,
+                    )
                 if pop_res == "achieved":
                     self.planned_action_sequence.clear()
                     self.planned_bfs_queue.clear()
@@ -19828,7 +19844,7 @@ class DarkSnailArc3Agent:
                     self.se2_failed_plan_count += 1
 
         # Stall-Activated Multi-Step Guided Beam Planner (Option 3 + Option 4 VLM Goal Heuristic
-        # + v0.6.0 Option-Level Macro Planner & CausalSubgoalStack):
+        # + v0.6.1 Option-Level Macro Planner & CausalSubgoalStack):
         # Strictly runs ONLY after level stall activation (`self.v05_stall_active == True`),
         # leaving fast baseline solves 100% untouched.
         if (
@@ -19836,7 +19852,8 @@ class DarkSnailArc3Agent:
             and getattr(self, "v05_stall_active", False)
             and self.v06_subgoal_stack is not None
             and not self.v06_subgoal_stack.is_active
-            and (self._v05_steps_since_best_h >= 24 or self._v06_empty_beam_streak >= 2)
+            and self.steps_since_progress >= 32
+            and self._v06_empty_beam_streak >= 4
             and getattr(self.world_model, "jepa_sidecar", None) is not None
         ):
             cur_nope_sg_syn = self.world_model.get_nope_frame(cur_hash)
@@ -19913,28 +19930,15 @@ class DarkSnailArc3Agent:
                 )
                 min_imp_b = float(max(0.008, min(0.08, 0.12 * h_span_b))) if h_span_b > 0.0 else 0.04
 
-                if self.enable_v06_macro_causal and self.v06_option_planner is not None:
-                    ego_c_b = (
-                        self.world_model.relational_dreamer.ego_colors
-                        if hasattr(self.world_model, "relational_dreamer")
-                        else None
-                    )
-                    subgoal_h_b = (
-                        self.v06_subgoal_stack.compile_subgoal_heuristic(ego_colors=ego_c_b)
-                        if (self.v06_subgoal_stack is not None and self.v06_subgoal_stack.is_active)
-                        else None
-                    )
-                    prio_slot_b = (
-                        self.v06_subgoal_stack.active_target_slot_id()
-                        if (self.v06_subgoal_stack is not None and self.v06_subgoal_stack.is_active)
-                        else None
-                    )
-                    prio_bbox_b = (
-                        self.v06_subgoal_stack.active_click_target_bbox()
-                        if (self.v06_subgoal_stack is not None and self.v06_subgoal_stack.is_active)
-                        else None
-                    )
-                    tgt_colors_b = self._collect_v06_target_colors(cur_nope_b, ego_colors=ego_c_b)
+                def _run_v06_macro_planner(
+                    subgoal_h_arg: Optional[Any],
+                    prio_slot_arg: Optional[int],
+                    prio_bbox_arg: Optional[Tuple[int, int, int, int]],
+                    ego_c_arg: Optional[Any],
+                ) -> Optional[Tuple[List[ActionKey], Dict[str, Any]]]:
+                    if self.v06_option_planner is None:
+                        return None
+                    tgt_colors_b = self._collect_v06_target_colors(cur_nope_b, ego_colors=ego_c_arg)
                     scored_clicks_b: Optional[
                         List[Tuple[float, ActionKey, Optional[Dict[str, Any]]]]
                     ] = None
@@ -19949,97 +19953,177 @@ class DarkSnailArc3Agent:
                                 key=lambda item: item[0],
                                 reverse=True,
                             )
-                    macro_res = self.v06_option_planner.plan_macro_sequence(
-                        cur_nope_b,
-                        cur_hash,
-                        avail,
-                        self.world_model,
-                        _v05_predict,
-                        vlm_goal_heuristic=self.v05_vlm_goal_heuristic,
-                        vlm_init_scale=self._v05_vlm_init_scale,
-                        subgoal_heuristic=subgoal_h_b,
-                        jepa_sidecar=getattr(self.world_model, "jepa_sidecar", None),
-                        action_pruner=self.v05_action_pruner,
-                        init_hash=init_hash,
-                        min_improvement=min_imp_b,
-                        target_colors=tgt_colors_b,
-                        priority_slot_id=prio_slot_b,
-                        priority_bbox=prio_bbox_b,
-                        scored_click_candidates=scored_clicks_b,
-                        allow_jepa_only_fallback=False,
-                    )
-                    if macro_res is not None:
-                        macro_seq, macro_diag = macro_res
-                        if macro_seq:
-                            self.v06_macro_plans_triggered += 1
-                            self._v06_macro_primitive_len_sum += len(macro_seq)
-                            self.v06_jepa_rollout_fallbacks_used += int(
-                                macro_diag.get("jepa_rollout_fallbacks_used", 0)
-                            )
-                            self._v06_empty_beam_streak = 0
-                            self.v05_beam_plans_triggered += 1
-                            first_m_act = macro_seq[0]
-                            step_exp_hashes = list(macro_diag.get("step_expected_hashes", []) or [])
-                            if len(macro_seq) > 1:
-                                if len(step_exp_hashes) >= len(macro_seq):
-                                    for exp_h_m, act_m in zip(step_exp_hashes[1:], macro_seq[1:]):
-                                        if exp_h_m is None:
-                                            break
-                                        self.planned_bfs_queue.append((str(exp_h_m), act_m))
-                                else:
-                                    sim_f_m = _v05_predict(cur_nope_b, first_m_act)
-                                    for act_m in macro_seq[1:]:
-                                        if sim_f_m is None:
-                                            break
-                                        exp_h_m = self.world_model.splitter.hash_nope(sim_f_m)
-                                        self.planned_bfs_queue.append((exp_h_m, act_m))
-                                        sim_f_m = _v05_predict(sim_f_m, act_m)
-                                if self.planned_bfs_queue:
-                                    self._planned_bfs_mode = "v06_option_macro"
-                            self._record_chosen_action(frame_2d, cur_hash, first_m_act, None)
-                            return self._build_game_action(
-                                first_m_act, schedule, mode_desc="v06_option_macro"
-                            )
-                    else:
+                    try:
+                        res_m = self.v06_option_planner.plan_macro_sequence(
+                            cur_nope_b,
+                            cur_hash,
+                            avail,
+                            self.world_model,
+                            _v05_predict,
+                            vlm_goal_heuristic=self.v05_vlm_goal_heuristic,
+                            vlm_init_scale=self._v05_vlm_init_scale,
+                            subgoal_heuristic=subgoal_h_arg,
+                            jepa_sidecar=getattr(self.world_model, "jepa_sidecar", None),
+                            action_pruner=self.v05_action_pruner,
+                            init_hash=init_hash,
+                            min_improvement=min_imp_b,
+                            target_colors=tgt_colors_b,
+                            priority_slot_id=prio_slot_arg,
+                            priority_bbox=prio_bbox_arg,
+                            scored_click_candidates=scored_clicks_b,
+                            allow_jepa_only_fallback=False,
+                            max_expansions=48,
+                        )
+                    except TypeError:
+                        res_m = self.v06_option_planner.plan_macro_sequence(
+                            cur_nope_b,
+                            cur_hash,
+                            avail,
+                            self.world_model,
+                            _v05_predict,
+                            vlm_goal_heuristic=self.v05_vlm_goal_heuristic,
+                            vlm_init_scale=self._v05_vlm_init_scale,
+                            subgoal_heuristic=subgoal_h_arg,
+                            jepa_sidecar=getattr(self.world_model, "jepa_sidecar", None),
+                            action_pruner=self.v05_action_pruner,
+                            init_hash=init_hash,
+                            min_improvement=min_imp_b,
+                            target_colors=tgt_colors_b,
+                            priority_slot_id=prio_slot_arg,
+                            priority_bbox=prio_bbox_arg,
+                            scored_click_candidates=scored_clicks_b,
+                            allow_jepa_only_fallback=False,
+                        )
+                    if res_m is None:
                         last_m_diag = getattr(self.v06_option_planner, "last_diagnostics", None)
                         if isinstance(last_m_diag, dict):
                             self.v06_jepa_rollout_fallbacks_used += int(
                                 last_m_diag.get("jepa_rollout_fallbacks_used", 0)
                             )
+                    return res_m
 
-                beam_cands: List[ActionKey] = [
-                    int(a)
-                    for a in avail
-                    if int(a) in (1, 2, 3, 4, 5)
-                    and int(a) not in self.world_model.game_over_actions.get(cur_hash, set())
-                ]
-                for op_k in self.world_model.learned_operators.keys():
-                    if (
-                        isinstance(op_k, tuple)
-                        and 6 in avail
-                        and op_k not in beam_cands
-                        and len(beam_cands) < 24
-                    ):
-                        beam_cands.append(op_k)
-                can_run_v05_fallback = (
-                    bool(beam_cands)
-                    and (
-                        (self.v05_goal_distiller is not None and self.v05_goal_distiller.num_predicates > 0)
+                def _dispatch_v06_macro(
+                    macro_seq: List[ActionKey], macro_diag: Dict[str, Any]
+                ) -> Any:
+                    self.v06_macro_plans_triggered += 1
+                    self._v06_macro_primitive_len_sum += len(macro_seq)
+                    self.v06_jepa_rollout_fallbacks_used += int(
+                        macro_diag.get("jepa_rollout_fallbacks_used", 0)
+                    )
+                    self._v06_empty_beam_streak = 0
+                    self.v05_beam_plans_triggered += 1
+                    first_m_act = macro_seq[0]
+                    step_exp_hashes = list(macro_diag.get("step_expected_hashes", []) or [])
+                    if len(macro_seq) > 1:
+                        if len(step_exp_hashes) >= len(macro_seq):
+                            for exp_h_m, act_m in zip(step_exp_hashes[1:], macro_seq[1:]):
+                                if exp_h_m is None:
+                                    break
+                                self.planned_bfs_queue.append((str(exp_h_m), act_m))
+                        else:
+                            sim_f_m = _v05_predict(cur_nope_b, first_m_act)
+                            for act_m in macro_seq[1:]:
+                                if sim_f_m is None:
+                                    break
+                                exp_h_m = self.world_model.splitter.hash_nope(sim_f_m)
+                                self.planned_bfs_queue.append((exp_h_m, act_m))
+                                sim_f_m = _v05_predict(sim_f_m, act_m)
+                        if self.planned_bfs_queue:
+                            self._planned_bfs_mode = "v06_option_macro"
+                    self._record_chosen_action(frame_2d, cur_hash, first_m_act, None)
+                    return self._build_game_action(
+                        first_m_act, schedule, mode_desc="v06_option_macro"
+                    )
+
+                ego_c_b = (
+                    self.world_model.relational_dreamer.ego_colors
+                    if hasattr(self.world_model, "relational_dreamer")
+                    else None
+                )
+                has_active_subgoal = bool(
+                    self.enable_v06_macro_causal
+                    and self.v06_subgoal_stack is not None
+                    and self.v06_subgoal_stack.is_active
+                )
+
+                # Case 1 (Subgoal Active): plan directly toward the active CausalSubgoal via v06_option_planner.
+                if has_active_subgoal and self.v06_option_planner is not None:
+                    subgoal_h_b = self.v06_subgoal_stack.compile_subgoal_heuristic(ego_colors=ego_c_b)
+                    prio_slot_b = self.v06_subgoal_stack.active_target_slot_id()
+                    prio_bbox_b = self.v06_subgoal_stack.active_click_target_bbox()
+                    macro_res = _run_v06_macro_planner(
+                        subgoal_h_b, prio_slot_b, prio_bbox_b, ego_c_b
+                    )
+                    if macro_res is not None and macro_res[0]:
+                        return _dispatch_v06_macro(macro_res[0], macro_res[1])
+                    self._v06_empty_beam_streak += 1
+                else:
+                    # Case 2 (No Active Subgoal — Amendment 5 v0.5-Primary / v0.6-Fallback):
+                    # Run depth-6 `v05_beam_planner` FIRST; invoke/prefer `v06_option_planner` ONLY when
+                    # `v05` returns None OR `v06` reaches near-win `best_h <= 0.05` while `v05_best_h >= 0.35`.
+                    beam_cands: List[ActionKey] = [
+                        int(a)
+                        for a in avail
+                        if int(a) in (1, 2, 3, 4, 5)
+                        and int(a) not in self.world_model.game_over_actions.get(cur_hash, set())
+                    ]
+                    for op_k in self.world_model.learned_operators.keys():
+                        if (
+                            isinstance(op_k, tuple)
+                            and 6 in avail
+                            and op_k not in beam_cands
+                            and len(beam_cands) < 24
+                        ):
+                            beam_cands.append(op_k)
+                    can_run_v05 = bool(beam_cands) and (
+                        (
+                            self.v05_goal_distiller is not None
+                            and self.v05_goal_distiller.num_predicates > 0
+                        )
                         or self.v05_vlm_goal_heuristic is not None
                     )
-                )
-                if can_run_v05_fallback:
-                    beam_seq = self.v05_beam_planner.plan_guided_sequence(
-                        cur_nope_b,
-                        cur_hash,
-                        beam_cands,
-                        _v05_predict,
-                        vlm_goal_heuristic=self.v05_vlm_goal_heuristic,
-                        vlm_init_scale=self._v05_vlm_init_scale,
-                        init_hash=init_hash,
-                        min_improvement=min_imp_b,
-                    )
+                    beam_seq: Optional[List[ActionKey]] = None
+                    if can_run_v05:
+                        beam_seq = self.v05_beam_planner.plan_guided_sequence(
+                            cur_nope_b,
+                            cur_hash,
+                            beam_cands,
+                            _v05_predict,
+                            vlm_goal_heuristic=self.v05_vlm_goal_heuristic,
+                            vlm_init_scale=self._v05_vlm_init_scale,
+                            init_hash=init_hash,
+                            min_improvement=min_imp_b,
+                        )
                     if beam_seq:
+                        if self.enable_v06_macro_causal and self.v06_option_planner is not None:
+                            sim_v5_f: Optional[np.ndarray] = cur_nope_b
+                            for act_v5 in beam_seq:
+                                if sim_v5_f is None:
+                                    break
+                                sim_v5_f = _v05_predict(sim_v5_f, act_v5)
+                            v05_best_h: Optional[float] = None
+                            if sim_v5_f is not None:
+                                try:
+                                    v05_best_h = self.v05_beam_planner.evaluate_fused_heuristic(
+                                        sim_v5_f,
+                                        vlm_goal_heuristic=self.v05_vlm_goal_heuristic,
+                                        vlm_init_scale=self._v05_vlm_init_scale,
+                                        observe=False,
+                                    )
+                                except TypeError:
+                                    v05_best_h = self.v05_beam_planner.evaluate_fused_heuristic(
+                                        sim_v5_f,
+                                        vlm_goal_heuristic=self.v05_vlm_goal_heuristic,
+                                        vlm_init_scale=self._v05_vlm_init_scale,
+                                    )
+                            if v05_best_h is not None and v05_best_h >= 0.35:
+                                macro_res_nw = _run_v06_macro_planner(None, None, None, ego_c_b)
+                                if (
+                                    macro_res_nw is not None
+                                    and macro_res_nw[0]
+                                    and float(macro_res_nw[1].get("best_h", 1.0)) <= 0.05
+                                ):
+                                    return _dispatch_v06_macro(macro_res_nw[0], macro_res_nw[1])
                         self._v06_empty_beam_streak = 0
                         self.v05_beam_plans_triggered += 1
                         first_b_act = beam_seq[0]
@@ -20049,35 +20133,37 @@ class DarkSnailArc3Agent:
                         return self._build_game_action(
                             first_b_act, schedule, mode_desc="v05_stall_guided_beam"
                         )
-                if self.enable_v06_macro_causal:
-                    self._v06_empty_beam_streak += 1
-                    if (
-                        self._v06_empty_beam_streak >= 2
-                        and self.v06_subgoal_stack is not None
-                        and not self.v06_subgoal_stack.is_active
-                        and getattr(self.world_model, "jepa_sidecar", None) is not None
-                    ):
-                        ego_c_eb = (
-                            self.world_model.relational_dreamer.ego_colors
-                            if hasattr(self.world_model, "relational_dreamer")
-                            else None
-                        )
-                        tgt_c_eb = self._collect_v06_target_colors(cur_nope_b, ego_colors=ego_c_eb)
-                        wall_c_eb = self._get_v06_wall_colors(cur_nope_b, ego_colors=ego_c_eb)
-                        is_pc_eb = (6 in avail) and not any(int(a) in (1, 2, 3, 4, 5) for a in avail)
-                        pushed_eb = self.v06_subgoal_stack.maybe_synthesize_on_plateau(
-                            cur_nope_b,
-                            tgt_c_eb,
-                            self.world_model.jepa_sidecar,
-                            ego_colors=ego_c_eb,
-                            wall_colors=wall_c_eb,
-                            is_pure_click=is_pc_eb,
-                            step_idx=self.level_step_count,
-                            state_hash=cur_hash,
-                        )
-                        if pushed_eb is not None:
-                            self._v05_beam_attempted_states.clear()
-                            self._v06_empty_beam_streak = 0
+
+                    if self.enable_v06_macro_causal and self.v06_option_planner is not None:
+                        macro_res_fb = _run_v06_macro_planner(None, None, None, ego_c_b)
+                        if macro_res_fb is not None and macro_res_fb[0]:
+                            return _dispatch_v06_macro(macro_res_fb[0], macro_res_fb[1])
+                        self._v06_empty_beam_streak += 1
+                        if (
+                            self.steps_since_progress >= 32
+                            and self._v06_empty_beam_streak >= 4
+                            and self.v06_subgoal_stack is not None
+                            and not self.v06_subgoal_stack.is_active
+                            and getattr(self.world_model, "jepa_sidecar", None) is not None
+                        ):
+                            tgt_c_eb = self._collect_v06_target_colors(cur_nope_b, ego_colors=ego_c_b)
+                            wall_c_eb = self._get_v06_wall_colors(cur_nope_b, ego_colors=ego_c_b)
+                            is_pc_eb = (6 in avail) and not any(
+                                int(a) in (1, 2, 3, 4, 5) for a in avail
+                            )
+                            pushed_eb = self.v06_subgoal_stack.maybe_synthesize_on_plateau(
+                                cur_nope_b,
+                                tgt_c_eb,
+                                self.world_model.jepa_sidecar,
+                                ego_colors=ego_c_b,
+                                wall_colors=wall_c_eb,
+                                is_pure_click=is_pc_eb,
+                                step_idx=self.level_step_count,
+                                state_hash=cur_hash,
+                            )
+                            if pushed_eb is not None:
+                                self._v05_beam_attempted_states.clear()
+                                self._v06_empty_beam_streak = 0
 
         # Stall-Activated Pure-Click Best-First A* Backtracking (ONLY on pure-click boards after >= 3
         # steps without improving best H_goal, preventing blind 60-step DFS drift!):
@@ -20262,6 +20348,32 @@ class DarkSnailArc3Agent:
                             )
                             if h_sh_v5 is not None:
                                 v05_goal_bonus = 5.50 * max(0.0, 1.0 - h_sh_v5)
+                    elif (
+                        self.enable_v06_macro_causal
+                        and not getattr(self, "v05_stall_active", False)
+                        and self.v05_vlm_goal_heuristic is not None
+                        and self.steps_since_progress >= 64
+                        and self.v05_beam_planner is not None
+                    ):
+                        sh_nope_v5 = self.world_model.get_nope_frame(sh)
+                        if sh_nope_v5 is not None:
+                            try:
+                                h_sh_v5 = self.v05_beam_planner.evaluate_fused_heuristic(
+                                    sh_nope_v5,
+                                    state_hash=sh,
+                                    vlm_goal_heuristic=self.v05_vlm_goal_heuristic,
+                                    vlm_init_scale=self._v05_vlm_init_scale,
+                                    observe=False,
+                                )
+                            except TypeError:
+                                h_sh_v5 = self.v05_beam_planner.evaluate_fused_heuristic(
+                                    sh_nope_v5,
+                                    state_hash=sh,
+                                    vlm_goal_heuristic=self.v05_vlm_goal_heuristic,
+                                    vlm_init_scale=self._v05_vlm_init_scale,
+                                )
+                            if h_sh_v5 is not None:
+                                v05_goal_bonus = 1.75 * max(0.0, 1.0 - h_sh_v5)
                     v05_rot_pen = (
                         self.v05_prefix_tabu.get_frontier_rotation_penalty(sh)
                         if (

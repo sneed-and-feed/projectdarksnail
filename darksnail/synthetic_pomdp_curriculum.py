@@ -45,7 +45,12 @@ from .arc3_system2 import (
     verify_goal_predicate,
     verify_hypothesis_retrodiction,
 )
-from .goal_distiller_v5 import CrossLevelRelationalGoalDistiller, format_topological_hud
+from .goal_distiller_v5 import (
+    CrossLevelRelationalGoalDistiller,
+    extract_color_roles,
+    extract_relational_grid_summary,
+    format_topological_hud,
+)
 from .auto_finetune import (
     CandidateCompletion,
     DEFAULT_FORBIDDEN_SPLIT_TOKENS,
@@ -1328,6 +1333,46 @@ def encode_episode_prompt_ids(
     return prompt_ids
 
 
+def _resolve_completion_eos_id(tokenizer: Any) -> Optional[int]:
+    """
+    Resolves the turn-termination token ID (`<end_of_turn>` / `<turn|>` if present in vocab
+    and distinct from `unk_token_id`, else `eos_token_id`) for a tokenizer or processor wrapper.
+    Returns `None` for minimal mock tokenizers that define neither.
+    """
+    if tokenizer is None:
+        return None
+    inner = getattr(tokenizer, "tokenizer", None) or tokenizer
+    unk_id = getattr(inner, "unk_token_id", None)
+    if isinstance(unk_id, (list, tuple)):
+        unk_id = int(unk_id[0]) if unk_id else None
+
+    if hasattr(inner, "convert_tokens_to_ids") and callable(inner.convert_tokens_to_ids):
+        vocab = None
+        if hasattr(inner, "get_vocab") and callable(inner.get_vocab):
+            try:
+                vocab = inner.get_vocab()
+            except Exception:
+                vocab = None
+        for tok_str in ("<turn|>", "<end_of_turn>", "<|eot_id|>", "<|im_end|>"):
+            if isinstance(vocab, Mapping) and tok_str not in vocab:
+                continue
+            try:
+                tid = inner.convert_tokens_to_ids(tok_str)
+            except Exception:
+                tid = None
+            if isinstance(tid, (int, np.integer)):
+                ti = int(tid)
+                if ti >= 0 and (unk_id is None or ti != int(unk_id)):
+                    return ti
+
+    eos_raw = getattr(inner, "eos_token_id", None)
+    if isinstance(eos_raw, (list, tuple)):
+        eos_raw = eos_raw[0] if eos_raw else None
+    if isinstance(eos_raw, (int, np.integer)) and int(eos_raw) >= 0:
+        return int(eos_raw)
+    return None
+
+
 def episodes_to_candidates(
     episodes: Sequence[SyntheticCurriculumEpisode],
     tokenizer: Any,
@@ -1343,8 +1388,11 @@ def episodes_to_candidates(
     """
     Converts `SyntheticCurriculumEpisode` objects directly into `CandidateCompletion` records
     ready for `VerifierGatedAutoTuner.tune_step(...)` with zero-leakage source tags and `game_id=None`.
+    Appends the tokenizer's turn-termination token (`<end_of_turn>` / `<turn|>` / `eos_token_id`)
+    to positive `completion_ids` when defined so LoRA trains clean single-rule stopping.
     """
     max_pt = max(1, int(max_prompt_tokens))
+    eos_term_id = _resolve_completion_eos_id(tokenizer)
     candidates: List[CandidateCompletion] = []
 
     for ep in episodes:
@@ -1368,6 +1416,8 @@ def episodes_to_candidates(
             comp_ids = _tokenize_to_ids(tokenizer, pos_text, add_special_tokens=False)
             if not comp_ids:
                 continue
+            if eos_term_id is not None and comp_ids[-1] != eos_term_id:
+                comp_ids = list(comp_ids) + [eos_term_id]
             c_tensor = torch.tensor(comp_ids, dtype=torch.long, device=device)
             candidates.append(
                 CandidateCompletion(
@@ -1509,6 +1559,7 @@ def build_balanced_val_batches(
         return []
 
     max_pt = max(1, int(max_prompt_tokens))
+    eos_term_id = _resolve_completion_eos_id(tokenizer)
     batches: List[Union[torch.Tensor, Dict[str, torch.Tensor]]] = []
     family_counts: Dict[str, int] = {}
 
@@ -1534,6 +1585,8 @@ def build_balanced_val_batches(
         )
         if not comp_ids:
             continue
+        if eos_term_id is not None and comp_ids[-1] != eos_term_id:
+            comp_ids = list(comp_ids) + [eos_term_id]
 
         full_ids = prompt_ids + comp_ids
         if len(full_ids) < 2:
@@ -2323,19 +2376,22 @@ def _build_goal_episode_briefing(
     frames: Sequence[np.ndarray],
     transitions: Sequence[ObservedTransition],
     candidate_actions: Sequence[Tuple[float, Any]],
-    prior_win_summaries: Sequence[str],
+    prior_win_summaries: Sequence[Any],
     clock_ratio: float = 0.20,
     ontology_error: float = 0.45,
     max_tokens: int = 380,
     ego_colors: Optional[Iterable[int]] = None,
     moved_colors: Optional[Iterable[int]] = None,
+    level_init_frame: Optional[np.ndarray] = None,
 ) -> str:
     components = extract_grid_components(current_frame, max_components=8)
     eff_moved = set(int(c) for c in moved_colors) if moved_colors is not None else _infer_episode_moved_colors(frames, transitions)
+    roles_ref = level_init_frame if level_init_frame is not None else (frames[0] if frames else current_frame)
     topo_hud = format_topological_hud(
         current_frame,
         ego_colors=ego_colors,
         moved_colors=eff_moved if eff_moved else None,
+        roles_reference_frame=roles_ref,
     )
     state_summary = {
         "level": 2,
@@ -2343,6 +2399,7 @@ def _build_goal_episode_briefing(
         "state_hash": transitions[-1].next_hash if transitions else _hash_grid(current_frame),
         "components": components,
         "topo_hud": topo_hud,
+        "level_init_frame": roles_ref,
         "phi_topo": 0.50,
         "e_target": 0.35,
         "ontology_error": float(ontology_error),
@@ -2642,17 +2699,19 @@ def _goal_ep_align_bbox(
 
     directions = [(-1, 0, 1), (1, 0, 2), (0, -1, 3), (0, 1, 4)]
     uy, ux, a_move = directions[int(rng.integers(0, 4))]
-    stride = 3
+    # 3x3 cross (±1) + 3x3 4-corner pins (±1) with stride=5 guarantees GAPS >= 3 at t=2 (frames[-2])!
+    stride = 5
 
-    gy = int(rng.integers(24, 40))
-    gx = int(rng.integers(24, 40))
+    gy = int(rng.integers(26, 38))
+    gx = int(rng.integers(26, 38))
     sy = gy - 3 * stride * uy
     sx = gx - 3 * stride * ux
 
-    # Decoy 4-corner frame placed strictly behind starting point so piece moves AWAY from decoy frame
-    dy_dec = max(4, min(GRID_HEIGHT - 5, sy - 7 * uy))
-    dx_dec = max(4, min(GRID_WIDTH - 5, sx - 7 * ux))
-    if abs(dy_dec - sy) < 6 and abs(dx_dec - sx) < 6:
+    # Decoy hollow frame (6 px vs target 4 px -> target frame is strictly rarest/immobile_target)
+    # placed behind start so piece moves strictly AWAY from decoy frame
+    dy_dec = max(4, min(GRID_HEIGHT - 5, sy - 6 * uy))
+    dx_dec = max(4, min(GRID_WIDTH - 5, sx - 6 * ux))
+    if abs(dy_dec - sy) < 5 and abs(dx_dec - sx) < 5:
         dy_dec = 4 if uy >= 0 else GRID_HEIGHT - 5
         dx_dec = 4 if ux >= 0 else GRID_WIDTH - 5
 
@@ -2661,19 +2720,21 @@ def _goal_ep_align_bbox(
     blk_x = 3 if (gx > 20 and dx_dec > 10 and sx > 10) else 57
 
     base = np.full((GRID_HEIGHT, GRID_WIDTH), bg, dtype=np.int32)
-    # Target 4-corner 1x1 pins forming 5x5 bbox [gy-2..gy+2, gx-2..gx+2] (disjoint from plus-cross piece)
-    for oy in (-2, 2):
-        for ox in (-2, 2):
+    # Target 4-corner 1x1 pins forming 3x3 bbox [gy-1..gy+1, gx-1..gx+1] (4 px, b0=4, disjoint from cross)
+    for oy in (-1, 1):
+        for ox in (-1, 1):
             base[gy + oy, gx + ox] = c_frame
-    # Decoy 4-corner 1x1 pin frame forming a competing 5x5 bbox behind start
-    for oy in (-2, 2):
-        for ox in (-2, 2):
+    # Decoy hollow pin frame (6 px, b0=6) forming a competing bbox behind start
+    for oy in (-1, 1):
+        for ox in (-1, 1):
             base[dy_dec + oy, dx_dec + ox] = c_decoy_frame
+    base[dy_dec - 2, dx_dec] = c_decoy_frame
+    base[dy_dec + 2, dx_dec] = c_decoy_frame
     _draw_rect(base, blk_y, blk_x, 3, 3, c_decoy_block)
 
     def _draw_cross(fr: np.ndarray, cy: int, cx: int) -> None:
-        fr[cy - 2 : cy + 3, cx] = c_piece
-        fr[cy, cx - 2 : cx + 3] = c_piece
+        fr[cy - 1 : cy + 2, cx] = c_piece
+        fr[cy, cx - 1 : cx + 2] = c_piece
 
     frames: List[np.ndarray] = []
     for t in range(4):
@@ -2712,17 +2773,22 @@ def _goal_ep_sequence(
     a_act = int(rng.integers(1, 5))
 
     base = np.full((GRID_HEIGHT, GRID_WIDTH), bg, dtype=np.int32)
-    _draw_rect(base, 4, 48, 4, 6, c_wall)
+    _draw_rect(base, 4, 48, 4, 6, c_wall)  # 24 px static wall
 
+    # Distinct structural roles on frames[0]:
+    #   c_first:  2 blocks of 2x2 (8 px, b0=2) -> rarest_non_ego
+    #   c_second: 3 blocks of 2x2 (12 px, b0=3) -> multi_component
+    #   c_grow:   4x4 seed (16 px) growing by +3x3/step -> fails @goal_clear/@goal_sequence
     y1 = int(rng.integers(12, 22))
     y2 = int(rng.integers(28, 38))
-    yg = int(rng.integers(46, 56))
+    yg = int(rng.integers(46, 54))
     x0 = int(rng.integers(8, 22))
-    first_slots = [(y1, x0, 3, 3), (y1, x0 + 8, 3, 3)]
-    second_slots = [(y2, x0, 3, 3), (y2, x0 + 8, 3, 3)]
-    grow_slots = [(yg, x0 + k * 6, 3, 3) for k in range(5)]
+    first_slots = [(y1, x0, 2, 2), (y1, x0 + 6, 2, 2)]
+    second_slots = [(y2, x0, 2, 2), (y2, x0 + 6, 2, 2), (y2, x0 + 12, 2, 2)]
+    grow_slots = [(yg, x0, 4, 4)] + [(yg, x0 + 6 + k * 5, 3, 3) for k in range(4)]
 
-    schedule = [(2, 2, 1), (1, 2, 2), (0, 2, 3), (0, 1, 4), (0, 0, 5)]
+    # Clear c_first on steps 0..1 (2->1->0), then clear c_second on steps 2..3 (3->1->0)
+    schedule = [(2, 3, 1), (1, 3, 2), (0, 3, 3), (0, 1, 4), (0, 0, 5)]
     frames: List[np.ndarray] = []
     for n1, n2, ng in schedule:
         fr = base.copy()
@@ -2735,10 +2801,10 @@ def _goal_ep_sequence(
         frames.append(fr)
 
     click_targets = [
-        (6, first_slots[1][1] + 1, first_slots[1][0] + 1),
-        (6, first_slots[0][1] + 1, first_slots[0][0] + 1),
-        (6, second_slots[1][1] + 1, second_slots[1][0] + 1),
-        (6, second_slots[0][1] + 1, second_slots[0][0] + 1),
+        (6, first_slots[1][1], first_slots[1][0]),
+        (6, first_slots[0][1], first_slots[0][0]),
+        (6, second_slots[2][1], second_slots[2][0]),
+        (6, second_slots[0][1], second_slots[0][0]),
     ]
     step_actions: List[Any] = [click_targets[t] if use_click else a_act for t in range(4)]
     transitions = [
@@ -2851,8 +2917,11 @@ def generate_goal_dsl_curriculum(
     split_salt = 0 if norm_split == "train" else VAL_SEED_OFFSET
     bp_size = max(64, int(blueprint_size))
     episodes: List[SyntheticCurriculumEpisode] = []
+    fam_seen: Dict[str, int] = {}
 
     for idx, fam in enumerate(family_schedule):
+        fam_ord = fam_seen.get(fam, 0)
+        fam_seen[fam] = fam_ord + 1
         ss = np.random.SeedSequence([int(seed), split_salt, _GOAL_DOMAIN_SALT, int(idx)])
         rng = np.random.default_rng(ss)
 
@@ -2862,23 +2931,13 @@ def generate_goal_dsl_curriculum(
         moved_c = _infer_episode_moved_colors(frames, transitions)
         ego_arg = ego_c if ego_c else None
 
-        # Build coded PRIOR_LEVEL_WINS from a distinct synthetic Level-1 palette (zero English target leakage!)
-        l1_frames, l1_cmap = _permute_non_bg_palette([frames[0], frames[-2], frames[-1]], rng)
-        l1_ego = tuple(l1_cmap[c] for c in ego_c) if ego_c else None
-        l1_distiller = CrossLevelRelationalGoalDistiller(enable_role_predicates=False)
-        l1_distiller.record_level_win(
-            l1_frames[0],
-            l1_frames[1],
-            win_act,
-            l1_frames[2],
-            level_idx=1,
-            ego_colors=l1_ego,
-        )
-        prior_win_summaries: List[Any] = l1_distiller.get_prior_win_summaries(max_wins=1)
-        prior_l1_win_pair = [(l1_frames[0], l1_frames[2])]
-
-        # Role-transfer positive (strictly S16-equivariant via color_first_yx; verified directly)
-        if include_role_variants and positives:
+        # Strictly 1 deterministic positive target per episode (Amendment 3):
+        #   - ~50% (fam_ord % 2 == 0): same-palette L1->L2 -> single literal target `@goal_*(color=...)`
+        #   - ~50% (fam_ord % 2 == 1, when include_role_variants=True): palette-shifted L1->L2
+        #     with L1 role tags printed in PRIOR_LEVEL_WINS -> single role target `@goal_*(role=...)`
+        want_role_target = bool(include_role_variants and (fam_ord % 2 == 1))
+        role_rule: Optional[DSLRule] = None
+        if want_role_target and positives:
             base_parsed = parse_dsl_hypotheses(positives[0])
             if base_parsed:
                 role_rule = abstract_goal_rule_to_roles(
@@ -2887,10 +2946,56 @@ def generate_goal_dsl_curriculum(
                     ego_colors=ego_arg,
                     moved_colors=moved_c if moved_c else None,
                 )
-                if role_rule is not None and role_rule.raw not in positives:
-                    positives.append(role_rule.raw)
 
-        # Strictly verify 100% of positives and 100% rejection of hard negatives
+        if role_rule is not None:
+            # Palette-shifted L1->L2 episode: emit single role-parameterized target + L1 role tags
+            l1_frames, l1_cmap = _permute_non_bg_palette([frames[0], frames[-2], frames[-1]], rng)
+            l1_ego = tuple(l1_cmap[c] for c in ego_c) if ego_c else None
+            l1_moved = {l1_cmap[c] for c in moved_c} if moved_c else None
+            l1_distiller = CrossLevelRelationalGoalDistiller(enable_role_predicates=False)
+            l1_distiller.record_level_win(
+                l1_frames[0],
+                l1_frames[1],
+                win_act,
+                l1_frames[2],
+                level_idx=1,
+                ego_colors=l1_ego,
+            )
+            prior_win_summaries: List[Any] = l1_distiller.get_prior_win_summaries(max_wins=1)
+            l1_roles = extract_color_roles(
+                extract_relational_grid_summary(l1_frames[0]),
+                ego_colors=l1_ego,
+                moved_colors=l1_moved,
+            )
+            used_roles = [
+                str(role_rule.params[k])
+                for k in ("role", "role_a", "role_b", "first_role", "then_role")
+                if k in role_rule.params
+            ]
+            l1_role_tags = {rn: l1_roles[rn] for rn in used_roles if l1_roles.get(rn) is not None}
+            if prior_win_summaries and l1_role_tags:
+                prior_win_summaries[0]["role_tags"] = l1_role_tags
+            prior_l1_win_pair = [(l1_frames[0], l1_frames[2])]
+            positives = [role_rule.raw]
+        else:
+            # Same-palette L1->L2 episode (spatially flipped board, identical palette): single literal target
+            l1_frames = [fr[::-1, ::-1].copy() for fr in (frames[0], frames[-2], frames[-1])]
+            l1_distiller = CrossLevelRelationalGoalDistiller(enable_role_predicates=False)
+            l1_distiller.record_level_win(
+                l1_frames[0],
+                l1_frames[1],
+                win_act,
+                l1_frames[2],
+                level_idx=1,
+                ego_colors=ego_arg,
+            )
+            prior_win_summaries = l1_distiller.get_prior_win_summaries(max_wins=1)
+            prior_l1_win_pair = [(l1_frames[0], l1_frames[2])]
+            positives = positives[:1]
+
+        # Strictly verify the single positive target and 100% rejection of hard negatives
+        if len(positives) != 1:
+            raise RuntimeError(f"[{fam} #{idx}] Expected strictly 1 positive completion, got {len(positives)}.")
         for pos_txt in positives:
             parsed_pos = parse_dsl_hypotheses(pos_txt)
             if not parsed_pos:
@@ -2946,7 +3051,8 @@ def generate_goal_dsl_curriculum(
                 )
 
         # Mid-level briefing state (`frames[-2]`) with ONLY mid-level transitions (`transitions[:-1]`,
-        # all `level_advanced=False` so ZERO future `WIN` tag leaks into `TRANS`!).
+        # all `level_advanced=False` so ZERO future `WIN` tag leaks into `TRANS`!), and `ROLES:`
+        # anchored to `level_init_frame=frames[0]` (matching `verify_goal_predicate`).
         rep_frame = frames[-2] if len(frames) >= 2 else frames[-1]
         mid_frames = frames[:-1] if len(frames) >= 2 else frames
         mid_transitions = transitions[:-1] if len(transitions) >= 2 else transitions
@@ -2964,6 +3070,7 @@ def generate_goal_dsl_curriculum(
             ontology_error=float(rng.uniform(0.30, 0.70)),
             ego_colors=ego_arg,
             moved_colors=mid_moved if mid_moved else moved_c,
+            level_init_frame=frames[0],
         )
 
         ep_id = f"syn_goal_{norm_split}_{fam}_{idx:05d}"

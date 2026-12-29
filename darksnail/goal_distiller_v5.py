@@ -230,15 +230,26 @@ def format_topological_hud(
     ego_colors: Optional[Iterable[int]] = None,
     moved_colors: Optional[Iterable[int]] = None,
     max_colors: int = 6,
+    *,
+    roles_reference_frame: Optional[np.ndarray] = None,
 ) -> str:
     """
     Pure-NumPy 3-line Topological HUD (`<= 70` tokens) summarizing exact per-color connected
     components (`b0`), pixel count (`px`), union bounding box (`bb`), centroid (`ctr`),
     top-4 smallest non-background pairwise Chebyshev gaps (`GAPS:`), and resolved structural
     roles (`ROLES:`).
+
+    When `roles_reference_frame` is provided (e.g., the level's initial frame `frames[0]`),
+    `ROLES:` is anchored to `roles_reference_frame` so mid-level shrinking/merging roles
+    stay 100% consistent with `verify_goal_predicate(..., reference_frame=frames[0])`.
     """
     summary = extract_relational_grid_summary(frame_nope)
-    roles = extract_color_roles(summary, ego_colors=ego_colors, moved_colors=moved_colors)
+    roles_summary = (
+        extract_relational_grid_summary(roles_reference_frame)
+        if roles_reference_frame is not None
+        else summary
+    )
+    roles = extract_color_roles(roles_summary, ego_colors=ego_colors, moved_colors=moved_colors)
 
     def _fyx(c: int) -> Tuple[int, int]:
         return summary.color_first_yx.get(c, (10**6, 10**6))
@@ -1114,43 +1125,83 @@ class CrossLevelRelationalGoalDistiller:
                 return False
             return True
 
-        targets: Set[int] = set()
+        concrete_targets: Set[int] = set()
+        role_targets: Set[int] = set()
+        concrete_applicable = False
+        init_ref = self._level_init_summary if self._level_init_summary is not None else summary
+
         for pred in self.predicates:
             k = pred.kind
             p = pred.params
-            if k in ("color_eliminated", "color_count_decreased", "component_count_reduced"):
+            if k in ("color_eliminated", "color_count_decreased"):
                 c = int(p["color"])
-                if _valid(c, allow_ego=(k == "component_count_reduced")):
-                    targets.add(c)
-            elif k in ("component_contact", "centroid_docking", "color_count_equalized"):
+                if init_ref is None or int(init_ref.color_counts[c]) > 0:
+                    if _valid(c):
+                        concrete_targets.add(c)
+                        concrete_applicable = True
+            elif k == "component_count_reduced":
+                c = int(p["color"])
+                if init_ref is None or int(init_ref.comp_counts.get(c, 0)) >= 2:
+                    if _valid(c, allow_ego=True):
+                        concrete_targets.add(c)
+                        concrete_applicable = True
+            elif k == "component_contact":
                 ca, cb = int(p["color_a"]), int(p["color_b"])
-                if _valid(ca):
-                    targets.add(ca)
-                if _valid(cb):
-                    targets.add(cb)
+                pair = (min(ca, cb), max(ca, cb))
+                if init_ref is None or pair in init_ref.color_min_dist:
+                    if _valid(ca):
+                        concrete_targets.add(ca)
+                        concrete_applicable = True
+                    if _valid(cb):
+                        concrete_targets.add(cb)
+                        concrete_applicable = True
+            elif k == "centroid_docking":
+                ca, cb = int(p["color_a"]), int(p["color_b"])
+                if init_ref is None or (ca in init_ref.color_centroids and cb in init_ref.color_centroids):
+                    if _valid(ca):
+                        concrete_targets.add(ca)
+                        concrete_applicable = True
+                    if _valid(cb):
+                        concrete_targets.add(cb)
+                        concrete_applicable = True
+            elif k == "color_count_equalized":
+                ca, cb = int(p["color_a"]), int(p["color_b"])
+                if init_ref is None or (int(init_ref.color_counts[ca]) > 0 and int(init_ref.color_counts[cb]) > 0):
+                    if _valid(ca):
+                        concrete_targets.add(ca)
+                        concrete_applicable = True
+                    if _valid(cb):
+                        concrete_targets.add(cb)
+                        concrete_applicable = True
             elif k == "bbox_containment":
                 ci, co = int(p["inner_color"]), int(p["outer_color"])
-                if _valid(ci):
-                    targets.add(ci)
-                if _valid(co):
-                    targets.add(co)
+                if init_ref is None or (ci in init_ref.color_bboxes and co in init_ref.color_bboxes):
+                    if _valid(ci):
+                        concrete_targets.add(ci)
+                        concrete_applicable = True
+                    if _valid(co):
+                        concrete_targets.add(co)
+                        concrete_applicable = True
             elif k == "ego_reach_rare_color":
                 rc = roles.get("rarest_non_ego") or (summary.rarest_color if summary is not None else None)
                 if _valid(rc):
-                    targets.add(int(rc))
+                    concrete_targets.add(int(rc))
+                    concrete_applicable = True
             elif k in ("role_eliminated", "role_merge"):
                 rc = roles.get(str(p.get("role", "")))
                 if _valid(rc, allow_ego=(k == "role_merge")):
-                    targets.add(int(rc))
+                    role_targets.add(int(rc))
             elif k in ("role_contact", "role_align_bbox"):
                 ca = roles.get(str(p.get("role_a", "")))
                 cb = roles.get(str(p.get("role_b", "")))
                 if _valid(ca):
-                    targets.add(int(ca))
+                    role_targets.add(int(ca))
                 if _valid(cb):
-                    targets.add(int(cb))
+                    role_targets.add(int(cb))
 
-        return targets
+        # Mirror score_goal_distance's strict palette-shift fallback: only emit role_* target
+        # colors when zero concrete predicates apply on the current level's reference summary.
+        return concrete_targets if concrete_applicable else role_targets
 
     def score_goal_distance(
         self,
@@ -1160,10 +1211,17 @@ class CrossLevelRelationalGoalDistiller:
         f_init_nope: Optional[np.ndarray] = None,
         ego_colors: Optional[Iterable[int]] = None,
         moved_colors: Optional[Iterable[int]] = None,
+        observe: bool = False,
     ) -> float:
         """
         Evaluates compiled universal win predicates on `frame_nope`, returning normalized
         distance `H_goal in [0.0, 1.0]` (`0.0` = win satisfied, `1.0` = initial/unmatched).
+
+        When `observe=False` (default, used for all speculative / dreamed beam search rollouts),
+        this method is strictly read-only on all stateful per-level fields (`_level_ego_colors`,
+        `_level_moved_colors`, `_level_obs_count`, `_pred_init_vals`, `_pred_observed_min`,
+        `_pred_observed_max`, `_observed_h_min`, `_observed_h_max`, and `_cache`).
+        Pass `observe=True` ONLY when recording real visited environment frames.
         """
         if not self.predicates:
             return 1.0
@@ -1172,36 +1230,43 @@ class CrossLevelRelationalGoalDistiller:
         if arr.ndim == 3:
             arr = arr[-1]
 
-        if ego_colors is not None:
-            new_ego = {int(c) for c in ego_colors if 0 <= int(c) <= 15}
-            if not new_ego.issubset(self._level_ego_colors):
-                self._level_ego_colors.update(new_ego)
-                self._cache.clear()
-        if moved_colors is not None:
-            new_mov = {int(c) for c in moved_colors if 0 <= int(c) <= 15}
-            if not new_mov.issubset(self._level_moved_colors):
-                self._level_moved_colors.update(new_mov)
-                self._cache.clear()
+        if observe:
+            if ego_colors is not None:
+                new_ego = {int(c) for c in ego_colors if 0 <= int(c) <= 15}
+                if not new_ego.issubset(self._level_ego_colors):
+                    self._level_ego_colors.update(new_ego)
+                    self._cache.clear()
+            if moved_colors is not None:
+                new_mov = {int(c) for c in moved_colors if 0 <= int(c) <= 15}
+                if not new_mov.issubset(self._level_moved_colors):
+                    self._level_moved_colors.update(new_mov)
+                    self._cache.clear()
 
-        if f_init_nope is not None and self._level_init_summary is None:
-            self.reset_level_reference(
-                f_init_nope,
-                ego_colors=self._level_ego_colors or ego_colors,
-                moved_colors=self._level_moved_colors or moved_colors,
-            )
+            if f_init_nope is not None and self._level_init_summary is None:
+                self.reset_level_reference(
+                    f_init_nope,
+                    ego_colors=self._level_ego_colors or ego_colors,
+                    moved_colors=self._level_moved_colors or moved_colors,
+                )
 
         sh = state_hash or hash_grid_fast(arr)
-        cached = self._cache.get(sh)
-        if cached is not None:
-            return cached
+        can_read_cache = observe or (
+            ego_colors is None and moved_colors is None and f_init_nope is None
+        )
+        if can_read_cache:
+            cached = self._cache.get(sh)
+            if cached is not None:
+                return cached
 
         init_s = self._level_init_summary
+        if init_s is None and f_init_nope is not None:
+            init_s = extract_relational_grid_summary(np.asarray(f_init_nope, dtype=np.int32))
         bg = init_s.bg_color if init_s is not None else None
         cur_s = extract_relational_grid_summary(arr, bg_color=bg)
         if init_s is None:
             init_s = cur_s
-        else:
-            # Automatically detect moved/mutated non-bg colors relative to level init
+        elif observe:
+            # Automatically detect moved/mutated non-bg colors relative to level init (real frames only)
             newly_moved = False
             for c in init_s.present_colors:
                 if c in self._level_moved_colors:
@@ -1216,9 +1281,17 @@ class CrossLevelRelationalGoalDistiller:
             if newly_moved:
                 self._cache.clear()
 
-        level_roles = self._resolve_level_roles(init_s) if self.enable_role_predicates else {}
+        if self.enable_role_predicates:
+            level_roles = self._resolve_level_roles(
+                init_s,
+                ego_colors=ego_colors if not observe else None,
+                moved_colors=moved_colors if not observe else None,
+            )
+        else:
+            level_roles = {}
 
-        self._level_obs_count += 1
+        if observe:
+            self._level_obs_count += 1
         filter_controllable = self._level_obs_count >= 12
 
         # Accumulate concrete and role_* terms separately so role_* acts strictly as a
@@ -1295,14 +1368,15 @@ class CrossLevelRelationalGoalDistiller:
                     val = float(np.clip(diff_cur / diff_init, 0.0, 1.0))
 
             elif k == "ego_reach_rare_color":
-                if self.enable_role_predicates:
+                raw_ec = int(p["ego_color"])
+                if self.enable_role_predicates and raw_ec not in init_s.color_centroids:
                     ec_dyn = level_roles.get("ego")
-                    ec = int(ec_dyn) if ec_dyn is not None else int(p["ego_color"])
+                    ec = int(ec_dyn) if ec_dyn is not None else raw_ec
                     rc = level_roles.get("rarest_non_ego")
                     if rc is None:
                         rc = init_s.rarest_color
                 else:
-                    ec = int(p["ego_color"])
+                    ec = raw_ec
                     rc = init_s.rarest_color
                 if rc is not None and rc != ec and ec in cur_s.color_centroids:
                     if rc not in cur_s.color_centroids:
@@ -1358,24 +1432,33 @@ class CrossLevelRelationalGoalDistiller:
                     fam_sig = ("align_bbox", int(min(c1, c2)), int(max(c1, c2)))
 
             if val is not None:
-                if p_idx not in self._pred_init_vals:
-                    self._pred_init_vals[p_idx] = val
-                # Skip predicates that are already vacuously satisfied (<= 0.05) on the level's init frame
-                if self._pred_init_vals[p_idx] <= 0.05:
-                    continue
-                prev_mn = self._pred_observed_min.get(p_idx, val)
-                prev_mx = self._pred_observed_max.get(p_idx, val)
-                if val < prev_mn:
-                    self._pred_observed_min[p_idx] = val
-                elif p_idx not in self._pred_observed_min:
-                    self._pred_observed_min[p_idx] = val
-                if val > prev_mx:
-                    self._pred_observed_max[p_idx] = val
-                elif p_idx not in self._pred_observed_max:
-                    self._pred_observed_max[p_idx] = val
-                # Controllability filter: after 12 observations on the stalled level, downweight
+                if observe:
+                    if p_idx not in self._pred_init_vals:
+                        self._pred_init_vals[p_idx] = val
+                    # Skip predicates that are already vacuously satisfied (<= 0.05) on the level's init frame
+                    if self._pred_init_vals[p_idx] <= 0.05:
+                        continue
+                    prev_mn = self._pred_observed_min.get(p_idx, val)
+                    prev_mx = self._pred_observed_max.get(p_idx, val)
+                    if val < prev_mn:
+                        self._pred_observed_min[p_idx] = val
+                    elif p_idx not in self._pred_observed_min:
+                        self._pred_observed_min[p_idx] = val
+                    if val > prev_mx:
+                        self._pred_observed_max[p_idx] = val
+                    elif p_idx not in self._pred_observed_max:
+                        self._pred_observed_max[p_idx] = val
+                    p_span = self._pred_observed_max[p_idx] - self._pred_observed_min[p_idx]
+                else:
+                    init_v = self._pred_init_vals.get(p_idx)
+                    if init_v is not None and init_v <= 0.05:
+                        continue
+                    if p_idx in self._pred_observed_min and p_idx in self._pred_observed_max:
+                        p_span = self._pred_observed_max[p_idx] - self._pred_observed_min[p_idx]
+                    else:
+                        p_span = 1.0
+                # Controllability filter: after 12 real observations on the stalled level, downweight
                 # constant/uncontrollable predicates that never move so real goals dominate!
-                p_span = self._pred_observed_max[p_idx] - self._pred_observed_min[p_idx]
                 eff_w = pred.weight * (1.0 if (not filter_controllable or p_span > 1e-4) else 0.05)
 
                 if not is_role:
@@ -1401,13 +1484,14 @@ class CrossLevelRelationalGoalDistiller:
                 total_w += eff_w
 
         score = float(weighted_sum / total_w) if total_w > 0.0 else 1.0
-        if score < self._observed_h_min:
-            self._observed_h_min = score
-        if score > self._observed_h_max:
-            self._observed_h_max = score
-        if len(self._cache) > 1024:
-            self._cache.clear()
-        self._cache[sh] = score
+        if observe:
+            if score < self._observed_h_min:
+                self._observed_h_min = score
+            if score > self._observed_h_max:
+                self._observed_h_max = score
+            if len(self._cache) > 1024:
+                self._cache.clear()
+            self._cache[sh] = score
         return score
 
     def get_prior_win_summaries(self, max_wins: int = 3) -> List[Dict[str, Any]]:
@@ -1459,6 +1543,8 @@ class CrossLevelRelationalGoalDistiller:
                     if bi1 and bi2 and bw1 and bw2:
                         if _bbox_l1_dist(bi1, bi2) >= 4.0 and _bbox_l1_dist(bw1, bw2) <= 1.0:
                             aligned_pairs.append((int(c1), int(c2)))
+            aligned_set = {(min(a, b), max(a, b)) for a, b in aligned_pairs}
+            contacts = [p for p in contacts if (min(p[0], p[1]), max(p[0], p[1])) not in aligned_set]
             sequence_pairs: List[Tuple[int, int]] = []
             early_cleared = [
                 int(c)
@@ -1925,11 +2011,14 @@ class StallGuidedBeamPlanner:
         state_hash: Optional[str] = None,
         vlm_goal_heuristic: Optional[Callable[[np.ndarray], float]] = None,
         vlm_init_scale: Optional[float] = None,
+        observe: bool = True,
     ) -> Optional[float]:
         """
         Returns fused normalized goal distance (`0.0` = win satisfied, `~1.0` = initial state),
         or `None` if no goal signal exists. Normalizes raw Option-4 `compile_executable_goal_heuristic`
         distances (e.g. pixel counts or L1 gaps) by `vlm_init_scale` so they fuse cleanly with `H_goal`.
+        Pass `observe=False` from speculative planners (e.g. `OptionLevelBeamPlanner`) to keep
+        distiller per-level telemetry strictly read-only.
         """
         has_rel = self.distiller.num_predicates > 0
         has_vlm = vlm_goal_heuristic is not None
@@ -1938,7 +2027,16 @@ class StallGuidedBeamPlanner:
 
         vals: List[Tuple[float, float]] = []
         if has_rel:
-            vals.append((1.0, float(self.distiller.score_goal_distance(frame_nope, state_hash=state_hash))))
+            vals.append(
+                (
+                    1.0,
+                    float(
+                        self.distiller.score_goal_distance(
+                            frame_nope, state_hash=state_hash, observe=observe
+                        )
+                    ),
+                )
+            )
         if has_vlm and vlm_goal_heuristic is not None:
             try:
                 vh = float(vlm_goal_heuristic(frame_nope))

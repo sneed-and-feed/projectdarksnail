@@ -601,6 +601,15 @@ def _format_prior_win_summary(item: Any, idx: int) -> str:
             )
             if sp:
                 parts.append(f"seq={sp}")
+        role_tags = item.get("role_tags")
+        if isinstance(role_tags, Mapping) and role_tags:
+            rt = ",".join(f"{k}:c{int(v)}" for k, v in list(role_tags.items())[:3] if v is not None)
+            if rt:
+                parts.append(f"roles={rt}")
+        elif isinstance(role_tags, Sequence) and not isinstance(role_tags, str) and role_tags:
+            rt = ",".join(str(x) for x in list(role_tags)[:3])
+            if rt:
+                parts.append(f"roles={rt}")
         if not parts and item.get("induced_predicates"):
             preds_s = ";".join(str(pr) for pr in list(item["induced_predicates"])[:2])
             if preds_s:
@@ -652,10 +661,12 @@ def build_measured_guessed_briefing(
     if goal_dsl_mode:
         raw_hud = state_summary.get("topo_hud")
         if (not raw_hud) and grid_nope is not None:
+            roles_ref = state_summary.get("level_init_frame", state_summary.get("frame_init_nope"))
             raw_hud = format_topological_hud(
                 grid_nope,
                 ego_colors=state_summary.get("ego_colors"),
                 moved_colors=state_summary.get("moved_colors"),
+                roles_reference_frame=roles_ref,
             )
         if isinstance(raw_hud, str) and raw_hud.strip():
             topo_hud_lines = [ln.strip() for ln in raw_hud.strip().splitlines() if ln.strip()][:3]
@@ -4429,6 +4440,7 @@ class Arc3System2Bridge:
                 grid,
                 ego_colors=eff_ego,
                 moved_colors=eff_moved,
+                roles_reference_frame=eff_init_frame,
             )
 
         # 1. Render 256x256 annotated Blueprint + <400-token Measured-Guessed Briefing

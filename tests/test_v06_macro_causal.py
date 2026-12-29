@@ -60,6 +60,8 @@ from darksnail.macro_options_v6 import (
 )
 from darksnail.synthetic_pomdp_curriculum import (
     GOAL_MECHANIC_FAMILIES,
+    build_balanced_val_batches,
+    episodes_to_candidates,
     generate_goal_dsl_curriculum,
 )
 from scripts.evaluate_darksnail_arc3 import PUBLIC_25_GAME_IDS, build_arg_parser
@@ -809,71 +811,124 @@ def test_v06_adaptive_saturation_stall_trigger_safety_and_cli_flag():
         v06_agent._record_v06_saturation_step("h_stuck")
         assert v06_agent._update_v05_stall_state([1, 2, 3, 4]) is False
 
-    # 3. Level 2+ (current_level == 1): MUST remain False for ALL steps < 180 even if saturated!
+    # 3. Amendment 1: Level 2+ trigger_sat requires resets==0, step>=320, ssp>=160, uniq<=12, dtrop==0
     agent_sat = DarkSnailArc3Agent(
-        max_actions=300,
+        max_actions=500,
         seed=0,
         enable_v05_stall_solver=True,
         enable_v06_macro_causal=True,
     )
     agent_sat.current_level = 1
-    for step in range(1, 180):
+    for step in range(1, 320):
         agent_sat.level_step_count = step
-        agent_sat._record_v06_saturation_step(f"h_{step % 2}")  # only 2 unique hashes
+        agent_sat.steps_since_progress = step
+        agent_sat._record_v06_saturation_step(f"h_{step % 4}")
         assert agent_sat._update_v05_stall_state([1, 2, 3, 4]) is False, (
-            f"Adaptive saturation fired prematurely at step {step} < 180!"
+            f"Adaptive saturation fired prematurely at step {step} < 320!"
         )
     assert agent_sat.v05_stall_active is False
 
-    # At step == 180 with 48-step novelty saturated (<= 3 unique hashes, delta_trop == 0) -> MUST trigger True!
-    agent_sat.level_step_count = 180
+    # Still False if resets > 0 or steps_since_progress < 160
+    agent_sat.level_step_count = 320
+    agent_sat.v05_level_resets = 1
+    agent_sat.steps_since_progress = 160
     agent_sat._record_v06_saturation_step("h_0")
+    assert agent_sat._update_v05_stall_state([1, 2, 3, 4]) is False
+    agent_sat.v05_level_resets = 0
+    agent_sat.steps_since_progress = 159
+    assert agent_sat._update_v05_stall_state([1, 2, 3, 4]) is False
+
+    # Fires strictly once resets==0, step>=320, ssp>=160, uniq<=12, dtrop==0!
+    agent_sat.steps_since_progress = 160
     assert agent_sat._update_v05_stall_state([1, 2, 3, 4]) is True
     assert agent_sat.v05_stall_active is True
     assert agent_sat.get_v06_diagnostics()["adaptive_saturation_triggers"] == 1
 
-    # Confirm v0.5 (enable_v06_macro_causal=False) stays False at step 180 under identical saturation
+    # Confirm v0.5 (enable_v06_macro_causal=False) stays False at step 320 under identical saturation
     v05_agent.current_level = 1
-    v05_agent.level_step_count = 180
-    v05_agent.steps_since_progress = 60
+    v05_agent.level_step_count = 320
+    v05_agent.steps_since_progress = 160
     assert v05_agent._update_v05_stall_state([1, 2, 3, 4]) is False
 
-    # 4. Healthy novelty at step >= 180 MUST keep stall_active == False!
+    # 4. Healthy novelty at step >= 320 (uniq > 12) MUST keep stall_active == False!
     agent_nov = DarkSnailArc3Agent(
-        max_actions=300,
+        max_actions=450,
         seed=0,
         enable_v05_stall_solver=True,
         enable_v06_macro_causal=True,
     )
     agent_nov.current_level = 1
-    for step in range(1, 230):
+    for step in range(1, 360):
         agent_nov.level_step_count = step
+        agent_nov.steps_since_progress = 200
         agent_nov._record_v06_saturation_step(f"unique_{step}")
         assert agent_nov._update_v05_stall_state([1, 2, 3, 4]) is False
     assert agent_nov.v05_stall_active is False
 
-    # 5. Verified-VLM-Goal Wake: active when verified VLM goal heuristic present & >= 48 stagnant steps at step >= 180
+    # 5. Amendment 1: trigger_vlm_wake & trigger_early_reset REMOVED; soft VLM frontier bonus instead!
     agent_vlm = DarkSnailArc3Agent(
-        max_actions=300,
+        max_actions=450,
         seed=0,
         enable_v05_stall_solver=True,
         enable_vlm_goal_dsl=True,
         enable_v06_macro_causal=True,
     )
     agent_vlm.current_level = 1
-    agent_vlm.v05_vlm_goal_heuristic = lambda f: 0.5
-    # Under healthy progress (< 48 stagnant) or step < 180 -> False
-    agent_vlm.level_step_count = 179
-    agent_vlm.steps_since_progress = 55
+    agent_vlm.v05_vlm_goal_heuristic = lambda f: 0.2
+    agent_vlm._v05_vlm_init_scale = 1.0
+    # Verified VLM goal + ssp=80 at step=220 MUST NOT trigger destructive hard stall!
+    agent_vlm.level_step_count = 220
+    agent_vlm.steps_since_progress = 80
     assert agent_vlm._update_v05_stall_state([1, 2, 3, 4]) is False
-    agent_vlm.level_step_count = 190
-    agent_vlm.steps_since_progress = 47
+    assert agent_vlm.v05_stall_active is False
+    # Early reset (resets=3, zero_nov_streak=2) MUST NOT trigger hard stall (reverts to v0.5 >=6 / >=3)!
+    agent_vlm.v05_level_resets = 3
+    assert agent_vlm.v05_prefix_tabu is not None
+    agent_vlm.v05_prefix_tabu.zero_novelty_reset_streak = 2
     assert agent_vlm._update_v05_stall_state([1, 2, 3, 4]) is False
-    # At step >= 180 AND steps_since_progress >= 48 -> True!
-    agent_vlm.steps_since_progress = 48
-    assert agent_vlm._update_v05_stall_state([1, 2, 3, 4]) is True
-    assert agent_vlm.v05_stall_active is True
-    assert agent_vlm.get_v06_diagnostics()["adaptive_saturation_triggers"] == 1
+
+    # Verify soft non-stall VLM frontier bonus steers frontier selection toward lower-H state
+    # when not v05_stall_active and steps_since_progress >= 64 (zero tabu, zero click-flood!)
+    f_cur = np.zeros((64, 64), dtype=np.int32)
+    f_cur[20:24, 20:24] = 2
+    f_cur[20:24, 44:48] = 5
+    f_near = f_cur.copy()
+    f_near[20:24, 20:24] = 0
+    f_near[20:24, 36:40] = 2  # close to color 5 -> low VLM H
+    f_far = f_cur.copy()
+    f_far[20:24, 20:24] = 0
+    f_far[20:24, 4:8] = 2  # far from color 5 -> high VLM H
+
+    agent_vlm.current_game_id = "synthetic_soft_vlm"
+    agent_vlm.v05_level_resets = 0
+    agent_vlm.v05_prefix_tabu.zero_novelty_reset_streak = 0
+    agent_vlm.level_step_count = 200
+    agent_vlm.steps_since_progress = 64
+    agent_vlm.world_model.register_state(f_cur, step_idx=0)
+    # Record all 4 transitions from f_cur via public API so f_cur is fully explored and frontier BFS runs!
+    agent_vlm.world_model.record_transition(f_cur, f_cur, 1)
+    agent_vlm.world_model.record_transition(f_cur, f_cur, 2)
+    agent_vlm.world_model.record_transition(f_cur, f_far, 3)
+    agent_vlm.world_model.record_transition(f_cur, f_near, 4)
+    vlm_calls: List[int] = []
+    agent_vlm.v05_vlm_goal_heuristic = lambda fr: (
+        vlm_calls.append(1),
+        0.05 if np.array_equal(fr, f_near) else 0.95,
+    )[1]
+    agent_vlm._v05_vlm_init_scale = 1.0
+    obs_soft = SimpleNamespace(
+        frame=[f_cur],
+        available_actions=[1, 2, 3, 4],
+        levels_completed=1,
+        state="NOT_FINISHED",
+        game_id="synthetic_soft_vlm",
+    )
+    chosen_soft = agent_vlm.choose_action([], obs_soft)
+    chosen_id = int(getattr(chosen_soft, "value", chosen_soft))
+    assert len(vlm_calls) >= 2, f"Expected soft VLM frontier bonus to evaluate frontiers, calls={vlm_calls}"
+    assert chosen_id == 4, f"Expected soft VLM frontier bonus to steer toward f_near (action 4), got {chosen_id}"
+    assert agent_vlm.v05_stall_active is False
+    assert agent_vlm.get_v05_diagnostics()["tabu_penalties_applied"] == 0
 
     # 6. CLI flag parsing for --enable-v06-macro-causal
     parser = build_arg_parser()
@@ -1035,11 +1090,17 @@ def test_v06_zero_leakage_integrity_manifest_and_colab_notebook_dry_run():
         "cand_only_wins",
         "base_only_wins",
         "darksnail/macro_options_v6.py",
+        "gate3_convergence",
+        "ALLOW_GATE3_OVERRIDE",
+        "V061_FAMILY_WEIGHTS",
+        "v061_goal_lora_train_receipt.json",
+        "gemma4_arc3_v061_goal_dsl_stiefel_lora.safetensors",
         "v06_macro_causal_diagnostics.png",
         "SHA256SUMS.txt",
     ):
-        assert tok in full_text, f"v0.6 Colab notebook missing required reference: {tok}"
-    assert "L40S" not in full_text, "v0.6 Colab notebook must NOT recommend 48GB L40S for 31B bf16!"
+        assert tok in full_text, f"v0.6.1 Colab notebook missing required reference: {tok}"
+    assert "LORA_STEPS = 40" in full_text, "v0.6.1 notebook must default LORA_STEPS to 40!"
+    assert "L40S" not in full_text, "v0.6.1 Colab notebook must NOT recommend 48GB L40S for 31B bf16!"
     assert "def _aggregate_v06_diagnostics" not in full_text, (
         "v0.6 Colab notebook must import _aggregate_v06_diagnostics from scripts.evaluate_darksnail_arc3!"
     )
@@ -1444,3 +1505,319 @@ def test_v06_m2_closed_loop_planned_bfs_queue_abort_and_expiry_clear():
     agent2.planned_action_sequence = [1, 2]
     agent2._reset_v06_episode_state()
     assert agent2.planned_bfs_queue == [] and agent2.planned_action_sequence == []
+
+
+# ============================================================================
+# Section 9: v0.6.1 Stabilization Amendments (Amendments 2-6 & Gate 1)
+# ============================================================================
+
+
+def test_v061_amendment2_distiller_observe_false_immutability_and_target_colors():
+    f_init = np.zeros((64, 64), dtype=np.int32)
+    f_init[10:14, 10:14] = 2  # ego
+    f_init[10:12, 30:32] = 5  # target
+    f_init[50:54, 10:30] = 8  # static wall
+
+    f_mid = f_init.copy()
+    f_mid[10:14, 10:14] = 0
+    f_mid[10:14, 20:24] = 2
+
+    f_win = f_init.copy()
+    f_win[10:14, 10:14] = 0
+    f_win[10:14, 28:32] = 2  # color 5 eliminated
+
+    dist = CrossLevelRelationalGoalDistiller(enable_role_predicates=True)
+    dist.record_level_win(f_init, f_mid, 4, f_win, level_idx=1, ego_colors={2})
+    dist.reset_level_reference(f_init, ego_colors={2})
+
+    # Establish initial baseline via observe=True on f_init
+    h0 = dist.score_goal_distance(f_init, state_hash="init_h", ego_colors={2}, observe=True)
+    assert h0 > 0.0
+
+    # Snapshot ALL stateful per-level fields before speculative observe=False scoring
+    snap_moved = set(dist._level_moved_colors)
+    snap_ego = set(dist._level_ego_colors)
+    snap_obs_cnt = int(dist._level_obs_count)
+    snap_pred_init = dict(dist._pred_init_vals)
+    snap_pred_min = dict(dist._pred_observed_min)
+    snap_pred_max = dict(dist._pred_observed_max)
+    snap_h_min = dist._observed_h_min
+    snap_h_max = dist._observed_h_max
+    snap_cache_keys = set(dist._cache.keys())
+
+    # Speculative rollouts with observe=False (default) MUST NOT mutate ANY of the 5+ fields or clear _cache!
+    h_spec_mid = dist.score_goal_distance(
+        f_mid, state_hash="spec_mid", ego_colors={2}, moved_colors={2, 9}
+    )
+    h_spec_win = dist.score_goal_distance(
+        f_win, state_hash="spec_win", ego_colors={2}, moved_colors={2, 5, 9}, observe=False
+    )
+    assert h0 > h_spec_mid >= h_spec_win == 0.0
+    assert dist._level_moved_colors == snap_moved
+    assert dist._level_ego_colors == snap_ego
+    assert dist._level_obs_count == snap_obs_cnt
+    assert dist._pred_init_vals == snap_pred_init
+    assert dist._pred_observed_min == snap_pred_min
+    assert dist._pred_observed_max == snap_pred_max
+    assert dist._observed_h_min == snap_h_min
+    assert dist._observed_h_max == snap_h_max
+    assert set(dist._cache.keys()) == snap_cache_keys
+
+    # observe=True on real visited frame DOES update _level_obs_count and _observed_h_min
+    dist.score_goal_distance(f_win, state_hash="real_win", ego_colors={2}, observe=True)
+    assert dist._level_obs_count == snap_obs_cnt + 1
+    assert dist._observed_h_min == 0.0
+
+    # get_target_colors concrete-first vs palette-shift role fallback:
+    # Train a clean merge win (color 7: 2cc -> 1cc) inducing concrete component_count_reduced(7) + role_merge(multi_component)
+    fm_init = np.zeros((64, 64), dtype=np.int32)
+    fm_init[20:22, 10:12] = 7
+    fm_init[20:22, 16:18] = 7
+    fm_win = np.zeros((64, 64), dtype=np.int32)
+    fm_win[20:22, 10:18] = 7
+    dist_m = CrossLevelRelationalGoalDistiller(enable_role_predicates=True)
+    dist_m.record_level_win(fm_init, fm_init, 4, fm_win, level_idx=1)
+
+    # On same palette (concrete color 7 applies), a 3-component distractor color 13 (multi_component role) MUST NOT leak!
+    fm_extra = fm_init.copy()
+    fm_extra[4:6, 4:6] = 13
+    fm_extra[4:6, 12:14] = 13
+    fm_extra[4:6, 20:22] = 13
+    dist_m.reset_level_reference(fm_extra)
+    tgts_concrete = dist_m.get_target_colors(fm_extra)
+    assert 7 in tgts_concrete and 13 not in tgts_concrete
+
+    # On true palette shift (color 7 absent -> 0 concrete predicates apply) -> falls back to role_merge target {14}!
+    perm = [0, 15, 11, 13, 12, 14, 9, 6, 4, 8, 3, 2, 1, 7, 5, 10]
+    fm_shift = _permute_grid_s16(fm_init, perm)
+    dist_m.reset_level_reference(fm_shift)
+    tgts_shift = dist_m.get_target_colors(fm_shift)
+    assert perm[7] in tgts_shift
+
+
+def test_v061_amendment3_gate1_single_target_eos_roles_and_align_geometry():
+    # Amendment 6: verify exact 6 fixed Goal-DSL primitives (no premature v0.7 expansion)
+    assert set(GOAL_DSL_KINDS) == {
+        "goal_clear",
+        "goal_contact",
+        "goal_match_color_count",
+        "goal_merge",
+        "goal_align_bbox",
+        "goal_sequence",
+    }
+
+    for split in ("train", "val"):
+        eps = generate_goal_dsl_curriculum(n_episodes=60, seed=2026, split=split, include_role_variants=True)
+        n_role = 0
+        n_lit = 0
+        for ep in eps:
+            # 1. Strictly 1 positive target per episode
+            assert len(ep.positive_dsl_completions) == 1, (
+                f"Expected 1 positive completion in {ep.episode_id}, got {len(ep.positive_dsl_completions)}"
+            )
+            pos_txt = ep.positive_dsl_completions[0]
+            rules = parse_dsl_hypotheses(pos_txt)
+            assert len(rules) == 1
+            r = rules[0]
+            role_vals = [
+                str(r.params[k])
+                for k in ("role", "role_a", "role_b", "first_role", "then_role")
+                if k in r.params
+            ]
+            roles_lines = [ln for ln in ep.briefing_text.splitlines() if ln.startswith("ROLES:")]
+            assert len(roles_lines) == 1
+            if role_vals:
+                n_role += 1
+                # 2. 100% of role= positive targets appear verbatim in ROLES: line (anchored to frames[0])!
+                for rv in role_vals:
+                    assert f"{rv}=c" in roles_lines[0], (
+                        f"Missing role {rv!r} in ROLES line {roles_lines[0]!r} for {ep.mechanic_family}"
+                    )
+            else:
+                n_lit += 1
+
+            # 3. goal_align_bbox geometry: GAPS >= 3 at t=2 and 0 spurious cnt= in PRIOR_LEVEL_WINS
+            if ep.mechanic_family == "goal_align_bbox":
+                for ln in ep.briefing_text.splitlines():
+                    if ln.startswith("PRIOR_LEVEL_WINS:"):
+                        assert "cnt=" not in ln, f"Spurious cnt= cue in goal_align_bbox: {ln}"
+                    if ln.startswith("GAPS:"):
+                        gaps = [int(m.group(1)) for m in re.finditer(r"=(\d+)", ln)]
+                        assert gaps and min(gaps) >= 3, f"Expected GAPS >= 3 in goal_align_bbox, got {ln}"
+        assert n_role >= 24 and n_lit >= 24, f"Expected ~50/50 role/literal split in {split}: {n_role}/{n_lit}"
+
+    # 4. Turn-termination / <eos> token appended to comp_ids in episodes_to_candidates & build_balanced_val_batches
+    class _EotTok(_V06Tok):
+        def __init__(self) -> None:
+            super().__init__()
+            self._vocab["<turn|>"] = 106
+            self._inv[106] = "<turn|>"
+            self._vocab["<end_of_turn>"] = 107
+            self._inv[107] = "<end_of_turn>"
+            self.unk_token_id = 3
+
+        def convert_tokens_to_ids(self, tok: str) -> int:
+            return int(self._vocab.get(tok, self.unk_token_id))
+
+    tok_eot = _EotTok()
+    sample_eps = generate_goal_dsl_curriculum(n_episodes=6, seed=2026, split="val", include_role_variants=True)
+    cands = episodes_to_candidates(
+        sample_eps, tok_eot, include_negatives=False, include_dsl_instructions=True, use_chat_template=True
+    )
+    assert len(cands) == 6
+    for cand in cands:
+        assert int(cand.completion_ids[-1]) == 106, f"Expected <end_of_turn> (106) at tail, got {cand.completion_ids}"
+
+    val_batches = build_balanced_val_batches(
+        sample_eps,
+        tok_eot,
+        max_per_family=1,
+        include_dsl_instructions=True,
+        use_chat_template=True,
+        mask_prompt_labels=True,
+    )
+    assert len(val_batches) == 6
+    for vb in val_batches:
+        ids_list = vb["input_ids"][0].tolist()
+        lbl_list = vb["labels"][0].tolist()
+        assert ids_list[-1] == 106 and lbl_list[-1] == 106, "Expected <end_of_turn> in val batch ids & loss labels!"
+
+
+def test_v061_amendment4_pause_stagnation_during_active_macro_advancing():
+    # Default max_stagnation_steps raised from 6 to 12
+    stack_def = CausalSubgoalStack()
+    assert stack_def.max_stagnation_steps == 12
+
+    f0 = np.zeros((64, 64), dtype=np.int32)
+    f0[10:14, 10:14] = 2  # ego
+    f0[10:14, 30:34] = 7  # switch
+    f0[48:52, 48:52] = 5  # target
+
+    sidecar = SphericalForkJEPASidecar(backbone_mode="online", seed=2026)
+    tok = sidecar._get_cached_tokenization(f0, state_hash="s0", update_tracker=True, ego_colors={2})
+    s_by_c = {s.color: s.slot_id for s in tok.slots if s.active}
+    sidecar.causal_influence_matrix.fill(0.0)
+    sidecar.causal_influence_matrix[s_by_c[7], s_by_c[5]] = 0.95
+
+    # With active_macro_advancing=True: stagnation_steps stays 0 for 14 steps while ttl_remaining decrements!
+    stack_pause = CausalSubgoalStack(max_depth=2, default_ttl=20, cooldown_steps=10)
+    sg = stack_pause.maybe_synthesize_on_plateau(
+        f0, target_colors={5}, jepa_sidecar=sidecar, ego_colors={2}, step_idx=0, state_hash="s0"
+    )
+    assert sg is not None
+    for step in range(1, 15):
+        pop = stack_pause.step_and_check_pop(
+            f0, sidecar, step_idx=step, state_hash="s0", ego_colors={2}, active_macro_advancing=True
+        )
+        assert pop is None, f"Subgoal prematurely expired at step {step} while active_macro_advancing=True!"
+    assert stack_pause.active_subgoal is not None
+    assert stack_pause.active_subgoal.stagnation_steps == 0
+    assert stack_pause.active_subgoal.ttl_remaining == 6  # TTL still decremented strictly per Theorem 15b!
+
+    # With active_macro_advancing=False: stagnant subgoal expires once stagnation_steps reaches 12
+    stack_exp = CausalSubgoalStack(max_depth=2, default_ttl=32, cooldown_steps=10)
+    sg2 = stack_exp.maybe_synthesize_on_plateau(
+        f0, target_colors={5}, jepa_sidecar=sidecar, ego_colors={2}, step_idx=0, state_hash="s0"
+    )
+    assert sg2 is not None
+    popped_at = None
+    for step in range(1, 20):
+        pop = stack_exp.step_and_check_pop(
+            f0, sidecar, step_idx=step, state_hash="s0", ego_colors={2}, active_macro_advancing=False
+        )
+        if pop == "expired":
+            popped_at = step
+            break
+    assert popped_at == 13, f"Expected stagnation expiry after 1 init + 12 stagnant steps (13), got {popped_at}"
+
+
+def test_v061_amendment5_deterministic_max_expansions_and_v05_primary_ordering():
+    # 1. Deterministic max_expansions=48 regardless of time_budget_ms (1.0ms vs 500.0ms)
+    f0 = np.zeros((64, 64), dtype=np.int32)
+    f0[24:28, 24:28] = 2
+    f0[4:8, 52:56] = 5
+    f_win = f0.copy()
+    f_win[4:8, 52:56] = 0
+
+    def _step_open(fr: np.ndarray, ak: Any) -> Optional[np.ndarray]:
+        if ak not in (1, 2, 3, 4):
+            return None
+        ys, xs = np.nonzero(fr == 2)
+        if ys.size == 0:
+            return None
+        y0, x0 = int(ys.min()), int(xs.min())
+        dy, dx = {1: (-4, 0), 2: (4, 0), 3: (0, -4), 4: (0, 4)}[int(ak)]
+        ny, nx = y0 + dy, x0 + dx
+        if not (0 <= ny <= 60 and 0 <= nx <= 60):
+            return fr.copy()
+        nxt = fr.copy()
+        nxt[fr == 2] = 0
+        nxt[ny : ny + 4, nx : nx + 4] = 2
+        return nxt
+
+    dist = CrossLevelRelationalGoalDistiller()
+    dist.record_level_win(f0, f0, 4, f_win, level_idx=1, ego_colors={2})
+    dist.reset_level_reference(f0, ego_colors={2})
+    wm = SimpleNamespace(
+        relational_dreamer=SimpleNamespace(
+            ego_colors={2},
+            wall_colors=set(),
+            collectible_colors={5},
+            kinematic_generators={1: (-4, 0, False), 2: (4, 0, False), 3: (0, -4, False), 4: (0, 4, False)},
+        ),
+        predict_action_outcome=_step_open,
+        out_edges={},
+        game_over_actions={},
+        self_loops={},
+    )
+    h0 = hash_grid_fast(f0)
+    p_tight = OptionLevelBeamPlanner(dist, CrossResetPrefixTabu(), max_macro_depth=5, time_budget_ms=1.0, max_expansions=48)
+    p_wide = OptionLevelBeamPlanner(dist, CrossResetPrefixTabu(), max_macro_depth=5, time_budget_ms=500.0, max_expansions=48)
+    r_tight = p_tight.plan_macro_sequence(f0, h0, [1, 2, 3, 4], wm, _step_open, min_improvement=0.01)
+    r_wide = p_wide.plan_macro_sequence(f0, h0, [1, 2, 3, 4], wm, _step_open, min_improvement=0.01)
+    assert p_tight.last_diagnostics["max_expansions"] == 48
+    assert p_tight.last_diagnostics["macro_options_expanded"] == p_wide.last_diagnostics["macro_options_expanded"]
+    if r_tight is not None and r_wide is not None:
+        assert r_tight[0] == r_wide[0]
+
+    # Explicit max_expansions=12 cap respected
+    p_small = OptionLevelBeamPlanner(dist, CrossResetPrefixTabu(), max_macro_depth=5, max_expansions=12)
+    p_small.plan_macro_sequence(f0, h0, [1, 2, 3, 4], wm, _step_open, min_improvement=0.99)
+    assert p_small.last_diagnostics["max_expansions"] == 12
+    assert p_small.last_diagnostics["macro_options_expanded"] <= 20  # depth-1 precompiled + <=12 cap
+
+    # 2. Verify v0.5-primary / v0.6-fallback ordering on DarkSnailArc3Agent when subgoal stack is empty:
+    #    If v05_beam_planner returns a plan with v05_best_h < 0.35 (good progress), v06_option_planner is NOT invoked!
+    agent = DarkSnailArc3Agent(
+        max_actions=40, seed=0, enable_v05_stall_solver=True, enable_v06_macro_causal=True
+    )
+    agent.current_game_id = "synthetic_a5"
+    agent.current_level = 1
+    agent.v05_stall_active = True
+    assert agent.v05_goal_distiller is not None
+    agent.v05_goal_distiller.record_level_win(f0, f0, 4, f_win, level_idx=1, ego_colors={2})
+    agent.v05_goal_distiller.reset_level_reference(f0, ego_colors={2})
+
+    call_log: List[str] = []
+    assert agent.v05_beam_planner is not None and agent.v06_option_planner is not None
+
+    def _stub_v05(*args: Any, **kwargs: Any) -> List[int]:
+        call_log.append("v05")
+        return [4, 4]
+
+    def _stub_v06(*args: Any, **kwargs: Any) -> Any:
+        call_log.append("v06")
+        return ([4, 4, 4], {"macro_depth_used": 1, "best_h": 0.01, "step_expected_hashes": [h0, h0, h0]})
+
+    agent.v05_beam_planner.plan_guided_sequence = _stub_v05  # type: ignore[method-assign]
+    agent.v06_option_planner.plan_macro_sequence = _stub_v06  # type: ignore[method-assign]
+    agent.world_model.predict_action_outcome = _step_open  # type: ignore[method-assign]
+    obs = SimpleNamespace(
+        frame=[f0],
+        available_actions=[1, 2, 3, 4],
+        levels_completed=1,
+        state="NOT_FINISHED",
+        game_id="synthetic_a5",
+    )
+    agent.choose_action([], obs)
+    assert "v05" in call_log and call_log[0] == "v05", f"Expected v05_beam_planner to run FIRST, got {call_log}"

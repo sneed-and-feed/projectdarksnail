@@ -121,7 +121,38 @@ Verified locally across all 25 public offline ARC-AGI-3 environments (`183` leve
 
 ---
 
-## 5. Step-by-Step Manual Google Colab Run Guide (`notebooks/darksnail_v06_macro_causal_colab.ipynb`)
+## 5. `v0.6.1` Stabilization Amendments & Pre-Flight Gates
+
+Following the initial `v0.6.0` Cloud Run RTX PRO 6000 4-arm ablation (`darksnail-v06-macro-causal-full-szmls`: Arm A `71/183` [post-hash-unification `tu93` L4 unlock], Arm B `70/183`, Arm C `67/183`, Arm D `69/183`, `5/5` canonical wins bit-identical across all 4 arms), a forensic diff pinpointed 5 domain-general defects causing regressions on `tu93`, `sc25`, `ar25`, `ka59` (Arm C), and `goal_align_bbox` (`0%` held-out clean pass). `v0.6.1` resolves all 5 strictly as a zero-regression stabilization release:
+
+1. **Amendment 1 — Hard-Stall & Soft-VLM Isolation (`darksnail/arc3.py`):**
+   - Removed `trigger_vlm_wake` and `trigger_early_reset` so reset-based hard stall reverts strictly to `v0.5` thresholds (`v05_stall_reset_threshold = 6` / `zero_nov_streak >= 3`), preventing premature `tabu`/`click_flood` lockouts (`ka59` Arm C, `ar25` L2).
+   - Restricted `trigger_sat` strictly to `v05_level_resets == 0 and level_step_count >= 320 and steps_since_progress >= 160` (`unique_hashes <= 12`, `delta_trop == 0`).
+   - Added gentle soft non-stall VLM frontier guidance (`1.75 * max(0.0, 1.0 - h_sh_v5)`) in `_score_frontier_subset` when `not v05_stall_active` and `steps_since_progress >= 64` (zero tabu, zero click-flood).
+2. **Amendment 2 — Purely Functional Speculative Distiller Scoring (`darksnail/goal_distiller_v5.py`, `darksnail/arc3.py`):**
+   - Added `observe: bool = False` to `CrossLevelRelationalGoalDistiller.score_goal_distance(...)`: when `observe=False` (default for all speculative beam/macro rollouts), ALL 5 per-level stateful fields (`_level_moved_colors` + `_cache`, `_level_obs_count`, `_pred_init_vals`, `_pred_observed_min/_max`, `_observed_h_min/_max`) remain strictly read-only (`observe=True` passed only on actual visited environment frames).
+   - Restricted `get_target_colors(...)` to emit `role_*` targets strictly when `0` concrete predicates apply (matching `score_goal_distance`'s palette-shift fallback).
+3. **Amendment 3 — Single-Target + `<eos>` Curriculum & `frames[0]` Role Anchoring (`darksnail/synthetic_pomdp_curriculum.py`, `darksnail/auto_finetune.py`, `darksnail/arc3_system2.py`):**
+   - Enforced strictly `len(ep.positive_dsl_completions) == 1` (~50% same-palette concrete / ~50% palette-shifted role targets) with balanced `1.0x` family weights and turn-termination (`<end_of_turn>` / `<eos>`) appended to `comp_ids` in `episodes_to_candidates` & `build_balanced_val_batches`.
+   - Anchored `ROLES:` to `level_init_frame` (`frames[0]`) in both synthetic and live briefings so `100%` of `role=` targets appear verbatim in `ROLES:`.
+   - Fixed `_goal_ep_align_bbox` geometry (`GAPS >= 3` at `t=2`, `0` spurious `cnt=` cues in `PRIOR_LEVEL_WINS`).
+4. **Amendment 4 — Pause Subgoal Stagnation During Active Macro Execution (`darksnail/macro_options_v6.py`, `darksnail/arc3.py`):**
+   - Added `active_macro_advancing: bool = False` to `CausalSubgoalStack.step_and_check_pop(...)` (pausing `stagnation_steps` while a verified `v06_option_macro` queue advances without divergence, while keeping `ttl_remaining` decrementing strictly per Lean Theorem 15b) and raised default `max_stagnation_steps` from `6` to `12`.
+5. **Amendment 5 — Deterministic Expansion Budget & `v0.5`-Primary / `v0.6`-Fallback Ordering (`darksnail/macro_options_v6.py`, `darksnail/arc3.py`):**
+   - Replaced the `40 ms` depth-`>= 2` wall-clock cutoff in `OptionLevelBeamPlanner.plan_macro_sequence(...)` with a deterministic `max_expansions = 48` node cap plus a `500 ms` emergency watchdog.
+   - When `CausalSubgoalStack` is empty, runs depth-6 `v05_beam_planner` first and prefers `v06_option_planner` only when `v05` returns `None` OR `v06` achieves near-win (`best_h <= 0.05` while `v05_best_h >= 0.35`).
+   - Gated `CausalSubgoalStack.maybe_synthesize_on_plateau(...)` on `steps_since_progress >= 32 and _v06_empty_beam_streak >= 4`.
+6. **Amendment 6 — Strict `v0.7` Defer Order:**
+   - The 6-predicate `@goal_*` DSL (`goal_clear`, `goal_contact`, `goal_match_color_count`, `goal_merge`, `goal_align_bbox`, `goal_sequence`) remains strictly fixed in `v0.6.1`; any schema expansion (`@goal_match_pattern`, `@goal_uniform_color`) is deferred to `v0.7`.
+
+### Pre-Flight Verification Gates (`v0.6.1`)
+- **Gate 1 (Curriculum & Unit Invariants):** `100%` single-target positives, `<eos>`/`<end_of_turn>` appended to `comp_ids`, `100%` `role=` targets verbatim in `ROLES:`, `0` spurious `cnt=` cues in `goal_align_bbox`, 5-field `observe=False` immutability, `active_macro_advancing`, deterministic `max_expansions=48`, and `v0.5`-primary ordering.
+- **Gate 2 (Local CPU Wide-JEPA Parity):** Zero regressions across `25` games (`>= 71/183`, `5/5` bit-identical canonical wins) under both online `18.8K` and pinned wide `5.10M` `SphericalForkJEPASidecar`.
+- **Gate 3 (In-Notebook Phase-1 LoRA Convergence — Enforced Before Arm D):** `40`-step balanced `1.0x` `v0.6.1` Goal-DSL `Stiefel-LoRA` must satisfy `val_loss_after <= 0.08`, `total_parsed_rules <= 68` (across `60` val episodes), and `val_after.episode_clean_pass_rate >= val_before.episode_clean_pass_rate + 0.15` (overridable only via `ALLOW_GATE3_OVERRIDE=1`).
+
+---
+
+## 6. Step-by-Step Manual Google Colab Run Guide (`notebooks/darksnail_v06_macro_causal_colab.ipynb`)
 
 Designed for interactive execution on **Google Colab Pro / Pro+** with per-phase and per-arm Google Drive persistence once the local CPU gate passes.
 

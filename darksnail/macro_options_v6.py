@@ -3,7 +3,7 @@ darksnail.macro_options_v6: Option-Level Macro Beam Planning & Causal Subgoal Sy
 
 Strictly zero-leakage and 100% game-agnostic (ARC3_INTEGRITY_MANIFEST compliant):
   - ZERO game-ID branching, ZERO environment inspection, deterministic under seed.
-  - Fast CPU/GPU execution (40ms depth-2+ time budget with deterministic depth-1 evaluation).
+  - Fast CPU/GPU execution (deterministic `max_expansions=48` node budget with `500ms` emergency watchdog).
 
 Components:
   1. `MacroOption`: Typed multi-step option descriptor (`nav_to_contact`, `latch_transition`,
@@ -234,7 +234,7 @@ class CausalSubgoalStack:
         default_ttl: int = 32,
         cooldown_steps: int = 64,
         max_pushes_per_level: int = 6,
-        max_stagnation_steps: int = 6,
+        max_stagnation_steps: int = 12,
     ) -> None:
         self.max_depth = max(1, int(max_depth))
         self.default_ttl = max(1, int(default_ttl))
@@ -449,11 +449,13 @@ class CausalSubgoalStack:
         step_idx: int = 0,
         state_hash: Optional[str] = None,
         ego_colors: Optional[Iterable[int]] = None,
+        active_macro_advancing: bool = False,
     ) -> Optional[str]:
         """
         Advances the active subgoal by 1 step and pops immediately with:
           - `"achieved"` if `slot_id` geodesic angle from `initial_z` > 0.15 OR its bbox/color mutated,
-          - `"expired"` if `ttl_remaining <= 0` (putting `slot_id` into cooldown for `cooldown_steps`).
+          - `"expired"` if `ttl_remaining <= 0` or Chebyshev stagnation reaches `max_stagnation_steps`
+            (paused while `active_macro_advancing=True`, while TTL still decrements per Theorem 15b).
         Returns `None` if the stack is empty or the subgoal remains active.
         """
         if not self.stack:
@@ -517,7 +519,7 @@ class CausalSubgoalStack:
                 if cur_h < sg.best_h - 1e-4:
                     sg.best_h = cur_h
                     sg.stagnation_steps = 0
-                else:
+                elif not active_macro_advancing:
                     sg.stagnation_steps += 1
                     if sg.stagnation_steps >= self.max_stagnation_steps:
                         self.stack.pop()
@@ -1386,13 +1388,15 @@ class OptionLevelBeamPlanner:
         max_macro_depth: int = 5,
         beam_width: int = 10,
         max_primitive_len: int = 64,
-        time_budget_ms: float = 40.0,
+        max_expansions: int = 48,
+        time_budget_ms: float = 500.0,
     ) -> None:
         self.distiller = distiller
         self.tabu = tabu
         self.max_macro_depth = max(1, int(max_macro_depth))
         self.beam_width = max(1, int(beam_width))
         self.max_primitive_len = max(1, int(max_primitive_len))
+        self.max_expansions = max(1, int(max_expansions))
         self.time_budget_ms = float(time_budget_ms)
         self.compiler = MacroOptionCompiler()
         self._base_planner = StallGuidedBeamPlanner(
@@ -1422,15 +1426,21 @@ class OptionLevelBeamPlanner:
             Sequence[Tuple[float, ActionKey, Optional[Dict[str, Any]]]]
         ] = None,
         allow_jepa_only_fallback: bool = True,
+        max_expansions: Optional[int] = None,
     ) -> Optional[Tuple[List[ActionKey], Dict[str, Any]]]:
         """
-        Runs an option-level beam search within `self.time_budget_ms` and returns
-        `(primitive_action_sequence, diagnostics)` if a sequence improving `H_active` by at
-        least `min_improvement` (or a JEPA-ranked unmodeled branch when symbolic prediction
-        is unavailable everywhere) is found; otherwise returns `None`.
+        Runs an option-level beam search bounded by a deterministic node expansion cap
+        (`max_expansions`, default `48`, with a `500 ms` emergency wall-clock watchdog) and
+        returns `(primitive_action_sequence, diagnostics)` if a sequence improving `H_active`
+        by at least `min_improvement` (or a JEPA-ranked unmodeled branch when allowed) is found;
+        otherwise returns `None`.
         """
         t_start = time.perf_counter()
-        deadline = t_start + (max(1.0, self.time_budget_ms) / 1000.0)
+        eff_max_expansions = max(
+            1, int(self.max_expansions if max_expansions is None else max_expansions)
+        )
+        # Keep a 500ms emergency watchdog ceiling; normal cutoff is strictly deterministic via max_expansions
+        watchdog_deadline = t_start + max(0.500, float(self.time_budget_ms) / 1000.0)
         start_grid = _to_2d_grid(start_frame_nope)
 
         eff_vlm_scale = vlm_init_scale
@@ -1456,6 +1466,7 @@ class OptionLevelBeamPlanner:
                 state_hash=sh,
                 vlm_goal_heuristic=vlm_goal_heuristic,
                 vlm_init_scale=eff_vlm_scale,
+                observe=False,
             )
 
         base_h = _eval_active_h(start_grid, start_hash)
@@ -1476,6 +1487,7 @@ class OptionLevelBeamPlanner:
         diag: Dict[str, Any] = {
             "macro_depth_used": 0,
             "macro_options_expanded": 0,
+            "max_expansions": int(eff_max_expansions),
             "macro_kinds_used": [],
             "base_h": float(base_h),
             "best_h": float(base_h),
@@ -1547,14 +1559,18 @@ class OptionLevelBeamPlanner:
             )
 
         for macro_depth in range(1, self.max_macro_depth + 1):
-            if macro_depth >= 2 and time.perf_counter() >= deadline:
+            if diag["macro_options_expanded"] >= eff_max_expansions:
+                break
+            if macro_depth >= 2 and time.perf_counter() >= watchdog_deadline:
                 break
             next_beam: List[
                 Tuple[float, int, np.ndarray, str, List[ActionKey], List[str], List[Optional[str]]]
             ] = []
 
             for _, cur_plen, cur_f, cur_sh, seq, kinds, seq_hashes in beam:
-                if macro_depth >= 2 and time.perf_counter() >= deadline:
+                if diag["macro_options_expanded"] >= eff_max_expansions:
+                    break
+                if macro_depth >= 2 and time.perf_counter() >= watchdog_deadline:
                     break
                 rem_len = self.max_primitive_len - cur_plen
                 if rem_len <= 0:
@@ -1631,8 +1647,10 @@ class OptionLevelBeamPlanner:
                 legal_first = list({o.actions[0] for o in cand_list})
 
                 for opt in cand_list:
-                    # Keep depth-1 100% deterministic under CPU load; enforce deadline at depth >= 2
-                    if macro_depth >= 2 and time.perf_counter() >= deadline:
+                    # Deterministic node budget across CPU/GPU; 500ms watchdog only for emergency depth >= 2 safety
+                    if diag["macro_options_expanded"] >= eff_max_expansions:
+                        break
+                    if macro_depth >= 2 and time.perf_counter() >= watchdog_deadline:
                         break
                     first_ak = opt.actions[0]
                     if first_ak in go_here or first_ak in sl_here:
