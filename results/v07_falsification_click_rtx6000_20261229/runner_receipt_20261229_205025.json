@@ -1,0 +1,30 @@
+{
+  "timestamp_utc": "20261229_205025",
+  "repo_root": "/workspace/darksnail",
+  "input_notebook": "/workspace/darksnail/notebooks/darksnail_v07_falsification_click_colab.ipynb",
+  "cell_count": 15,
+  "executed_notebook": "/tmp/darksnail_v07_phase2/darksnail_v07_falsification_click_colab_executed_20261229_205025.ipynb",
+  "output_dir": "/tmp/darksnail_v07_phase2",
+  "model_source": "local_dir:/mnt/models/gemma-4-31B-it",
+  "gcs_upload": "gs://<BUCKET>/darksnail-runs/v07-phase2",
+  "kernel": "python3",
+  "timeout_sec": -1,
+  "parameters": {
+    "SMOKE_TEST": false,
+    "ARC3_SEED": 0,
+    "MAX_ACTIONS": 1000,
+    "RUN_GOAL_LORA_TRAIN": false,
+    "RUN_EVAL_ARMS": true,
+    "PRETRAINED_V07_LORA_PATH": "/mnt/models/darksnail-runs/v07-phase1/gemma4_arc3_v07_goal_dsl_stiefel_lora.safetensors",
+    "MODEL_SOURCE": "gcs",
+    "GCS_MODEL_URI": "gs://<BUCKET>/gemma-4-31B-it",
+    "MOUNT_GOOGLE_DRIVE": false
+  },
+  "dry_run": false,
+  "status": "success",
+  "engine": "papermill",
+  "elapsed_sec": 5503.94,
+  "html_exported": true,
+  "html_path": "/tmp/darksnail_v07_phase2/darksnail_v07_falsification_click_colab_executed_20261229_205025.html",
+  "error": null
+}

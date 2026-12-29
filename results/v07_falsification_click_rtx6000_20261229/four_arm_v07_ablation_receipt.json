@@ -1,0 +1,413 @@
+{
+  "skipped": false,
+  "version": "v0.7.0",
+  "smoke_test": false,
+  "num_games": 25,
+  "max_actions_per_game": 1000,
+  "arc3_seed": 0,
+  "seed": 2026,
+  "diagnostic_plot": "v07_falsification_click_diagnostics.png",
+  "arm_summaries": {
+    "arm_a_v061b_cpu_control": {
+      "total_levels_completed": 71,
+      "total_levels_available": 183,
+      "level_completion_rate_pct": 38.8,
+      "full_games_won": 5,
+      "canonical_5_wins_preserved": true,
+      "official_rhae_scorecard_score_pct": 22.7603,
+      "total_vlm_calls": 0,
+      "total_verified_goal_rules": 0,
+      "total_verified_dsl_rules": 0,
+      "total_rejected_dsl_rules": 0,
+      "v06_diagnostics": {
+        "macro_plans_triggered": 27,
+        "mean_macro_primitive_len": 6.926,
+        "causal_subgoals_pushed": 1,
+        "causal_subgoals_achieved": 0,
+        "causal_subgoals_expired": 0,
+        "carried_goals_revalidated": 0,
+        "jepa_rollout_fallbacks_used": 1436,
+        "adaptive_saturation_triggers": 0
+      },
+      "v07_diagnostics": {},
+      "wall_time_sec": 606.35
+    },
+    "arm_b_v07_falsification_click_cpu": {
+      "total_levels_completed": 71,
+      "total_levels_available": 183,
+      "level_completion_rate_pct": 38.8,
+      "full_games_won": 5,
+      "canonical_5_wins_preserved": true,
+      "official_rhae_scorecard_score_pct": 22.7589,
+      "total_vlm_calls": 0,
+      "total_verified_goal_rules": 0,
+      "total_verified_dsl_rules": 0,
+      "total_rejected_dsl_rules": 0,
+      "v06_diagnostics": {
+        "macro_plans_triggered": 65,
+        "mean_macro_primitive_len": 7.938,
+        "causal_subgoals_pushed": 21,
+        "causal_subgoals_achieved": 3,
+        "causal_subgoals_expired": 15,
+        "carried_goals_revalidated": 0,
+        "jepa_rollout_fallbacks_used": 1926,
+        "adaptive_saturation_triggers": 0
+      },
+      "v07_diagnostics": {
+        "mirage_strikes_recorded": 55,
+        "mirage_triggered_subgoals": 3,
+        "click_laws_induced": 1,
+        "click_law_kinds": {
+          "component_recolor": 1
+        },
+        "click_law_predictions_used": 5768,
+        "observed_click_transitions": 7609,
+        "flat_h_stall_triggers": 6,
+        "flat_h_reset_safety_disarms": 1,
+        "pure_click_vlm_wakes": 0,
+        "mirage_vlm_requeries": 0
+      },
+      "wall_time_sec": 1062.11
+    },
+    "arm_c_v07_zeroshot_vlm": {
+      "total_levels_completed": 72,
+      "total_levels_available": 183,
+      "level_completion_rate_pct": 39.34,
+      "full_games_won": 5,
+      "canonical_5_wins_preserved": true,
+      "official_rhae_scorecard_score_pct": 22.7599,
+      "total_vlm_calls": 158,
+      "total_verified_goal_rules": 2,
+      "total_verified_dsl_rules": 2,
+      "total_rejected_dsl_rules": 113,
+      "v06_diagnostics": {
+        "macro_plans_triggered": 74,
+        "mean_macro_primitive_len": 10.324,
+        "causal_subgoals_pushed": 23,
+        "causal_subgoals_achieved": 3,
+        "causal_subgoals_expired": 15,
+        "carried_goals_revalidated": 1,
+        "jepa_rollout_fallbacks_used": 1936,
+        "adaptive_saturation_triggers": 0
+      },
+      "v07_diagnostics": {
+        "mirage_strikes_recorded": 57,
+        "mirage_triggered_subgoals": 3,
+        "click_laws_induced": 1,
+        "click_law_kinds": {
+          "component_recolor": 1
+        },
+        "click_law_predictions_used": 5768,
+        "observed_click_transitions": 7635,
+        "flat_h_stall_triggers": 6,
+        "flat_h_reset_safety_disarms": 1,
+        "pure_click_vlm_wakes": 6,
+        "mirage_vlm_requeries": 0
+      },
+      "wall_time_sec": 1342.43
+    },
+    "arm_d_v07_full_goal_lora": {
+      "total_levels_completed": 72,
+      "total_levels_available": 183,
+      "level_completion_rate_pct": 39.34,
+      "full_games_won": 5,
+      "canonical_5_wins_preserved": true,
+      "official_rhae_scorecard_score_pct": 22.7602,
+      "total_vlm_calls": 153,
+      "total_verified_goal_rules": 3,
+      "total_verified_dsl_rules": 3,
+      "total_rejected_dsl_rules": 106,
+      "v06_diagnostics": {
+        "macro_plans_triggered": 72,
+        "mean_macro_primitive_len": 10.389,
+        "causal_subgoals_pushed": 21,
+        "causal_subgoals_achieved": 3,
+        "causal_subgoals_expired": 13,
+        "carried_goals_revalidated": 2,
+        "jepa_rollout_fallbacks_used": 1936,
+        "adaptive_saturation_triggers": 0
+      },
+      "v07_diagnostics": {
+        "mirage_strikes_recorded": 55,
+        "mirage_triggered_subgoals": 3,
+        "click_laws_induced": 1,
+        "click_law_kinds": {
+          "component_recolor": 1
+        },
+        "click_law_predictions_used": 5768,
+        "observed_click_transitions": 7630,
+        "flat_h_stall_triggers": 6,
+        "flat_h_reset_safety_disarms": 1,
+        "pure_click_vlm_wakes": 6,
+        "mirage_vlm_requeries": 0
+      },
+      "wall_time_sec": 1290.77
+    }
+  },
+  "paired_comparisons": {
+    "arm_b_v07_falsification_click_cpu_vs_arm_a_v061b_cpu_control": {
+      "primary_test_note": "25-game levels_paired_stats (Wilcoxon/bootstrap) is primary; 183-level McNemar is game-clustered.",
+      "delta_levels_total": 0,
+      "delta_rhae_pct": -0.0014,
+      "delta_vlm_calls": 0,
+      "per_game_level_deltas": {},
+      "levels_paired_stats": {
+        "n_pairs": 25,
+        "mean_diff": 0.0,
+        "sum_diff": 0.0,
+        "wins": 0,
+        "losses": 0,
+        "ties": 25,
+        "sign_test_p_value": 1.0,
+        "wilcoxon_p_value": 1.0,
+        "bootstrap_95_ci": [
+          0.0,
+          0.0
+        ]
+      },
+      "rhae_paired_stats": {
+        "n_pairs": 25,
+        "mean_diff": -0.0013833075439426403,
+        "sum_diff": -0.03458268859856601,
+        "wins": 2,
+        "losses": 3,
+        "ties": 20,
+        "sign_test_p_value": 1.0,
+        "wilcoxon_p_value": 0.6858304344516057,
+        "bootstrap_95_ci": [
+          -0.01119324114510719,
+          0.010714734652841047
+        ]
+      },
+      "level_mcnemar_clustered": {
+        "n_pairs": 183,
+        "cand_only_wins": 0,
+        "base_only_wins": 0,
+        "discordant": 0,
+        "exact_mcnemar_p": 1.0,
+        "chi2_cc": 0.0
+      },
+      "full_win_mcnemar": {
+        "n_pairs": 25,
+        "cand_only_wins": 0,
+        "base_only_wins": 0,
+        "discordant": 0,
+        "exact_mcnemar_p": 1.0,
+        "chi2_cc": 0.0
+      }
+    },
+    "arm_c_v07_zeroshot_vlm_vs_arm_a_v061b_cpu_control": {
+      "primary_test_note": "25-game levels_paired_stats (Wilcoxon/bootstrap) is primary; 183-level McNemar is game-clustered.",
+      "delta_levels_total": 1,
+      "delta_rhae_pct": -0.0004,
+      "delta_vlm_calls": 158,
+      "per_game_level_deltas": {
+        "ar25": 1
+      },
+      "levels_paired_stats": {
+        "n_pairs": 25,
+        "mean_diff": 0.04,
+        "sum_diff": 1.0,
+        "wins": 1,
+        "losses": 0,
+        "ties": 24,
+        "sign_test_p_value": 1.0,
+        "wilcoxon_p_value": 0.31731050786291415,
+        "bootstrap_95_ci": [
+          0.0,
+          0.12
+        ]
+      },
+      "rhae_paired_stats": {
+        "n_pairs": 25,
+        "mean_diff": -0.00035772205770025407,
+        "sum_diff": -0.008943051442506351,
+        "wins": 3,
+        "losses": 3,
+        "ties": 19,
+        "sign_test_p_value": 1.0,
+        "wilcoxon_p_value": 0.7531523647659145,
+        "bootstrap_95_ci": [
+          -0.010425927076042939,
+          0.011742047433899583
+        ]
+      },
+      "level_mcnemar_clustered": {
+        "n_pairs": 183,
+        "cand_only_wins": 1,
+        "base_only_wins": 0,
+        "discordant": 1,
+        "exact_mcnemar_p": 1.0,
+        "chi2_cc": 0.0
+      },
+      "full_win_mcnemar": {
+        "n_pairs": 25,
+        "cand_only_wins": 0,
+        "base_only_wins": 0,
+        "discordant": 0,
+        "exact_mcnemar_p": 1.0,
+        "chi2_cc": 0.0
+      }
+    },
+    "arm_d_v07_full_goal_lora_vs_arm_a_v061b_cpu_control": {
+      "primary_test_note": "25-game levels_paired_stats (Wilcoxon/bootstrap) is primary; 183-level McNemar is game-clustered.",
+      "delta_levels_total": 1,
+      "delta_rhae_pct": -0.0001,
+      "delta_vlm_calls": 153,
+      "per_game_level_deltas": {
+        "lf52": 1
+      },
+      "levels_paired_stats": {
+        "n_pairs": 25,
+        "mean_diff": 0.04,
+        "sum_diff": 1.0,
+        "wins": 1,
+        "losses": 0,
+        "ties": 24,
+        "sign_test_p_value": 1.0,
+        "wilcoxon_p_value": 0.31731050786291415,
+        "bootstrap_95_ci": [
+          0.0,
+          0.12
+        ]
+      },
+      "rhae_paired_stats": {
+        "n_pairs": 25,
+        "mean_diff": -5.6201488730496516e-05,
+        "sum_diff": -0.001405037218262413,
+        "wins": 3,
+        "losses": 3,
+        "ties": 19,
+        "sign_test_p_value": 1.0,
+        "wilcoxon_p_value": 0.7531523647659145,
+        "bootstrap_95_ci": [
+          -0.010251899209658542,
+          0.012341761490694724
+        ]
+      },
+      "level_mcnemar_clustered": {
+        "n_pairs": 183,
+        "cand_only_wins": 1,
+        "base_only_wins": 0,
+        "discordant": 1,
+        "exact_mcnemar_p": 1.0,
+        "chi2_cc": 0.0
+      },
+      "full_win_mcnemar": {
+        "n_pairs": 25,
+        "cand_only_wins": 0,
+        "base_only_wins": 0,
+        "discordant": 0,
+        "exact_mcnemar_p": 1.0,
+        "chi2_cc": 0.0
+      }
+    },
+    "arm_d_v07_full_goal_lora_vs_arm_b_v07_falsification_click_cpu": {
+      "primary_test_note": "25-game levels_paired_stats (Wilcoxon/bootstrap) is primary; 183-level McNemar is game-clustered.",
+      "delta_levels_total": 1,
+      "delta_rhae_pct": 0.0013,
+      "delta_vlm_calls": 153,
+      "per_game_level_deltas": {
+        "lf52": 1
+      },
+      "levels_paired_stats": {
+        "n_pairs": 25,
+        "mean_diff": 0.04,
+        "sum_diff": 1.0,
+        "wins": 1,
+        "losses": 0,
+        "ties": 24,
+        "sign_test_p_value": 1.0,
+        "wilcoxon_p_value": 0.31731050786291415,
+        "bootstrap_95_ci": [
+          0.0,
+          0.12
+        ]
+      },
+      "rhae_paired_stats": {
+        "n_pairs": 25,
+        "mean_diff": 0.0013271060552121439,
+        "sum_diff": 0.0331776513803036,
+        "wins": 1,
+        "losses": 0,
+        "ties": 24,
+        "sign_test_p_value": 1.0,
+        "wilcoxon_p_value": 0.31731050786291415,
+        "bootstrap_95_ci": [
+          0.0,
+          0.003981318165636432
+        ]
+      },
+      "level_mcnemar_clustered": {
+        "n_pairs": 183,
+        "cand_only_wins": 1,
+        "base_only_wins": 0,
+        "discordant": 1,
+        "exact_mcnemar_p": 1.0,
+        "chi2_cc": 0.0
+      },
+      "full_win_mcnemar": {
+        "n_pairs": 25,
+        "cand_only_wins": 0,
+        "base_only_wins": 0,
+        "discordant": 0,
+        "exact_mcnemar_p": 1.0,
+        "chi2_cc": 0.0
+      }
+    },
+    "arm_d_v07_full_goal_lora_vs_arm_c_v07_zeroshot_vlm": {
+      "primary_test_note": "25-game levels_paired_stats (Wilcoxon/bootstrap) is primary; 183-level McNemar is game-clustered.",
+      "delta_levels_total": 0,
+      "delta_rhae_pct": 0.0003,
+      "delta_vlm_calls": -5,
+      "per_game_level_deltas": {
+        "ar25": -1,
+        "lf52": 1
+      },
+      "levels_paired_stats": {
+        "n_pairs": 25,
+        "mean_diff": 0.0,
+        "sum_diff": 0.0,
+        "wins": 1,
+        "losses": 1,
+        "ties": 23,
+        "sign_test_p_value": 1.0,
+        "wilcoxon_p_value": 1.0,
+        "bootstrap_95_ci": [
+          -0.12,
+          0.12
+        ]
+      },
+      "rhae_paired_stats": {
+        "n_pairs": 25,
+        "mean_diff": 0.00030152056896975754,
+        "sum_diff": 0.0075380142242439385,
+        "wins": 1,
+        "losses": 1,
+        "ties": 23,
+        "sign_test_p_value": 1.0,
+        "wilcoxon_p_value": 0.6547208460185769,
+        "bootstrap_95_ci": [
+          -0.003076756458727159,
+          0.003981318165636432
+        ]
+      },
+      "level_mcnemar_clustered": {
+        "n_pairs": 183,
+        "cand_only_wins": 1,
+        "base_only_wins": 1,
+        "discordant": 2,
+        "exact_mcnemar_p": 1.0,
+        "chi2_cc": 0.0
+      },
+      "full_win_mcnemar": {
+        "n_pairs": 25,
+        "cand_only_wins": 0,
+        "base_only_wins": 0,
+        "discordant": 0,
+        "exact_mcnemar_p": 1.0,
+        "chi2_cc": 0.0
+      }
+    }
+  }
+}
