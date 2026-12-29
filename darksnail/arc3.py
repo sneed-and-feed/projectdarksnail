@@ -20348,32 +20348,6 @@ class DarkSnailArc3Agent:
                             )
                             if h_sh_v5 is not None:
                                 v05_goal_bonus = 5.50 * max(0.0, 1.0 - h_sh_v5)
-                    elif (
-                        self.enable_v06_macro_causal
-                        and not getattr(self, "v05_stall_active", False)
-                        and self.v05_vlm_goal_heuristic is not None
-                        and self.steps_since_progress >= 64
-                        and self.v05_beam_planner is not None
-                    ):
-                        sh_nope_v5 = self.world_model.get_nope_frame(sh)
-                        if sh_nope_v5 is not None:
-                            try:
-                                h_sh_v5 = self.v05_beam_planner.evaluate_fused_heuristic(
-                                    sh_nope_v5,
-                                    state_hash=sh,
-                                    vlm_goal_heuristic=self.v05_vlm_goal_heuristic,
-                                    vlm_init_scale=self._v05_vlm_init_scale,
-                                    observe=False,
-                                )
-                            except TypeError:
-                                h_sh_v5 = self.v05_beam_planner.evaluate_fused_heuristic(
-                                    sh_nope_v5,
-                                    state_hash=sh,
-                                    vlm_goal_heuristic=self.v05_vlm_goal_heuristic,
-                                    vlm_init_scale=self._v05_vlm_init_scale,
-                                )
-                            if h_sh_v5 is not None:
-                                v05_goal_bonus = 1.75 * max(0.0, 1.0 - h_sh_v5)
                     v05_rot_pen = (
                         self.v05_prefix_tabu.get_frontier_rotation_penalty(sh)
                         if (

@@ -865,7 +865,7 @@ def test_v06_adaptive_saturation_stall_trigger_safety_and_cli_flag():
         assert agent_nov._update_v05_stall_state([1, 2, 3, 4]) is False
     assert agent_nov.v05_stall_active is False
 
-    # 5. Amendment 1: trigger_vlm_wake & trigger_early_reset REMOVED; soft VLM frontier bonus instead!
+    # 5. Amendment 1 + v0.6.1b: trigger_vlm_wake & trigger_early_reset REMOVED; strict stall-gated VLM orthogonality!
     agent_vlm = DarkSnailArc3Agent(
         max_actions=450,
         seed=0,
@@ -887,48 +887,90 @@ def test_v06_adaptive_saturation_stall_trigger_safety_and_cli_flag():
     agent_vlm.v05_prefix_tabu.zero_novelty_reset_streak = 2
     assert agent_vlm._update_v05_stall_state([1, 2, 3, 4]) is False
 
-    # Verify soft non-stall VLM frontier bonus steers frontier selection toward lower-H state
-    # when not v05_stall_active and steps_since_progress >= 64 (zero tabu, zero click-flood!)
+    # Verify strict 100% stall-gated VLM orthogonality:
+    # (a) When v05_stall_active == False (even at ssp >= 64), attaching v05_vlm_goal_heuristic has
+    #     ZERO effect on frontier scoring / action choice (0 heuristic calls, bit-identical choice, 0 tabu)!
+    # (b) When v05_stall_active == True, v05_vlm_goal_heuristic actively steers frontier selection toward lower-H!
     f_cur = np.zeros((64, 64), dtype=np.int32)
     f_cur[20:24, 20:24] = 2
     f_cur[20:24, 44:48] = 5
     f_near = f_cur.copy()
     f_near[20:24, 20:24] = 0
-    f_near[20:24, 36:40] = 2  # close to color 5 -> low VLM H
+    f_near[20:24, 36:40] = 2
     f_far = f_cur.copy()
     f_far[20:24, 20:24] = 0
-    f_far[20:24, 4:8] = 2  # far from color 5 -> high VLM H
+    f_far[20:24, 4:8] = 2
 
-    agent_vlm.current_game_id = "synthetic_soft_vlm"
-    agent_vlm.v05_level_resets = 0
-    agent_vlm.v05_prefix_tabu.zero_novelty_reset_streak = 0
-    agent_vlm.level_step_count = 200
-    agent_vlm.steps_since_progress = 64
-    agent_vlm.world_model.register_state(f_cur, step_idx=0)
-    # Record all 4 transitions from f_cur via public API so f_cur is fully explored and frontier BFS runs!
-    agent_vlm.world_model.record_transition(f_cur, f_cur, 1)
-    agent_vlm.world_model.record_transition(f_cur, f_cur, 2)
-    agent_vlm.world_model.record_transition(f_cur, f_far, 3)
-    agent_vlm.world_model.record_transition(f_cur, f_near, 4)
-    vlm_calls: List[int] = []
-    agent_vlm.v05_vlm_goal_heuristic = lambda fr: (
-        vlm_calls.append(1),
-        0.05 if np.array_equal(fr, f_near) else 0.95,
-    )[1]
-    agent_vlm._v05_vlm_init_scale = 1.0
-    obs_soft = SimpleNamespace(
+    def _make_frontier_agent(vlm_fn: Any, *, stall_active: bool) -> DarkSnailArc3Agent:
+        ag = DarkSnailArc3Agent(
+            max_actions=450,
+            seed=0,
+            enable_v05_stall_solver=True,
+            enable_vlm_goal_dsl=True,
+            enable_v06_macro_causal=True,
+        )
+        ag.current_game_id = "synthetic_vlm_ortho"
+        ag.current_level = 1
+        ag.level_step_count = 200
+        ag.steps_since_progress = 80
+        ag.v05_stall_active = bool(stall_active)
+        ag.world_model.register_state(f_cur, step_idx=0)
+        ag.world_model.record_transition(f_cur, f_cur, 1)
+        ag.world_model.record_transition(f_cur, f_cur, 2)
+        ag.world_model.record_transition(f_cur, f_far, 3)
+        ag.world_model.record_transition(f_cur, f_near, 4)
+        ag.v05_vlm_goal_heuristic = vlm_fn
+        ag._v05_vlm_init_scale = 1.0 if vlm_fn is not None else None
+        return ag
+
+    obs_ortho = SimpleNamespace(
         frame=[f_cur],
         available_actions=[1, 2, 3, 4],
         levels_completed=1,
         state="NOT_FINISHED",
-        game_id="synthetic_soft_vlm",
+        game_id="synthetic_vlm_ortho",
     )
-    chosen_soft = agent_vlm.choose_action([], obs_soft)
-    chosen_id = int(getattr(chosen_soft, "value", chosen_soft))
-    assert len(vlm_calls) >= 2, f"Expected soft VLM frontier bonus to evaluate frontiers, calls={vlm_calls}"
-    assert chosen_id == 4, f"Expected soft VLM frontier bonus to steer toward f_near (action 4), got {chosen_id}"
-    assert agent_vlm.v05_stall_active is False
-    assert agent_vlm.get_v05_diagnostics()["tabu_penalties_applied"] == 0
+
+    # (a) Pre-stall (v05_stall_active == False): bit-identical choice with None vs near-favoring vs far-favoring VLM!
+    pre_calls_near: List[int] = []
+    pre_calls_far: List[int] = []
+    ag_pre_none = _make_frontier_agent(None, stall_active=False)
+    ag_pre_near = _make_frontier_agent(
+        lambda fr: (pre_calls_near.append(1), 0.05 if np.array_equal(fr, f_near) else 0.95)[1],
+        stall_active=False,
+    )
+    ag_pre_far = _make_frontier_agent(
+        lambda fr: (pre_calls_far.append(1), 0.05 if np.array_equal(fr, f_far) else 0.95)[1],
+        stall_active=False,
+    )
+    act_pre_none = int(getattr(ag_pre_none.choose_action([], obs_ortho), "value", 0))
+    act_pre_near = int(getattr(ag_pre_near.choose_action([], obs_ortho), "value", 0))
+    act_pre_far = int(getattr(ag_pre_far.choose_action([], obs_ortho), "value", 0))
+    assert act_pre_none == act_pre_near == act_pre_far, (
+        f"Pre-stall VLM leaked into action choice: none={act_pre_none}, near={act_pre_near}, far={act_pre_far}"
+    )
+    assert len(pre_calls_near) == 0 and len(pre_calls_far) == 0, (
+        f"Pre-stall VLM heuristic should not be evaluated when v05_stall_active=False: {pre_calls_near}, {pre_calls_far}"
+    )
+    assert ag_pre_near.get_v05_diagnostics()["tabu_penalties_applied"] == 0
+
+    # (b) Stall active (v05_stall_active == True): VLM heuristic actively steers frontier toward lower-H state!
+    stall_calls_near: List[int] = []
+    stall_calls_far: List[int] = []
+    ag_st_near = _make_frontier_agent(
+        lambda fr: (stall_calls_near.append(1), 0.05 if np.array_equal(fr, f_near) else 0.95)[1],
+        stall_active=True,
+    )
+    ag_st_far = _make_frontier_agent(
+        lambda fr: (stall_calls_far.append(1), 0.05 if np.array_equal(fr, f_far) else 0.95)[1],
+        stall_active=True,
+    )
+    act_st_near = int(getattr(ag_st_near.choose_action([], obs_ortho), "value", 0))
+    act_st_far = int(getattr(ag_st_far.choose_action([], obs_ortho), "value", 0))
+    assert len(stall_calls_near) >= 2 and len(stall_calls_far) >= 2
+    assert act_st_near == 4 and act_st_far == 3, (
+        f"Expected stall-active VLM heuristic to steer near->4 and far->3, got near={act_st_near}, far={act_st_far}"
+    )
 
     # 6. CLI flag parsing for --enable-v06-macro-causal
     parser = build_arg_parser()
