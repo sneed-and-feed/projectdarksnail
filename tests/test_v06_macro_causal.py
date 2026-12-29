@@ -262,6 +262,8 @@ def test_v06_role_goal_parsing_and_s16_palette_permutation_invariance():
         "@goal_merge(role=multi_component)\n"
         "@goal_align_bbox(role_a=movable_non_ego, role_b=immobile_target)\n"
         "@goal_sequence(first_role=rarest_non_ego, then_role=immobile_target)\n"
+        "@goal_match_pattern(role_a=matched_pair_minor, role_b=matched_pair_major)\n"
+        "@goal_uniform_color(role=immobile_target)\n"
     )
     rules = parse_dsl_hypotheses(role_dsl_text)
     assert {r.kind for r in rules} == set(GOAL_DSL_KINDS)
@@ -993,13 +995,13 @@ def test_v06_weighted_goal_dsl_curriculum_positives_negatives_uniform_val_and_hu
         include_role_variants=True,
     )
     val_eps = generate_goal_dsl_curriculum(
-        n_episodes=18,
+        n_episodes=24,
         seed=2026,
         split="val",
         family_weights=weights,  # val MUST remain uniform!
         include_role_variants=True,
     )
-    assert len(train_eps) == 48 and len(val_eps) == 18
+    assert len(train_eps) == 48 and len(val_eps) == 24
     assert {e.episode_id for e in train_eps}.isdisjoint({e.episode_id for e in val_eps})
 
     # Verify weighted train counts upweight goal_merge and goal_align_bbox ~2x
@@ -1638,7 +1640,7 @@ def test_v061_amendment2_distiller_observe_false_immutability_and_target_colors(
 
 
 def test_v061_amendment3_gate1_single_target_eos_roles_and_align_geometry():
-    # Amendment 6: verify exact 6 fixed Goal-DSL primitives (no premature v0.7 expansion)
+    # Verify exact 8 Goal-DSL primitives (expanded cleanly in v0.7.0)
     assert set(GOAL_DSL_KINDS) == {
         "goal_clear",
         "goal_contact",
@@ -1646,10 +1648,12 @@ def test_v061_amendment3_gate1_single_target_eos_roles_and_align_geometry():
         "goal_merge",
         "goal_align_bbox",
         "goal_sequence",
+        "goal_match_pattern",
+        "goal_uniform_color",
     }
 
     for split in ("train", "val"):
-        eps = generate_goal_dsl_curriculum(n_episodes=60, seed=2026, split=split, include_role_variants=True)
+        eps = generate_goal_dsl_curriculum(n_episodes=80, seed=2026, split=split, include_role_variants=True)
         n_role = 0
         n_lit = 0
         for ep in eps:
@@ -1702,11 +1706,11 @@ def test_v061_amendment3_gate1_single_target_eos_roles_and_align_geometry():
             return int(self._vocab.get(tok, self.unk_token_id))
 
     tok_eot = _EotTok()
-    sample_eps = generate_goal_dsl_curriculum(n_episodes=6, seed=2026, split="val", include_role_variants=True)
+    sample_eps = generate_goal_dsl_curriculum(n_episodes=8, seed=2026, split="val", include_role_variants=True)
     cands = episodes_to_candidates(
         sample_eps, tok_eot, include_negatives=False, include_dsl_instructions=True, use_chat_template=True
     )
-    assert len(cands) == 6
+    assert len(cands) == 8
     for cand in cands:
         assert int(cand.completion_ids[-1]) == 106, f"Expected <end_of_turn> (106) at tail, got {cand.completion_ids}"
 
@@ -1718,7 +1722,7 @@ def test_v061_amendment3_gate1_single_target_eos_roles_and_align_geometry():
         use_chat_template=True,
         mask_prompt_labels=True,
     )
-    assert len(val_batches) == 6
+    assert len(val_batches) == 8
     for vb in val_batches:
         ids_list = vb["input_ids"][0].tolist()
         lbl_list = vb["labels"][0].tolist()

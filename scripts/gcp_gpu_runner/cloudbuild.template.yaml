@@ -1,0 +1,36 @@
+# Declarative Cloud Build template for Project DarkSnail (2-step cached Docker build).
+# Copy to a local untracked file and replace <PROJECT_ID> and <REGION> before running:
+#   gcloud builds submit --config=cloudbuild.local.yaml --ignore-file=.gcloudignore .
+#
+# NEVER commit real GCP project IDs, project numbers, bucket names, emails, or tokens.
+
+steps:
+  - id: pull-cache
+    name: gcr.io/cloud-builders/docker
+    entrypoint: bash
+    args:
+      - -c
+      - docker pull <REGION>-docker.pkg.dev/<PROJECT_ID>/darksnail-gpu/darksnail-runner:latest || exit 0
+
+  - id: build-image
+    name: gcr.io/cloud-builders/docker
+    args:
+      - build
+      - -f
+      - scripts/gcp_gpu_runner/Dockerfile
+      - --build-arg
+      - DARKSNAIL_GIT_SHA=$SHORT_SHA
+      - --cache-from
+      - <REGION>-docker.pkg.dev/<PROJECT_ID>/darksnail-gpu/darksnail-runner:latest
+      - -t
+      - <REGION>-docker.pkg.dev/<PROJECT_ID>/darksnail-gpu/darksnail-runner:latest
+      - .
+
+images:
+  - <REGION>-docker.pkg.dev/<PROJECT_ID>/darksnail-gpu/darksnail-runner:latest
+
+options:
+  machineType: E2_HIGHCPU_8
+  logging: CLOUD_LOGGING_ONLY
+
+timeout: 1800s

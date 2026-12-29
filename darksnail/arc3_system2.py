@@ -101,7 +101,7 @@ RETRODICTION_DSL_SYSTEM_PROMPT: str = (
     "Output ONLY 1-2 verified `@...` rules separated by spaces. No prose."
 )
 
-# DarkSnail v0.5/v0.6 Executable Goal-Predicate DSL (Option 4 + S16 Role Selectors)
+# DarkSnail v0.5/v0.6/v0.7 Executable Goal-Predicate DSL (Option 4 + S16 Role Selectors)
 GOAL_DSL_KINDS: Tuple[str, ...] = (
     "goal_clear",
     "goal_contact",
@@ -109,6 +109,8 @@ GOAL_DSL_KINDS: Tuple[str, ...] = (
     "goal_merge",
     "goal_align_bbox",
     "goal_sequence",
+    "goal_match_pattern",
+    "goal_uniform_color",
 )
 
 VALID_GOAL_ROLES: Tuple[str, ...] = COLOR_ROLE_NAMES
@@ -122,6 +124,8 @@ GOAL_DSL_SYSTEM_PROMPT: str = (
     "- @goal_merge(color=C)\n"
     "- @goal_align_bbox(color_a=C1, color_b=C2)\n"
     "- @goal_sequence(first_color=C1, then_color=C2)\n"
+    "- @goal_match_pattern(color_a=C1, color_b=C2)\n"
+    "- @goal_uniform_color(color=C)\n"
     "Use integer color IDs in 0..15 (no c prefix, never background color). "
     "Optional palette-invariant role selectors from ROLES: role=, role_a=, role_b=, first_role=, then_role= "
     "(ego|rarest_non_ego|immobile_target|multi_component|movable_non_ego|matched_pair_minor|matched_pair_major).\n"
@@ -601,6 +605,16 @@ def _format_prior_win_summary(item: Any, idx: int) -> str:
             )
             if sp:
                 parts.append(f"seq={sp}")
+        if item.get("matched_pattern_pairs"):
+            pp = ",".join(
+                f"c{int(p[0])}~c{int(p[1])}"
+                for p in list(item["matched_pattern_pairs"])[:2]
+                if isinstance(p, (tuple, list)) and len(p) >= 2
+            )
+            if pp:
+                parts.append(f"pat={pp}")
+        if item.get("uniform_colors"):
+            parts.append("uni=" + ",".join(f"c{int(c)}" for c in list(item["uniform_colors"])[:2]))
         role_tags = item.get("role_tags")
         if isinstance(role_tags, Mapping) and role_tags:
             rt = ",".join(f"{k}:c{int(v)}" for k, v in list(role_tags.items())[:3] if v is not None)
@@ -632,6 +646,7 @@ def build_measured_guessed_briefing(
     prior_win_summaries: Optional[Sequence[Any]] = None,
     goal_dsl_mode: bool = False,
     grid_nope: Optional[np.ndarray] = None,
+    falsified_goal_rules: Optional[Sequence[str]] = None,
 ) -> str:
     """
     Constructs a compact (< 400-token) SARBLOH Measured-Guessed Relational Briefing
@@ -753,12 +768,36 @@ def build_measured_guessed_briefing(
             if ws:
                 win_parts.append(ws)
 
+    # Compact falsification HUD line (<= 24 tokens) when goal_dsl_mode=True and rules were falsified
+    falsified_line: str = ""
+    if goal_dsl_mode and falsified_goal_rules:
+        f_items: List[str] = []
+        seen_f: Set[str] = set()
+        for raw_fr in falsified_goal_rules:
+            s_fr = re.sub(r"\s+", "", str(raw_fr or "").strip())
+            if not s_fr or s_fr in seen_f:
+                continue
+            cand_line = "FALSIFIED: " + " ".join(f_items + [s_fr])
+            if estimate_token_count(cand_line) <= 24:
+                f_items.append(s_fr)
+                seen_f.add(s_fr)
+            elif not f_items:
+                pieces = re.findall(r"[A-Za-z0-9_]+|[^\sA-Za-z0-9_]", s_fr)
+                trimmed = "".join(pieces[:20])
+                if trimmed:
+                    f_items.append(trimmed)
+                    seen_f.add(trimmed)
+                break
+        if f_items:
+            falsified_line = "FALSIFIED: " + " ".join(f_items)
+
     subgoal_block = " ".join(SUBGOAL_ARCHETYPE_LABELS)
     if goal_dsl_mode:
         dsl_cue = (
             "GOAL_DSL: @goal_clear(color=C) @goal_contact(color_a=C1,color_b=C2) "
             "@goal_match_color_count(color_a=C1,color_b=C2) @goal_merge(color=C) "
-            "@goal_align_bbox(color_a=C1,color_b=C2) @goal_sequence(first_color=C1,then_color=C2)"
+            "@goal_align_bbox(color_a=C1,color_b=C2) @goal_sequence(first_color=C1,then_color=C2) "
+            "@goal_match_pattern(color_a=C1,color_b=C2) @goal_uniform_color(color=C)"
         )
         tail_cue = "Verified @goal_* predicates:"
     elif extended_dsl:
@@ -789,6 +828,8 @@ def build_measured_guessed_briefing(
             secs.append("INV " + " ; ".join(inv_parts))
         if win_parts:
             secs.append("PRIOR_LEVEL_WINS " + " ; ".join(win_parts))
+        if falsified_line:
+            secs.append(falsified_line)
         secs.append("GOALS " + subgoal_block)
         secs.append("CANDS\n" + ("\n".join(cand_lines) if cand_lines else "[0] A1 p=0.00"))
         if include_dsl:
@@ -816,6 +857,8 @@ def build_measured_guessed_briefing(
         briefing = _assemble_briefing(include_dsl=True)
 
     # Secondary safety guard if still over budget
+    if estimate_token_count(briefing) > budget:
+        briefing = _assemble_briefing(include_dsl=False)
     while estimate_token_count(briefing) > budget and (len(cand_lines) > 2 or inv_parts):
         if inv_parts:
             inv_parts.pop()
@@ -1025,7 +1068,8 @@ def should_wake_system2(
 
 _DSL_PATTERN = re.compile(
     r"@(fluent|latch_guard|hazard_zone|operator_delta|subgoal_match|subgoal|spatial_focus|"
-    r"goal_clear|goal_contact|goal_match_color_count|goal_merge|goal_align_bbox|goal_sequence)"
+    r"goal_clear|goal_contact|goal_match_color_count|goal_merge|goal_align_bbox|goal_sequence|"
+    r"goal_match_pattern|goal_uniform_color)"
     r"\s*\(((?:\([^()\n]*\)|[^()\n]){1,280})\)",
     flags=re.IGNORECASE,
 )
@@ -1446,7 +1490,7 @@ def parse_dsl_hypotheses(text: str) -> List[DSLRule]:
                 "weight": float(min(5.0, max(0.05, wf))),
             }
 
-        elif kind in ("goal_clear", "goal_merge"):
+        elif kind in ("goal_clear", "goal_merge", "goal_uniform_color"):
             raw_c = kw.get("color", kw.get("c", pos[0] if len(pos) >= 1 else None))
             ci = _parse_color_id(raw_c)
             role_n = _parse_role_name(kw.get("role", kw.get("r", None)))
@@ -1467,7 +1511,7 @@ def parse_dsl_hypotheses(text: str) -> List[DSLRule]:
                 except (TypeError, ValueError):
                     pass
 
-        elif kind in ("goal_contact", "goal_match_color_count", "goal_align_bbox"):
+        elif kind in ("goal_contact", "goal_match_color_count", "goal_align_bbox", "goal_match_pattern"):
             raw_a = kw.get("color_a", kw.get("a", kw.get("c1", pos[0] if len(pos) >= 1 else None)))
             raw_b = kw.get("color_b", kw.get("b", kw.get("c2", pos[1] if len(pos) >= 2 else None)))
             ca = _parse_color_id(raw_a)
@@ -1825,7 +1869,7 @@ def resolve_goal_rule_colors(
     if "weight" in p:
         new_params["weight"] = float(p["weight"])
 
-    if rule.kind in ("goal_clear", "goal_merge"):
+    if rule.kind in ("goal_clear", "goal_merge", "goal_uniform_color"):
         if "role" in p:
             col = roles.get(str(p["role"]))
         else:
@@ -1834,7 +1878,7 @@ def resolve_goal_rule_colors(
             return None
         new_params["color"] = int(col)
 
-    elif rule.kind in ("goal_contact", "goal_match_color_count", "goal_align_bbox"):
+    elif rule.kind in ("goal_contact", "goal_match_color_count", "goal_align_bbox", "goal_match_pattern"):
         ca = roles.get(str(p["role_a"])) if "role_a" in p else _parse_color_id(p.get("color_a"))
         cb = roles.get(str(p["role_b"])) if "role_b" in p else _parse_color_id(p.get("color_b"))
         if ca is None or cb is None or int(ca) == int(cb):
@@ -1897,6 +1941,26 @@ def abstract_goal_rule_to_roles(
             "multi_component",
             "ego",
         )
+    elif rule.kind == "goal_match_pattern":
+        prio = (
+            "movable_non_ego",
+            "immobile_target",
+            "matched_pair_minor",
+            "matched_pair_major",
+            "rarest_non_ego",
+            "multi_component",
+            "ego",
+        )
+    elif rule.kind == "goal_uniform_color":
+        prio = (
+            "movable_non_ego",
+            "rarest_non_ego",
+            "multi_component",
+            "matched_pair_minor",
+            "matched_pair_major",
+            "immobile_target",
+            "ego",
+        )
     elif rule.kind in ("goal_clear", "goal_sequence"):
         prio = (
             "rarest_non_ego",
@@ -1931,13 +1995,13 @@ def abstract_goal_rule_to_roles(
     if "weight" in p:
         new_params["weight"] = float(p["weight"])
 
-    if rule.kind in ("goal_clear", "goal_merge"):
+    if rule.kind in ("goal_clear", "goal_merge", "goal_uniform_color"):
         r_name = p.get("role") if "role" in p else _find_role(_parse_color_id(p.get("color")))
         if not r_name or r_name not in VALID_GOAL_ROLES:
             return None
         new_params["role"] = str(r_name)
 
-    elif rule.kind in ("goal_contact", "goal_match_color_count", "goal_align_bbox"):
+    elif rule.kind in ("goal_contact", "goal_match_color_count", "goal_align_bbox", "goal_match_pattern"):
         ra = p.get("role_a") if "role_a" in p else _find_role(_parse_color_id(p.get("color_a")))
         rb = (
             p.get("role_b")
@@ -1995,10 +2059,10 @@ def _infer_moved_colors_from_tfs(tfs: Sequence[Mapping[str, Any]], bg_color: int
 
 def _goal_rule_referenced_colors(rule: DSLRule) -> List[int]:
     p = rule.params
-    if rule.kind in ("goal_clear", "goal_merge"):
+    if rule.kind in ("goal_clear", "goal_merge", "goal_uniform_color"):
         c = _parse_color_id(p.get("color"))
         return [c] if c is not None else []
-    if rule.kind in ("goal_contact", "goal_match_color_count", "goal_align_bbox"):
+    if rule.kind in ("goal_contact", "goal_match_color_count", "goal_align_bbox", "goal_match_pattern"):
         ca = _parse_color_id(p.get("color_a"))
         cb = _parse_color_id(p.get("color_b"))
         return [ca, cb] if (ca is not None and cb is not None) else []
@@ -2007,6 +2071,82 @@ def _goal_rule_referenced_colors(rule: DSLRule) -> List[int]:
         c2 = _parse_color_id(p.get("then_color"))
         return [c1, c2] if (c1 is not None and c2 is not None) else []
     return []
+
+
+def _d4_binary_transforms(mask: np.ndarray) -> List[np.ndarray]:
+    """Returns all 8 dihedral (D4) symmetry transforms of a 2D boolean mask."""
+    out: List[np.ndarray] = []
+    flipped = np.fliplr(mask)
+    for k in range(4):
+        out.append(np.rot90(mask, k))
+        out.append(np.rot90(flipped, k))
+    return out
+
+
+def _detect_static_wall_colors(
+    grid: np.ndarray,
+    bg: int,
+    target_color: int,
+    reference_grid: Optional[np.ndarray] = None,
+    moved_colors: Optional[Iterable[int]] = None,
+) -> Set[int]:
+    """
+    Identifies static border/wall colors (excluding `bg`, `target_color`, and any color in
+    `moved_colors`) via two domain-general geometric invariants (verified invariant against
+    `reference_grid` when supplied):
+      1. Grid-rim border color: occupies the outer grid perimeter (`>= 4` rim pixels and
+         either `>= 25%` of its pixels lie on the rim or it spans `>= min(H, W)//2` rim cells).
+      2. Hollow enclosing frame: bounding box strictly encloses `target_color`'s bounding box
+         with non-solid fill ratio (`<= 0.75`).
+    """
+    h, w = grid.shape
+    moved_set = {int(c) for c in (moved_colors or ())}
+    has_ref = reference_grid is not None and reference_grid.shape == grid.shape
+    ref_same_grid = has_ref and bool(np.array_equal(grid, reference_grid))
+
+    tgt_ys, tgt_xs = np.nonzero(grid == target_color)
+    has_tgt = tgt_ys.size > 0
+    if has_tgt:
+        ty0, ty1 = int(tgt_ys.min()), int(tgt_ys.max())
+        tx0, tx1 = int(tgt_xs.min()), int(tgt_xs.max())
+    else:
+        ty0 = ty1 = tx0 = tx1 = 0
+
+    rim_mask = np.zeros((h, w), dtype=bool)
+    rim_t = 1 if min(h, w) < 12 else 2
+    rim_mask[:rim_t, :] = True
+    rim_mask[h - rim_t :, :] = True
+    rim_mask[:, :rim_t] = True
+    rim_mask[:, w - rim_t :] = True
+
+    walls: Set[int] = set()
+    counts = np.bincount(grid.ravel(), minlength=16)
+    min_dim_half = max(4, min(h, w) // 2)
+
+    for c in range(16):
+        if c == bg or c == target_color or counts[c] == 0 or c in moved_set:
+            continue
+        cmask = grid == c
+        if has_ref and not ref_same_grid:
+            if not np.array_equal(cmask, reference_grid == c):
+                continue
+
+        rim_cnt = int(np.count_nonzero(cmask & rim_mask))
+        if rim_cnt >= 4 and (rim_cnt >= min_dim_half or float(rim_cnt) >= 0.25 * float(counts[c])):
+            walls.add(c)
+            continue
+
+        if has_tgt:
+            ys, xs = np.nonzero(cmask)
+            wy0, wy1 = int(ys.min()), int(ys.max())
+            wx0, wx1 = int(xs.min()), int(xs.max())
+            if wy0 < ty0 and ty1 < wy1 and wx0 < tx0 and tx1 < wx1:
+                bbox_area = max(1, (wy1 - wy0 + 1) * (wx1 - wx0 + 1))
+                if float(counts[c]) / float(bbox_area) <= 0.75:
+                    walls.add(c)
+                    continue
+
+    return walls
 
 
 def eval_goal_predicate_distance(
@@ -2019,13 +2159,14 @@ def eval_goal_predicate_distance(
 ) -> float:
     """
     Evaluates a non-negative executable A* distance heuristic `h(grid) >= 0.0` (`0.0` at goal
-    satisfaction) for any of the 6 DarkSnail `@goal_*` predicates (supporting both literal
+    satisfaction) for any of the 8 DarkSnail `@goal_*` predicates (supporting both literal
     color IDs `0..15` and S16 role selectors).
     """
     grid = _normalize_grid_2d(grid_2d)
+    ref_g_norm = _normalize_grid_2d(reference_grid) if reference_grid is not None else None
     eff_rule = rule
     if _rule_uses_roles(rule):
-        ref_g = _normalize_grid_2d(reference_grid) if reference_grid is not None else grid
+        ref_g = ref_g_norm if ref_g_norm is not None else grid
         resolved = resolve_goal_rule_colors(
             rule, ref_g, ego_colors=ego_colors, moved_colors=moved_colors
         )
@@ -2093,6 +2234,54 @@ def eval_goal_predicate_distance(
         if n1 > 0:
             return float(64.0 + float(n1) + 0.5 * float(n2))
         return float(n2)
+
+    if kind == "goal_match_pattern":
+        ca, cb = int(p["color_a"]), int(p["color_b"])
+        ya, xa = np.nonzero(grid == ca)
+        yb, xb = np.nonzero(grid == cb)
+        if ya.size == 0 or yb.size == 0:
+            return 64.0
+        ma_crop = grid[int(ya.min()) : int(ya.max()) + 1, int(xa.min()) : int(xa.max()) + 1] == ca
+        mb_crop = grid[int(yb.min()) : int(yb.max()) + 1, int(xb.min()) : int(xb.max()) + 1] == cb
+        ha, wa = ma_crop.shape
+        best_dist = float("inf")
+        for t_mb in _d4_binary_transforms(mb_crop):
+            hb, wb = t_mb.shape
+            mh = max(ha, hb)
+            mw = max(wa, wb)
+            pa = np.zeros((mh, mw), dtype=bool)
+            pb = np.zeros((mh, mw), dtype=bool)
+            pa[:ha, :wa] = ma_crop
+            pb[:hb, :wb] = t_mb
+            inter = int(np.count_nonzero(pa & pb))
+            union = int(np.count_nonzero(pa | pb))
+            if inter == union:
+                return 0.0
+            iou = float(inter) / float(max(1, union))
+            d_val = (1.0 - iou) * float(max(1, union))
+            if d_val < best_dist:
+                best_dist = d_val
+        return float(best_dist) if math.isfinite(best_dist) else 64.0
+
+    if kind == "goal_uniform_color":
+        c = int(p["color"])
+        counts = np.bincount(grid.ravel(), minlength=16)
+        if int(counts[c]) == 0:
+            return 64.0
+        bg = int(np.argmax(counts))
+        walls = _detect_static_wall_colors(
+            grid,
+            bg=bg,
+            target_color=c,
+            reference_grid=ref_g_norm,
+            moved_colors=moved_colors,
+        )
+        non_target_mutable = 0
+        for col_i in range(16):
+            if col_i == bg or col_i == c or col_i in walls:
+                continue
+            non_target_mutable += int(counts[col_i])
+        return float(non_target_mutable)
 
     raise ValueError(f"Unsupported goal predicate kind: {kind!r}")
 
@@ -2265,7 +2454,22 @@ def verify_goal_predicate(
         rule.support_count = 0
         return False, 0.0, 0
 
+    # Check (b1b): for goal_uniform_color, the target color itself must be mutable/active
+    if eval_rule.kind == "goal_uniform_color":
+        c_uni = int(eval_rule.params["color"])
+        if eff_moved and c_uni not in eff_moved:
+            rule.verified = False
+            rule.retrodiction_accuracy = 0.0
+            rule.support_count = 0
+            return False, 0.0, 0
+
     # Check (b2): empirical controllability — at least one observed non-reset transition changes h(grid)
+    # and reject false-positive predicates that already reach exact zero on a non-winning transition.
+    ref_frame_eval = (
+        _normalize_grid_2d(reference_frame)
+        if reference_frame is not None
+        else (first_prev_frame if first_prev_frame is not None else bg_source)
+    )
     changed_count = 0
     for tf in tfs:
         if tf["reset_occurred"]:
@@ -2273,10 +2477,19 @@ def verify_goal_predicate(
         pf, nf = tf["prev_frame"], tf["next_frame"]
         if pf is None or nf is None:
             continue
-        h_prev = eval_goal_predicate_distance(eval_rule, pf)
-        h_next = eval_goal_predicate_distance(eval_rule, nf)
+        h_prev = eval_goal_predicate_distance(
+            eval_rule, pf, reference_grid=ref_frame_eval, moved_colors=eff_moved
+        )
+        h_next = eval_goal_predicate_distance(
+            eval_rule, nf, reference_grid=ref_frame_eval, moved_colors=eff_moved
+        )
         if abs(h_next - h_prev) > 1e-6:
             changed_count += 1
+        if (not tf["level_advanced"]) and h_next <= 1e-6:
+            rule.verified = False
+            rule.retrodiction_accuracy = 0.0
+            rule.support_count = 0
+            return False, 0.0, 0
 
     if changed_count == 0:
         rule.verified = False
@@ -2284,23 +2497,23 @@ def verify_goal_predicate(
         rule.support_count = 0
         return False, 0.0, 0
 
-    # Check (a): prior level_up consistency — h(F_win) < h(F_init) or h(F_win) == 0
+    # Check (a): prior level_up consistency — strict monotonic win criterion h(F_win) == 0.0 < h(F_init)
     win_applicable = 0
     win_matched = 0
     for f_init, f_win in win_pairs:
         win_applicable += 1
+        w_bg = int(np.argmax(np.bincount(f_init.ravel(), minlength=16)))
+        w_moved: Set[int] = set()
+        if f_init.shape == f_win.shape:
+            w_diff = f_init != f_win
+            if np.any(w_diff):
+                for c in np.unique(f_init[w_diff]):
+                    if int(c) != w_bg:
+                        w_moved.add(int(c))
+                for c in np.unique(f_win[w_diff]):
+                    if int(c) != w_bg:
+                        w_moved.add(int(c))
         if uses_roles:
-            w_bg = int(np.argmax(np.bincount(f_init.ravel(), minlength=16)))
-            w_moved: Set[int] = set()
-            if f_init.shape == f_win.shape:
-                w_diff = f_init != f_win
-                if np.any(w_diff):
-                    for c in np.unique(f_init[w_diff]):
-                        if int(c) != w_bg:
-                            w_moved.add(int(c))
-                    for c in np.unique(f_win[w_diff]):
-                        if int(c) != w_bg:
-                            w_moved.add(int(c))
             w_ego = (
                 [int(c) for c in ego_colors if int(c) in w_moved]
                 if (ego_colors is not None and w_moved)
@@ -2325,10 +2538,18 @@ def verify_goal_predicate(
                 continue
         else:
             w_rule = eval_rule
-        h_init = eval_goal_predicate_distance(w_rule, f_init)
-        h_win = eval_goal_predicate_distance(w_rule, f_win)
-        if (h_win < h_init - 1e-6) or (h_win <= 1e-6):
-            win_matched += 1
+        h_init = eval_goal_predicate_distance(
+            w_rule, f_init, reference_grid=f_init, moved_colors=w_moved if w_moved else None
+        )
+        h_win = eval_goal_predicate_distance(
+            w_rule, f_win, reference_grid=f_init, moved_colors=w_moved if w_moved else None
+        )
+        if rule.kind == "goal_align_bbox":
+            if h_win < h_init - 1e-6 and h_win <= 2.0 + 1e-6:
+                win_matched += 1
+        else:
+            if h_win <= 1e-6 and h_init > 1e-6:
+                win_matched += 1
 
     if win_applicable > 0 and win_matched < win_applicable:
         acc_w = float(win_matched) / float(win_applicable)
@@ -2352,11 +2573,18 @@ def compile_executable_goal_heuristic(
     reference_frame: Optional[np.ndarray] = None,
     ego_colors: Optional[Iterable[int]] = None,
     moved_colors: Optional[Iterable[int]] = None,
-) -> Optional[Callable[[np.ndarray], float]]:
+    falsified_rule_latches: Optional[Iterable[Tuple[Any, Union[str, int]]]] = None,
+) -> Optional[Callable[..., float]]:
     """
     Compiles verified `@goal_*` DSL rules into a fast executable A* / best-first heuristic
-    `h(grid_nope) -> float` (`>= 0.0`, `0.0` at goal satisfaction). Returns `None` if no
-    verified `@goal_*` rules are active.
+    `h(grid_nope, latch_id=None) -> float` (`>= 0.0`, `0.0` at goal satisfaction). Returns `None`
+    if no verified `@goal_*` rules are active.
+
+    Supports per-rule latch-scoped falsification via `falsified_rule_latches`:
+      - If a fresh unfalsified rule exists for `latch_id`, falsified rules for that `latch_id`
+        are demoted `0.25x` relative to unfalsified rules when evaluating with `latch_id`.
+      - If ALL compiled rules are falsified for `latch_id`, `is_falsified_for_latch(latch_id)`
+        returns `True` and `effective_weight_for_latch(latch_id)` returns `0.25`.
     """
     active_rules = [
         r
@@ -2369,7 +2597,7 @@ def compile_executable_goal_heuristic(
     if not active_rules:
         return None
 
-    eval_pairs: List[Tuple[DSLRule, float]] = []
+    eval_entries: List[Tuple[DSLRule, DSLRule, float, Tuple[str, ...]]] = []
     for r in active_rules:
         eval_r: Optional[DSLRule] = r
         if _rule_uses_roles(r):
@@ -2380,22 +2608,97 @@ def compile_executable_goal_heuristic(
             else:
                 eval_r = getattr(r, "_bound_rule", r)
         if eval_r is not None:
-            eval_pairs.append((eval_r, float(r.params.get("weight", 1.0))))
-    if not eval_pairs:
+            keys = tuple(
+                dict.fromkeys(
+                    (
+                        str(r.signature()),
+                        str(r.raw).strip(),
+                        str(eval_r.signature()),
+                        str(eval_r.raw).strip(),
+                    )
+                )
+            )
+            eval_entries.append((r, eval_r, float(r.params.get("weight", 1.0)), keys))
+    if not eval_entries:
         return None
 
-    w_sum = max(1e-6, sum(w for _, w in eval_pairs))
-    norm_rules = tuple((r, w / w_sum) for r, w in eval_pairs)
+    w_sum = max(1e-6, sum(w for _, _, w, _ in eval_entries))
+    norm_rules = tuple((eval_r, w / w_sum, w, keys) for _, eval_r, w, keys in eval_entries)
+    ref_frame_norm = _normalize_grid_2d(reference_frame) if reference_frame is not None else None
+    moved_tuple = tuple(int(c) for c in moved_colors) if moved_colors is not None else None
 
-    def _goal_heuristic(grid_2d: np.ndarray) -> float:
+    _falsified_rule_latches: Set[Tuple[str, str]] = set()
+    if falsified_rule_latches is not None:
+        for f_sig, f_latch in falsified_rule_latches:
+            sig_str = str(f_sig.signature()) if isinstance(f_sig, DSLRule) else str(f_sig)
+            _falsified_rule_latches.add((sig_str, str(f_latch)))
+
+    def _rule_keys_falsified(keys: Tuple[str, ...], l_key: str) -> bool:
+        return any((k, l_key) in _falsified_rule_latches for k in keys)
+
+    def _all_rules_falsified(l_key: str) -> bool:
+        return all(_rule_keys_falsified(keys, l_key) for _, _, _, keys in norm_rules)
+
+    _falsified_latches: Set[str] = {
+        l_key for _, l_key in _falsified_rule_latches if _all_rules_falsified(l_key)
+    }
+
+    def _goal_heuristic(
+        grid_2d: np.ndarray,
+        latch_id: Optional[Union[str, int]] = None,
+    ) -> float:
         g = _normalize_grid_2d(grid_2d)
-        total = 0.0
-        for r, w_norm in norm_rules:
-            total += w_norm * eval_goal_predicate_distance(r, g)
-        return float(max(0.0, total))
+        if latch_id is None or not _falsified_rule_latches:
+            total = 0.0
+            for r, w_norm, _, _ in norm_rules:
+                total += w_norm * eval_goal_predicate_distance(
+                    r, g, reference_grid=ref_frame_norm, moved_colors=moved_tuple
+                )
+            return float(max(0.0, total))
+
+        l_key = str(latch_id)
+        num = 0.0
+        den = 0.0
+        for r, _, base_w, keys in norm_rules:
+            eff_w = (0.25 * base_w) if _rule_keys_falsified(keys, l_key) else base_w
+            num += eff_w * eval_goal_predicate_distance(
+                r, g, reference_grid=ref_frame_norm, moved_colors=moved_tuple
+            )
+            den += eff_w
+        return float(max(0.0, num / max(1e-8, den)))
+
+    def _mark_vlm_goal_falsified(latch_id: Union[str, int]) -> bool:
+        key = str(latch_id)
+        was_falsified = (key in _falsified_latches) or _all_rules_falsified(key)
+        _falsified_latches.add(key)
+        for r_orig, eval_r, _, _ in eval_entries:
+            _falsified_rule_latches.add((str(r_orig.signature()), key))
+            _falsified_rule_latches.add((str(eval_r.signature()), key))
+        return not was_falsified
+
+    def _is_falsified_for_latch(latch_id: Union[str, int]) -> bool:
+        key = str(latch_id)
+        return (key in _falsified_latches) or _all_rules_falsified(key)
+
+    def _effective_weight_for_latch(latch_id: Union[str, int]) -> float:
+        return 0.25 if _is_falsified_for_latch(latch_id) else 1.0
+
+    def _is_rule_falsified_for_latch(rule_sig: Any, latch_id: Union[str, int]) -> bool:
+        sig_str = str(rule_sig.signature()) if isinstance(rule_sig, DSLRule) else str(rule_sig)
+        return (sig_str, str(latch_id)) in _falsified_rule_latches
+
+    def _eval_for_latch(grid_2d: np.ndarray, latch_id: Union[str, int]) -> float:
+        return _goal_heuristic(grid_2d, latch_id=latch_id)
 
     setattr(_goal_heuristic, "rules", tuple(active_rules))
     setattr(_goal_heuristic, "rule_signatures", tuple(r.signature() for r in active_rules))
+    setattr(_goal_heuristic, "_falsified_latches", _falsified_latches)
+    setattr(_goal_heuristic, "_falsified_rule_latches", _falsified_rule_latches)
+    setattr(_goal_heuristic, "mark_vlm_goal_falsified", _mark_vlm_goal_falsified)
+    setattr(_goal_heuristic, "is_falsified_for_latch", _is_falsified_for_latch)
+    setattr(_goal_heuristic, "effective_weight_for_latch", _effective_weight_for_latch)
+    setattr(_goal_heuristic, "is_rule_falsified_for_latch", _is_rule_falsified_for_latch)
+    setattr(_goal_heuristic, "eval_for_latch", _eval_for_latch)
     return _goal_heuristic
 
 
@@ -3844,6 +4147,7 @@ class Arc3System2Bridge:
         self.verified_rules: List[DSLRule] = []
         self.verified_goal_rules: List[DSLRule] = []
         self.carried_goal_rules: List[DSLRule] = []
+        self._falsified_rule_latches: Set[Tuple[str, str]] = set()
         self.rejected_rules_count: int = 0
         self.failure_buffer: deque = deque(maxlen=64)
         self.calls_made: int = 0
@@ -3879,6 +4183,7 @@ class Arc3System2Bridge:
         self.verified_rules.clear()
         self.verified_goal_rules.clear()
         self.carried_goal_rules.clear()
+        self._falsified_rule_latches.clear()
         self.failure_buffer.clear()
         self.last_result = None
         self._last_deliberate_grid = None
@@ -3964,6 +4269,7 @@ class Arc3System2Bridge:
                 self.carried_goal_rules = self.carried_goal_rules[-6:]
 
         self.verified_goal_rules.clear()
+        self._falsified_rule_latches.clear()
         self._last_deliberate_grid = None
         self._last_deliberate_init_frame = None
         self._last_deliberate_ego_colors = None
@@ -4123,6 +4429,7 @@ class Arc3System2Bridge:
         prior_win_summaries: Optional[Sequence[Any]] = None,
         goal_dsl_mode: Optional[bool] = None,
         grid_nope: Optional[np.ndarray] = None,
+        falsified_goal_rules: Optional[Sequence[str]] = None,
     ) -> str:
         use_ext = (
             (self.system2_policy == "retrodiction_compiler")
@@ -4140,6 +4447,7 @@ class Arc3System2Bridge:
             prior_win_summaries=prior_win_summaries,
             goal_dsl_mode=use_goal,
             grid_nope=grid_nope,
+            falsified_goal_rules=falsified_goal_rules,
         )
 
     def record_failure_episode(
@@ -4176,18 +4484,32 @@ class Arc3System2Bridge:
     def get_verified_goal_rules(self) -> List[DSLRule]:
         return list(self.verified_goal_rules)
 
+    def record_falsified_goal_rule_latch(
+        self,
+        rule_sig: Any,
+        latch_id: Union[str, int],
+    ) -> None:
+        """Records a per-rule `(rule_sig, latch_id)` falsification preserved across re-deliberation."""
+        sig_key = str(rule_sig.signature()) if isinstance(rule_sig, DSLRule) else str(rule_sig)
+        self._falsified_rule_latches.add((sig_key, str(latch_id)))
+
+    def get_falsified_rule_latches(self) -> Set[Tuple[str, str]]:
+        """Returns a copy of recorded `(rule_sig, latch_id)` falsifications for the current level."""
+        return set(self._falsified_rule_latches)
+
     def get_executable_goal_heuristic(
         self,
         *,
         reference_frame: Optional[np.ndarray] = None,
         ego_colors: Optional[Iterable[int]] = None,
         moved_colors: Optional[Iterable[int]] = None,
-    ) -> Optional[Callable[[np.ndarray], float]]:
+    ) -> Optional[Callable[..., float]]:
         return compile_executable_goal_heuristic(
             self.verified_goal_rules,
             reference_frame=reference_frame if reference_frame is not None else self._last_deliberate_init_frame,
             ego_colors=ego_colors if ego_colors is not None else self._last_deliberate_ego_colors,
             moved_colors=moved_colors if moved_colors is not None else self._last_deliberate_moved_colors,
+            falsified_rule_latches=self._falsified_rule_latches,
         )
 
     def _encode_inputs(
@@ -4376,6 +4698,7 @@ class Arc3System2Bridge:
         ego_colors: Optional[Iterable[int]] = None,
         moved_colors: Optional[Iterable[int]] = None,
         level_init_frame: Optional[np.ndarray] = None,
+        falsified_goal_rules: Optional[Sequence[str]] = None,
     ) -> System2DeliberationResult:
         """
         Executes a full grounded multimodal System-2 deliberation pass and returns a calibrated
@@ -4456,6 +4779,7 @@ class Arc3System2Bridge:
             prior_win_summaries=prior_win_summaries,
             goal_dsl_mode=active_goal_dsl,
             grid_nope=grid,
+            falsified_goal_rules=falsified_goal_rules,
         )
         approx_tokens = estimate_token_count(briefing)
 
@@ -4471,6 +4795,7 @@ class Arc3System2Bridge:
                 reference_frame=eff_init_frame if eff_init_frame is not None else grid,
                 ego_colors=eff_ego,
                 moved_colors=eff_moved,
+                falsified_rule_latches=self._falsified_rule_latches,
             )
             if is_retro_compiler:
                 compiled_off = compile_retrodiction_guidance(
@@ -4809,6 +5134,7 @@ class Arc3System2Bridge:
             reference_frame=eff_goal_ref,
             ego_colors=eff_ego,
             moved_colors=eff_moved,
+            falsified_rule_latches=self._falsified_rule_latches,
         )
 
         if is_retro_compiler:

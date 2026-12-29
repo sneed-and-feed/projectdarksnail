@@ -1,0 +1,29 @@
+# Template .gcloudignore for fast Cloud Build context uploads (~62 MiB; preserves checkpoints/jepa_v04/).
+# Usage: copy to repo root as `.gcloudignore` or pass via `--ignore-file=scripts/gcp_gpu_runner/gcloudignore.template`.
+
+# Version control & local Python/build caches
+.git/
+.venv/
+.pytest_cache/
+__pycache__/
+*.py[cod]
+
+# Lean 4 & Rust build artifacts
+formalization/.lake/
+rust/darksnail_sparse_rs/target/
+target/
+
+# Historical / local GPU run artifacts & shards
+results/rtx6000_*/
+results/v06*_macro_causal_rtx6000_*/
+results/shards/
+results/gcp_gpu_run/
+
+# Non-v0.7 checkpoints (keep checkpoints/jepa_v04/ intact for pinned v0.4 Fork-JEPA)
+checkpoints/router_sidecars/
+checkpoints/weight_space_surgery/
+checkpoints/goal_dsl_v06*/
+
+# Logs & archives
+*.log
+*.zip

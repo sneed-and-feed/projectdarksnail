@@ -25,6 +25,27 @@ from typing import Any, Dict, List, Optional, Tuple
 DEFAULT_NOTEBOOK = "notebooks/darksnail_longctx_hyperopt_colab.ipynb"
 
 
+def _parse_json_params(raw_json: Optional[str]) -> Dict[str, Any]:
+    """Parse `--params-json` JSON object string into a parameter dictionary."""
+    if raw_json is None or not str(raw_json).strip():
+        return {}
+    try:
+        parsed = json.loads(raw_json)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"Invalid --params-json payload: {exc}") from exc
+    if not isinstance(parsed, dict):
+        raise ValueError(
+            f"--params-json must decode to a JSON object (dict), got {type(parsed).__name__}."
+        )
+    cleaned: Dict[str, Any] = {}
+    for key, val in parsed.items():
+        k_str = str(key).strip()
+        if not k_str:
+            raise ValueError("Empty key in --params-json.")
+        cleaned[k_str] = val
+    return cleaned
+
+
 def _parse_key_value_params(raw_params: List[str]) -> Dict[str, Any]:
     """Parse repeatable `--param KEY=VALUE` arguments with lightweight JSON/bool/int typing."""
     parsed: Dict[str, Any] = {}
@@ -231,6 +252,16 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Per-cell execution timeout in seconds (-1 disables timeout; default: -1).",
     )
     parser.add_argument(
+        "--params-json",
+        type=str,
+        default=None,
+        metavar="JSON",
+        help=(
+            "JSON object string of notebook parameter overrides (merged before repeatable "
+            "--param KEY=VALUE flags; prevents duplicate --param errors in `gcloud run jobs create --args`)."
+        ),
+    )
+    parser.add_argument(
         "--param",
         action="append",
         default=[],
@@ -271,7 +302,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     executed_nb = output_dir / f"{input_nb.stem}_executed_{run_stamp}.ipynb"
     html_out = output_dir / f"{input_nb.stem}_executed_{run_stamp}.html"
 
-    params = _parse_key_value_params(args.param)
+    params = _parse_json_params(args.params_json)
+    params.update(_parse_key_value_params(args.param))
 
     # Wire local GCS FUSE model mount or HF cache into environment for notebook cells
     model_source = "huggingface_hub"

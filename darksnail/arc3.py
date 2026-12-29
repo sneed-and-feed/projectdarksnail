@@ -13266,6 +13266,7 @@ class DarkSnailArc3WorldModel(nn.Module):
         self.last_h1_dim = 0
         self.h1_obstruction_delta = 0
         self.last_h1_harmonic_energy = 0.0
+        self.last_latch_signature: str = "latch_default"
         self.hazard_contact_counts: Dict[int, int] = Counter()
         self.safe_contact_counts: Dict[int, int] = Counter()
         self.confirmed_lethal_colors: Set[int] = set()
@@ -14499,6 +14500,8 @@ class DarkSnailArc3WorldModel(nn.Module):
 
         latch_prev_cur = self.splitter.extract_fsa_latch_signature(f_prev)
         latch_next_cur = self.splitter.extract_fsa_latch_signature(f_next)
+        if not is_phase_reset:
+            self.last_latch_signature = str(latch_next_cur)
         t_rule_cur: Optional[TropicalTransitionRule] = None
         if hasattr(self, "tropical_sheaf") and not is_phase_reset:
             t_rule_cur = self.tropical_sheaf.observe_transition(
@@ -17182,6 +17185,7 @@ class DarkSnailArc3Agent:
         v06_adaptive_stall_min_steps: int = 320,
         v06_saturation_window: int = 48,
         v06_saturation_max_unique: int = 12,
+        enable_v07_falsification_click: bool = False,
     ):
         self.max_actions = int(max_actions)
         self.initial_medoid_budget = int(initial_medoid_budget)
@@ -17199,6 +17203,7 @@ class DarkSnailArc3Agent:
         self.v06_adaptive_stall_min_steps: int = int(v06_adaptive_stall_min_steps)
         self.v06_saturation_window: int = max(2, int(v06_saturation_window))
         self.v06_saturation_max_unique: int = max(1, int(v06_saturation_max_unique))
+        self.enable_v07_falsification_click: bool = bool(enable_v07_falsification_click)
         self._explicit_system2_policy: Optional[str] = (
             str(system2_policy) if system2_policy is not None else None
         )
@@ -17233,7 +17238,13 @@ class DarkSnailArc3Agent:
         self.v05_beam_planner: Optional[Any] = None
         self.v06_subgoal_stack: Optional[Any] = None
         self.v06_option_planner: Optional[Any] = None
-        if self.enable_v05_stall_solver or self.enable_vlm_goal_dsl or self.enable_v06_macro_causal:
+        self.v07_click_dreamer: Optional[Any] = None
+        if (
+            self.enable_v05_stall_solver
+            or self.enable_vlm_goal_dsl
+            or self.enable_v06_macro_causal
+            or self.enable_v07_falsification_click
+        ):
             from .goal_distiller_v5 import (
                 ActionEquivalencePruner,
                 CrossLevelRelationalGoalDistiller,
@@ -17241,9 +17252,15 @@ class DarkSnailArc3Agent:
                 StallGuidedBeamPlanner,
             )
 
-            self.v05_goal_distiller = CrossLevelRelationalGoalDistiller(
-                enable_role_predicates=bool(self.enable_v06_macro_causal)
-            )
+            if self.enable_v07_falsification_click:
+                self.v05_goal_distiller = CrossLevelRelationalGoalDistiller(
+                    enable_role_predicates=bool(self.enable_v06_macro_causal),
+                    enable_v07_predicates=True,
+                )
+            else:
+                self.v05_goal_distiller = CrossLevelRelationalGoalDistiller(
+                    enable_role_predicates=bool(self.enable_v06_macro_causal)
+                )
             self.v05_prefix_tabu = CrossResetPrefixTabu()
             self.v05_action_pruner = ActionEquivalencePruner()
             self.v05_beam_planner = StallGuidedBeamPlanner(
@@ -17265,6 +17282,10 @@ class DarkSnailArc3Agent:
                 max_primitive_len=64,
                 time_budget_ms=500.0,
             )
+        if self.enable_v07_falsification_click:
+            from .click_laws_v7 import ComponentClickDreamer
+
+            self.v07_click_dreamer = ComponentClickDreamer()
 
         self.lh_model: Optional[nn.Module] = None
         self.lh_tokenizer: Optional[Any] = None
@@ -17313,8 +17334,32 @@ class DarkSnailArc3Agent:
             "adaptive_saturation_triggers": int(getattr(self, "v06_adaptive_saturation_triggers", 0)),
         }
 
+    def get_v07_diagnostics(self) -> Dict[str, Any]:
+        if not self.enable_v07_falsification_click:
+            return {}
+        cd = self.v07_click_dreamer
+        clk_diag = cd.get_diagnostics() if (cd is not None and hasattr(cd, "get_diagnostics")) else {}
+        return {
+            "enable_v07_falsification_click": True,
+            "mirage_strikes_recorded": int(getattr(self, "v07_mirage_strikes_recorded", 0)),
+            "mirage_triggered_subgoals": int(getattr(self, "v07_mirage_triggered_subgoals", 0)),
+            "click_laws_induced": int(clk_diag.get("click_laws_induced", 0)),
+            "click_law_kinds": list(clk_diag.get("click_law_kinds", [])),
+            "click_law_predictions_used": int(getattr(self, "v07_click_law_predictions_used", 0)),
+            "observed_click_transitions": int(clk_diag.get("observed_click_transitions", 0)),
+            "flat_h_stall_triggers": int(getattr(self, "v07_flat_h_stall_triggers", 0)),
+            "flat_h_reset_safety_disarms": int(getattr(self, "v07_flat_h_reset_safety_disarms", 0)),
+            "pure_click_vlm_wakes": int(getattr(self, "v07_pure_click_vlm_wakes", 0)),
+            "mirage_vlm_requeries": int(getattr(self, "v07_mirage_vlm_requeries", 0)),
+        }
+
     def get_v05_diagnostics(self) -> Dict[str, Any]:
-        if not (self.enable_v05_stall_solver or self.enable_vlm_goal_dsl or self.enable_v06_macro_causal):
+        if not (
+            self.enable_v05_stall_solver
+            or self.enable_vlm_goal_dsl
+            or self.enable_v06_macro_causal
+            or self.enable_v07_falsification_click
+        ):
             return {}
         gd = self.v05_goal_distiller
         tb = self.v05_prefix_tabu
@@ -17340,7 +17385,186 @@ class DarkSnailArc3Agent:
         }
         if self.enable_v06_macro_causal:
             diag["v06_diagnostics"] = self.get_v06_diagnostics()
+        if self.enable_v07_falsification_click:
+            diag["v07_diagnostics"] = self.get_v07_diagnostics()
         return diag
+
+    def _get_current_latch_sig(self) -> str:
+        wm_latch = getattr(self.world_model, "last_latch_signature", None)
+        if wm_latch is not None:
+            return str(wm_latch)
+        rd = getattr(self.world_model, "relational_dreamer", None)
+        if rd is not None:
+            rd_latch = getattr(rd, "last_latch_signature", None)
+            if rd_latch is not None:
+                return str(rd_latch)
+        return "latch_default"
+
+    def _extract_v07_vlm_rule_signatures(self) -> List[str]:
+        """Returns compact readable `@goal_*` rule strings for the `FALSIFIED:` VLM prompt line."""
+        sigs: List[str] = []
+        vlm_h = self.v05_vlm_goal_heuristic
+        if vlm_h is not None:
+            rules_obj = getattr(vlm_h, "rules", None)
+            if rules_obj:
+                for r in rules_obj:
+                    r_txt = str(getattr(r, "raw", "") or getattr(r, "kind", "")).strip()
+                    if r_txt and r_txt not in sigs:
+                        sigs.append(r_txt)
+            if not sigs:
+                for attr in ("rules_raw", "rule_signatures"):
+                    raw_s = getattr(vlm_h, attr, None)
+                    if raw_s:
+                        for item in raw_s:
+                            s_txt = str(item).strip()
+                            if s_txt and s_txt not in sigs:
+                                sigs.append(s_txt)
+        if not sigs and self.system2_bridge is not None:
+            v_rules = (
+                self.system2_bridge.get_verified_goal_rules()
+                if hasattr(self.system2_bridge, "get_verified_goal_rules")
+                else getattr(self.system2_bridge, "verified_goal_rules", [])
+            )
+            for r in v_rules or []:
+                r_txt = str(getattr(r, "raw", "") or getattr(r, "kind", "")).strip()
+                if r_txt and r_txt not in sigs:
+                    sigs.append(r_txt)
+        if not sigs and vlm_h is not None:
+            sigs.append("@goal_vlm_active")
+        return sigs
+
+    def _record_v07_falsified_colors_from_preds(
+        self,
+        pred_indices: Sequence[int],
+        ego_colors: Optional[Iterable[int]] = None,
+    ) -> None:
+        gd = self.v05_goal_distiller
+        if gd is None:
+            return
+        ego_set = {int(c) for c in ego_colors} if ego_colors is not None else set()
+        preds = getattr(gd, "predicates", []) or []
+        for idx in pred_indices:
+            if 0 <= int(idx) < len(preds):
+                params = getattr(preds[int(idx)], "params", None)
+                if isinstance(params, dict):
+                    for key in ("color", "color_a", "color_b", "inner_color", "outer_color"):
+                        val = params.get(key)
+                        if isinstance(val, (int, np.integer)) and 0 <= int(val) <= 15:
+                            ci = int(val)
+                            if ci not in ego_set:
+                                self._v07_falsified_target_colors.add(ci)
+
+    def _preserve_v07_vlm_falsifications(
+        self,
+        prev_h: Optional[Any],
+        new_h: Optional[Any],
+    ) -> None:
+        """Preserves latch-scoped VLM mirage falsifications across heuristic replacement/recompilation."""
+        if not self.enable_v07_falsification_click or new_h is None:
+            return
+        mark_fn = getattr(new_h, "mark_vlm_goal_falsified", None)
+        if not callable(mark_fn):
+            return
+        prev_latches: Set[str] = set()
+        if prev_h is not None:
+            raw_pl = getattr(prev_h, "_falsified_latches", None)
+            if raw_pl:
+                prev_latches.update(str(lid) for lid in raw_pl)
+        recorded_pairs: Set[Tuple[str, str]] = set(
+            getattr(self, "_v07_falsified_vlm_rule_latches", set())
+        )
+        if self.system2_bridge is not None and hasattr(
+            self.system2_bridge, "get_falsified_rule_latches"
+        ):
+            try:
+                for rs, lid in self.system2_bridge.get_falsified_rule_latches():
+                    recorded_pairs.add((str(rs), str(lid)))
+            except (TypeError, ValueError, RuntimeError):
+                pass
+        for _, lid in recorded_pairs:
+            prev_latches.add(str(lid))
+        if not prev_latches:
+            return
+
+        new_sigs = [str(s).strip() for s in (getattr(new_h, "rule_signatures", ()) or ()) if str(s).strip()]
+        if not new_sigs:
+            for r_obj in getattr(new_h, "rules", ()) or ():
+                sig_fn = getattr(r_obj, "signature", None)
+                s_val = str(sig_fn() if callable(sig_fn) else getattr(r_obj, "raw", "")).strip()
+                if s_val:
+                    new_sigs.append(s_val)
+
+        if not new_sigs:
+            # Custom/stub callable without rule metadata: carry over all previously falsified latches
+            for lid in prev_latches:
+                mark_fn(lid)
+            return
+
+        prev_sigs: Set[str] = set()
+        if prev_h is not None:
+            prev_sigs.update(
+                str(s).strip()
+                for s in (getattr(prev_h, "rule_signatures", ()) or ())
+                if str(s).strip()
+            )
+            if not prev_sigs:
+                for r_obj in getattr(prev_h, "rules", ()) or ():
+                    sig_fn = getattr(r_obj, "signature", None)
+                    s_val = str(sig_fn() if callable(sig_fn) else getattr(r_obj, "raw", "")).strip()
+                    if s_val:
+                        prev_sigs.add(s_val)
+        prev_h_latches: Set[str] = (
+            {str(x) for x in (getattr(prev_h, "_falsified_latches", ()) or ())}
+            if prev_h is not None
+            else set()
+        )
+        for lid in prev_latches:
+            all_recorded_fal = all((s, lid) in recorded_pairs for s in new_sigs)
+            all_prev_fal = (
+                bool(prev_sigs)
+                and lid in prev_h_latches
+                and set(new_sigs).issubset(prev_sigs)
+            )
+            if all_recorded_fal or all_prev_fal:
+                mark_fn(lid)
+
+    def _eval_v05_fused_h(
+        self,
+        frame_nope: np.ndarray,
+        *,
+        state_hash: Optional[str] = None,
+        observe: bool = True,
+        allow_vlm: bool = True,
+    ) -> Optional[float]:
+        if self.v05_beam_planner is None:
+            return None
+        vlm_h = self.v05_vlm_goal_heuristic if allow_vlm else None
+        if not self.enable_v07_falsification_click:
+            return self.v05_beam_planner.evaluate_fused_heuristic(
+                frame_nope,
+                state_hash=state_hash,
+                vlm_goal_heuristic=vlm_h,
+                vlm_init_scale=self._v05_vlm_init_scale,
+                observe=observe,
+            )
+        cur_latch = self._get_current_latch_sig()
+        try:
+            return self.v05_beam_planner.evaluate_fused_heuristic(
+                frame_nope,
+                state_hash=state_hash,
+                vlm_goal_heuristic=vlm_h,
+                vlm_init_scale=self._v05_vlm_init_scale,
+                latch_id=cur_latch,
+                observe=observe,
+            )
+        except TypeError:
+            return self.v05_beam_planner.evaluate_fused_heuristic(
+                frame_nope,
+                state_hash=state_hash,
+                vlm_goal_heuristic=vlm_h,
+                vlm_init_scale=self._v05_vlm_init_scale,
+                observe=observe,
+            )
 
     def _record_v06_saturation_step(self, nope_hash: str) -> None:
         if not self.enable_v06_macro_causal:
@@ -17353,8 +17577,23 @@ class DarkSnailArc3Agent:
         self._v06_saturation_window.append((str(nope_hash), trop_cnt))
 
     def _update_v05_stall_state(self, avail: Sequence[int]) -> bool:
-        if not (self.enable_v05_stall_solver or self.enable_v06_macro_causal):
+        if not (
+            self.enable_v05_stall_solver
+            or self.enable_v06_macro_causal
+            or self.enable_v07_falsification_click
+        ):
             return False
+        # v0.7 Pillar 2 Reset-Safety Valve: if Flat-H stall triggered on a hazard-prone level
+        # and resets jump by >= 2 without improving best_h for >= 40 steps, disarm VLM frontier boost.
+        if (
+            self.enable_v07_falsification_click
+            and self._v07_stall_via_flat_h
+            and not self._v07_flat_h_vlm_disarmed
+            and (self.v05_level_resets - self._v07_flat_h_resets_at_trigger) >= 2
+            and self._v05_steps_since_best_h >= 40
+        ):
+            self._v07_flat_h_vlm_disarmed = True
+            self.v07_flat_h_reset_safety_disarms += 1
         if self.v05_stall_active:
             return True
         # Golden Rule: Level 0 has 0 prior wins and 25/25 baseline solves;
@@ -17368,11 +17607,31 @@ class DarkSnailArc3Agent:
         tb = self.v05_prefix_tabu
         zero_nov_streak = int(getattr(tb, "zero_novelty_reset_streak", 0)) if tb is not None else 0
         is_pure_click = (6 in avail) and not any(int(a) in (1, 2, 3, 4, 5) for a in avail)
+        trigger_flat_h = False
+        if self.enable_v07_falsification_click and len(self._v07_novelty_window) >= 64:
+            new_uniq_64 = int(sum(self._v07_novelty_window))
+            trigger_flat_h = bool(
+                (
+                    self.level_step_count >= 280
+                    and self._v05_steps_since_best_h >= 120
+                    and new_uniq_64 <= 12
+                )
+                or (
+                    self.level_step_count >= 420
+                    and self._v05_steps_since_best_h >= 180
+                    and new_uniq_64 <= 24
+                )
+            )
         if not self.enable_v06_macro_causal:
             if is_pure_click:
-                if self.v05_level_resets >= 4 or self.level_step_count >= 190:
+                trigger_v05_pc = bool(self.v05_level_resets >= 4 or self.level_step_count >= 190)
+                if trigger_v05_pc or trigger_flat_h:
                     self.v05_stall_active = True
                     self.v05_activations_count += 1
+                    if not trigger_v05_pc and trigger_flat_h:
+                        self._v07_stall_via_flat_h = True
+                        self._v07_flat_h_resets_at_trigger = int(self.v05_level_resets)
+                        self.v07_flat_h_stall_triggers += 1
                 return bool(self.v05_stall_active)
             trigger_resets = self.v05_level_resets >= self.v05_stall_reset_threshold
             trigger_zero_nov = zero_nov_streak >= 3
@@ -17380,9 +17639,14 @@ class DarkSnailArc3Agent:
                 self.level_step_count >= max(460, self.v05_stall_step_threshold)
                 and self.steps_since_progress >= 160
             )
-            if trigger_resets or trigger_zero_nov or trigger_steps:
+            trigger_v05_d = bool(trigger_resets or trigger_zero_nov or trigger_steps)
+            if trigger_v05_d or trigger_flat_h:
                 self.v05_stall_active = True
                 self.v05_activations_count += 1
+                if not trigger_v05_d and trigger_flat_h:
+                    self._v07_stall_via_flat_h = True
+                    self._v07_flat_h_resets_at_trigger = int(self.v05_level_resets)
+                    self.v07_flat_h_stall_triggers += 1
             return bool(self.v05_stall_active)
 
         # v0.6.1 Hard-Stall Isolation (Level 2+ only):
@@ -17413,11 +17677,15 @@ class DarkSnailArc3Agent:
             delta_trop = int(win[-1][1]) - int(win[0][1])
             if unique_hashes <= self.v06_saturation_max_unique and delta_trop == 0:
                 trigger_sat = True
-        if trigger_v05 or trigger_sat:
+        if trigger_v05 or trigger_sat or trigger_flat_h:
             self.v05_stall_active = True
             self.v05_activations_count += 1
             if not trigger_v05 and trigger_sat:
                 self.v06_adaptive_saturation_triggers += 1
+            elif not trigger_v05 and not trigger_sat and trigger_flat_h:
+                self._v07_stall_via_flat_h = True
+                self._v07_flat_h_resets_at_trigger = int(self.v05_level_resets)
+                self.v07_flat_h_stall_triggers += 1
         return bool(self.v05_stall_active)
 
     def _reset_v06_episode_state(self) -> None:
@@ -17628,14 +17896,33 @@ class DarkSnailArc3Agent:
             return False
         from .arc3_system2 import compile_executable_goal_heuristic
 
-        exec_h = compile_executable_goal_heuristic(
-            reval_rules,
-            reference_frame=frame_init_nope,
-            ego_colors=ego_c,
-            moved_colors=moved_c,
+        fal_latches_rv = (
+            self.system2_bridge.get_falsified_rule_latches()
+            if (
+                self.enable_v07_falsification_click
+                and self.system2_bridge is not None
+                and hasattr(self.system2_bridge, "get_falsified_rule_latches")
+            )
+            else None
         )
+        try:
+            exec_h = compile_executable_goal_heuristic(
+                reval_rules,
+                reference_frame=frame_init_nope,
+                ego_colors=ego_c,
+                moved_colors=moved_c,
+                falsified_rule_latches=fal_latches_rv,
+            )
+        except TypeError:
+            exec_h = compile_executable_goal_heuristic(
+                reval_rules,
+                reference_frame=frame_init_nope,
+                ego_colors=ego_c,
+                moved_colors=moved_c,
+            )
         if exec_h is None:
             return False
+        self._preserve_v07_vlm_falsifications(self.v05_vlm_goal_heuristic, exec_h)
         self.v05_vlm_goal_heuristic = exec_h
         self.v05_verified_goal_rules_count = max(
             self.v05_verified_goal_rules_count, len(reval_rules)
@@ -17650,7 +17937,12 @@ class DarkSnailArc3Agent:
         return True
 
     def _record_v05_reset(self, reason: str, avail: Sequence[int]) -> None:
-        if not (self.enable_v05_stall_solver or self.enable_vlm_goal_dsl or self.enable_v06_macro_causal):
+        if not (
+            self.enable_v05_stall_solver
+            or self.enable_vlm_goal_dsl
+            or self.enable_v06_macro_causal
+            or self.enable_v07_falsification_click
+        ):
             return
         self.v05_level_resets += 1
         if self.v05_prefix_tabu is None:
@@ -17974,6 +18266,11 @@ class DarkSnailArc3Agent:
                         s2_extra_kwargs["prior_win_summaries"] = (
                             self.v05_goal_distiller.get_prior_win_summaries()
                         )
+                if self.enable_v07_falsification_click and getattr(
+                    self, "_v07_falsified_vlm_rules", None
+                ):
+                    s2_extra_kwargs["falsified_goal_rules"] = list(self._v07_falsified_vlm_rules)
+                    state_summary["falsified_goal_rules"] = list(self._v07_falsified_vlm_rules)
                 try:
                     s2_res = self.system2_bridge.deliberate(
                         grid_64x64=frame_2d,
@@ -18007,6 +18304,8 @@ class DarkSnailArc3Agent:
                         )
                         exec_h = getattr(s2_res, "executable_goal_heuristic", None)
                         if exec_h is not None:
+                            prev_vlm_h = self.v05_vlm_goal_heuristic
+                            self._preserve_v07_vlm_falsifications(prev_vlm_h, exec_h)
                             self.v05_vlm_goal_heuristic = exec_h
                             init_h_s2 = self.world_model.initial_state_hash
                             init_f_s2 = (
@@ -18422,6 +18721,23 @@ class DarkSnailArc3Agent:
         self._v06_prev_subgoals_pushed: int = 0
         self._v06_prev_subgoals_achieved: int = 0
         self._v06_prev_subgoals_expired: int = 0
+        self._v07_novelty_window: deque = deque(maxlen=64)
+        self._v07_stall_via_flat_h: bool = False
+        self._v07_flat_h_resets_at_trigger: int = 0
+        self._v07_flat_h_vlm_disarmed: bool = False
+        self._v07_pure_click_wake_used_this_level: bool = False
+        self._v07_mirage_vlm_requeries_this_level: int = 0
+        self._v07_mirage_vlm_requery_pending: bool = False
+        self._v07_falsified_vlm_rules: List[str] = []
+        self._v07_falsified_vlm_rule_latches: Set[Tuple[str, str]] = set()
+        self._v07_falsified_target_colors: Set[int] = set()
+        self.v07_mirage_strikes_recorded: int = 0
+        self.v07_mirage_triggered_subgoals: int = 0
+        self.v07_click_law_predictions_used: int = 0
+        self.v07_flat_h_stall_triggers: int = 0
+        self.v07_flat_h_reset_safety_disarms: int = 0
+        self.v07_pure_click_vlm_wakes: int = 0
+        self.v07_mirage_vlm_requeries: int = 0
         if getattr(self, "v05_goal_distiller", None) is not None:
             self.v05_goal_distiller.reset_game()
         if getattr(self, "v05_prefix_tabu", None) is not None:
@@ -18430,6 +18746,8 @@ class DarkSnailArc3Agent:
             self.v05_action_pruner.reset_level()
         if getattr(self, "v06_subgoal_stack", None) is not None:
             self.v06_subgoal_stack.reset_level()
+        if getattr(self, "v07_click_dreamer", None) is not None:
+            self.v07_click_dreamer.reset_game()
 
         self.episodic_shell.reset_episode()
         self.world_model.reset_level(clear_morphology_priors=True)
@@ -18509,6 +18827,18 @@ class DarkSnailArc3Agent:
         self._v06_revalidation_attempts = 0
         self._v06_moved_colors.clear()
         self._v06_level_jepa_rollouts = 0
+        self._v07_novelty_window.clear()
+        self._v07_stall_via_flat_h = False
+        self._v07_flat_h_resets_at_trigger = 0
+        self._v07_flat_h_vlm_disarmed = False
+        self._v07_pure_click_wake_used_this_level = False
+        self._v07_mirage_vlm_requeries_this_level = 0
+        self._v07_mirage_vlm_requery_pending = False
+        self._v07_falsified_vlm_rules.clear()
+        self._v07_falsified_vlm_rule_latches.clear()
+        self._v07_falsified_target_colors.clear()
+        if getattr(self, "v07_click_dreamer", None) is not None:
+            self.v07_click_dreamer.reset_level()
         if getattr(self, "v06_subgoal_stack", None) is not None:
             self._v06_prev_subgoals_pushed += int(self.v06_subgoal_stack.subgoals_pushed)
             self._v06_prev_subgoals_achieved += int(self.v06_subgoal_stack.subgoals_achieved)
@@ -18774,7 +19104,11 @@ class DarkSnailArc3Agent:
 
         scored.sort(key=lambda item: item[0], reverse=True)
         if (
-            (self.enable_v05_stall_solver or self.enable_v06_macro_causal)
+            (
+                self.enable_v05_stall_solver
+                or self.enable_v06_macro_causal
+                or self.enable_v07_falsification_click
+            )
             and getattr(self, "v05_stall_active", False)
             and _jepa_active
             and tier == 1
@@ -18822,11 +19156,13 @@ class DarkSnailArc3Agent:
                     except (ValueError, TypeError, RuntimeError):
                         cur_h_v5 = None
                 elif self.v05_beam_planner is not None:
-                    cur_h_v5 = self.v05_beam_planner.evaluate_fused_heuristic(
+                    cur_h_v5 = self._eval_v05_fused_h(
                         nope_v5,
                         state_hash=state_hash,
-                        vlm_goal_heuristic=self.v05_vlm_goal_heuristic,
-                        vlm_init_scale=self._v05_vlm_init_scale,
+                        observe=True,
+                        allow_vlm=not bool(
+                            self.enable_v07_falsification_click and self._v07_flat_h_vlm_disarmed
+                        ),
                     )
             is_pure_click_v5 = (6 in avail_set) and not any(a in avail_set for a in (1, 2, 3, 4, 5))
             focus_confirmed_loci = (
@@ -18887,6 +19223,18 @@ class DarkSnailArc3Agent:
                     pred_v = self.world_model.predict_action_outcome(
                         frame_2d, ak_v, candidate_info=info_v
                     )
+                    if (
+                        pred_v is None
+                        and self.enable_v07_falsification_click
+                        and self.v07_click_dreamer is not None
+                        and is_clk_v
+                        and nope_v5 is not None
+                    ):
+                        pred_v = self.v07_click_dreamer.predict_click(
+                            nope_v5, int(ak_v[1]), int(ak_v[2])
+                        )
+                        if pred_v is not None:
+                            self.v07_click_law_predictions_used += 1
                     if pred_v is not None and cur_h_v5 is not None:
                         if v06_subgoal_h is not None:
                             try:
@@ -18896,10 +19244,13 @@ class DarkSnailArc3Agent:
                             except (ValueError, TypeError, RuntimeError):
                                 nh_v = None
                         else:
-                            nh_v = self.v05_beam_planner.evaluate_fused_heuristic(
+                            nh_v = self._eval_v05_fused_h(
                                 pred_v,
-                                vlm_goal_heuristic=self.v05_vlm_goal_heuristic,
-                                vlm_init_scale=self._v05_vlm_init_scale,
+                                observe=not bool(self.enable_v07_falsification_click),
+                                allow_vlm=not bool(
+                                    self.enable_v07_falsification_click
+                                    and self._v07_flat_h_vlm_disarmed
+                                ),
                             )
                         if nh_v is not None and nh_v < cur_h_v5:
                             bonus_v += 8.00 * (cur_h_v5 - nh_v)
@@ -19092,6 +19443,10 @@ class DarkSnailArc3Agent:
             return act
 
         level_up = levels_completed > self.current_level
+        _real_nonreset_nonwin_step_v07 = False
+        _v07_deferred_goal_ctx: Optional[
+            Tuple[Optional[float], Optional[float], ActionKey, Optional[Dict[str, Any]]]
+        ] = None
         if level_up:
             prev_win_frame_lv: Optional[np.ndarray] = None
             prev_init_frame_lv: Optional[np.ndarray] = None
@@ -19198,7 +19553,30 @@ class DarkSnailArc3Agent:
                 self.enable_v05_stall_solver
                 or self.enable_vlm_goal_dsl
                 or self.enable_v06_macro_causal
+                or self.enable_v07_falsification_click
             ) and not rec.is_phase_reset:
+                if self.enable_v07_falsification_click:
+                    _real_nonreset_nonwin_step_v07 = True
+                    self._v07_novelty_window.append(int(is_new_discovered))
+                    if (
+                        self.v07_click_dreamer is not None
+                        and isinstance(self.prev_action_key, tuple)
+                        and len(self.prev_action_key) == 3
+                        and int(self.prev_action_key[0]) == 6
+                    ):
+                        np_p_clk = (
+                            self.world_model.get_nope_frame(self.prev_state_hash)
+                            if self.prev_state_hash is not None
+                            else self.world_model.splitter.project_nope(self.prev_frame_2d)
+                        )
+                        np_n_clk = self.world_model.splitter.project_nope(frame_2d)
+                        if np_p_clk is not None and np_n_clk is not None:
+                            self.v07_click_dreamer.observe_click(
+                                np_p_clk,
+                                int(self.prev_action_key[1]),
+                                int(self.prev_action_key[2]),
+                                np_n_clk,
+                            )
                 if self.enable_v06_macro_causal or self.enable_vlm_goal_dsl:
                     self._v06_non_reset_transitions_on_level += 1
                     if not rec.is_self_loop and self.prev_state_hash is not None:
@@ -19227,6 +19605,10 @@ class DarkSnailArc3Agent:
                         self.prev_action_key, is_new_state=is_new_discovered
                     )
                 # Update empirical goal-progress posterior per action type & click morphology!
+                # When `enable_v07_falsification_click=True`, evaluate `(hp, hn)` here but defer
+                # committing `_v05_best_h_seen`, `_v05_steps_since_best_h`, and `_v05_goal_gain_*`
+                # until AFTER Pillar-1 mirage detection (`[P1-1]`) so mirage visits never poison
+                # `_v05_best_h_seen`, `_v05_steps_since_best_h`, or fused-mirage `dh`.
                 if (
                     self.v05_beam_planner is not None
                     and self.prev_state_hash is not None
@@ -19238,19 +19620,24 @@ class DarkSnailArc3Agent:
                     np_prev_g = self.world_model.get_nope_frame(self.prev_state_hash)
                     np_next_g = self.world_model.splitter.project_nope(frame_2d)
                     if np_prev_g is not None:
-                        hp = self.v05_beam_planner.evaluate_fused_heuristic(
+                        hp = self._eval_v05_fused_h(
                             np_prev_g,
                             state_hash=self.prev_state_hash,
-                            vlm_goal_heuristic=self.v05_vlm_goal_heuristic,
-                            vlm_init_scale=self._v05_vlm_init_scale,
+                            observe=True,
                         )
-                        hn = self.v05_beam_planner.evaluate_fused_heuristic(
+                        hn = self._eval_v05_fused_h(
                             np_next_g,
                             state_hash=rec.next_state_hash,
-                            vlm_goal_heuristic=self.v05_vlm_goal_heuristic,
-                            vlm_init_scale=self._v05_vlm_init_scale,
+                            observe=True,
                         )
-                        if hp is not None and hn is not None:
+                        if self.enable_v07_falsification_click:
+                            _v07_deferred_goal_ctx = (
+                                hp,
+                                hn,
+                                self.prev_action_key,
+                                self.prev_candidate_info,
+                            )
+                        elif hp is not None and hn is not None:
                             dh = float(hp - hn)  # positive = moved closer to goal!
                             if hn < self._v05_best_h_seen - 1e-4:
                                 self._v05_best_h_seen = float(hn)
@@ -19280,7 +19667,12 @@ class DarkSnailArc3Agent:
 
         cur_hash = self.world_model.register_state(frame_2d, step_idx=self.level_step_count)
         if (
-            (self.enable_v05_stall_solver or self.enable_vlm_goal_dsl or self.enable_v06_macro_causal)
+            (
+                self.enable_v05_stall_solver
+                or self.enable_vlm_goal_dsl
+                or self.enable_v06_macro_causal
+                or self.enable_v07_falsification_click
+            )
             and self.v05_goal_distiller is not None
             and self.v05_goal_distiller._level_init_summary is None
             and cur_hash == self.world_model.initial_state_hash
@@ -19293,8 +19685,195 @@ class DarkSnailArc3Agent:
         if self.enable_v06_macro_causal:
             self._maybe_revalidate_v06_carried_goals(cur_hash, frame_2d)
             self._record_v06_saturation_step(cur_hash)
-        if self.enable_v05_stall_solver or self.enable_v06_macro_causal:
+        if (
+            self.enable_v05_stall_solver
+            or self.enable_v06_macro_causal
+            or self.enable_v07_falsification_click
+        ):
             self._update_v05_stall_state(avail)
+
+        mirage_strike_just_fired = False
+        cur_nope_m: Optional[np.ndarray] = None
+        ego_c_m: Optional[Any] = None
+        if (
+            self.enable_v07_falsification_click
+            and _real_nonreset_nonwin_step_v07
+            and getattr(self, "v05_stall_active", False)
+        ):
+            cur_latch_sig_m = self._get_current_latch_sig()
+            cur_nope_m = self.world_model.get_nope_frame(cur_hash)
+            ego_c_m = (
+                self.world_model.relational_dreamer.ego_colors
+                if hasattr(self.world_model, "relational_dreamer")
+                else None
+            )
+            moved_c_m = self._v06_moved_colors or None
+            if (
+                cur_nope_m is not None
+                and self.v05_goal_distiller is not None
+                and hasattr(self.v05_goal_distiller, "record_mirage_state")
+            ):
+                struck_idxs = self.v05_goal_distiller.record_mirage_state(
+                    cur_hash,
+                    cur_latch_sig_m,
+                    cur_nope_m,
+                    ego_colors=ego_c_m,
+                    moved_colors=moved_c_m,
+                )
+                if struck_idxs:
+                    mirage_strike_just_fired = True
+                    self.v07_mirage_strikes_recorded += len(struck_idxs)
+                    self._record_v07_falsified_colors_from_preds(struck_idxs, ego_colors=ego_c_m)
+            if cur_nope_m is not None and self.v05_vlm_goal_heuristic is not None:
+                vlm_h_m = self.v05_vlm_goal_heuristic
+                already_fal_vlm = (
+                    bool(vlm_h_m.is_falsified_for_latch(cur_latch_sig_m))
+                    if hasattr(vlm_h_m, "is_falsified_for_latch")
+                    else False
+                )
+                if not already_fal_vlm:
+                    try:
+                        if hasattr(vlm_h_m, "eval_for_latch"):
+                            h_vlm_raw = float(vlm_h_m.eval_for_latch(cur_nope_m, cur_latch_sig_m))
+                        else:
+                            h_vlm_raw = float(vlm_h_m(cur_nope_m))
+                    except (ValueError, TypeError, RuntimeError, ArithmeticError):
+                        h_vlm_raw = 1.0
+                    if math.isfinite(h_vlm_raw) and h_vlm_raw <= 0.02:
+                        if hasattr(vlm_h_m, "mark_vlm_goal_falsified"):
+                            vlm_h_m.mark_vlm_goal_falsified(cur_latch_sig_m)
+                        if self.v05_goal_distiller is not None and hasattr(
+                            self.v05_goal_distiller, "falsified_mirage_states"
+                        ):
+                            self.v05_goal_distiller.falsified_mirage_states.add(str(cur_hash))
+                        for r_sig in self._extract_v07_vlm_rule_signatures():
+                            if r_sig not in self._v07_falsified_vlm_rules:
+                                self._v07_falsified_vlm_rules.append(r_sig)
+                        vlm_sig_items = list(getattr(vlm_h_m, "rule_signatures", ()) or ())
+                        if not vlm_sig_items:
+                            vlm_sig_items = list(getattr(vlm_h_m, "rules", ()) or ()) or list(
+                                self._extract_v07_vlm_rule_signatures()
+                            )
+                        for sig_item in vlm_sig_items:
+                            sig_key = (
+                                str(sig_item.signature())
+                                if hasattr(sig_item, "signature") and callable(sig_item.signature)
+                                else str(sig_item)
+                            )
+                            self._v07_falsified_vlm_rule_latches.add((sig_key, str(cur_latch_sig_m)))
+                            if self.system2_bridge is not None and hasattr(
+                                self.system2_bridge, "record_falsified_goal_rule_latch"
+                            ):
+                                self.system2_bridge.record_falsified_goal_rule_latch(
+                                    sig_item, cur_latch_sig_m
+                                )
+                        ego_set_vlm = {int(c) for c in ego_c_m} if ego_c_m is not None else set()
+                        for r_obj in getattr(vlm_h_m, "rules", ()) or ():
+                            r_params = getattr(r_obj, "params", None)
+                            if isinstance(r_params, dict):
+                                for k_c in ("color", "color_a", "color_b", "first_color", "then_color"):
+                                    v_c = r_params.get(k_c)
+                                    if isinstance(v_c, (int, np.integer)) and 0 <= int(v_c) <= 15:
+                                        if int(v_c) not in ego_set_vlm:
+                                            self._v07_falsified_target_colors.add(int(v_c))
+                        mirage_strike_just_fired = True
+                        self._v07_mirage_vlm_requery_pending = True
+                        self.v07_mirage_strikes_recorded += 1
+
+        # Deferred v0.7 empirical goal-progress commit (`[P1-1]`): runs AFTER Pillar-1 mirage
+        # detection and NEVER latches `_v05_best_h_seen` or resets `_v05_steps_since_best_h` on
+        # a mirage strike or fused-goal mirage state (`hn <= 0.02`); skips positive `dh` credit
+        # whenever a fused-goal mirage (`hn <= 0.02`) or VLM mirage occurred!
+        if self.enable_v07_falsification_click and _v07_deferred_goal_ctx is not None:
+            hp, hn, prev_ak_g, prev_info_g = _v07_deferred_goal_ctx
+            cur_in_mirages_v07 = bool(
+                self.v05_goal_distiller is not None
+                and str(cur_hash) in getattr(self.v05_goal_distiller, "falsified_mirage_states", ())
+            )
+            if hp is not None and hn is not None:
+                dh = float(hp - hn)
+                is_mirage_cur_v07 = bool(
+                    mirage_strike_just_fired or (cur_in_mirages_v07 and hn <= 0.02)
+                )
+                is_fused_mirage_v07 = bool(
+                    (mirage_strike_just_fired and (hn <= 0.02 or self._v07_mirage_vlm_requery_pending))
+                    or (cur_in_mirages_v07 and hn <= 0.02)
+                )
+                if is_mirage_cur_v07:
+                    self._v05_steps_since_best_h += 1
+                elif hn < self._v05_best_h_seen - 1e-4:
+                    self._v05_best_h_seen = float(hn)
+                    self._v05_steps_since_best_h = 0
+                else:
+                    self._v05_steps_since_best_h += 1
+                if (not is_fused_mirage_v07) or dh <= 0.0:
+                    aid_g = (
+                        int(prev_ak_g[0])
+                        if isinstance(prev_ak_g, tuple)
+                        else int(prev_ak_g)
+                    )
+                    st_a = self._v05_goal_gain_by_act.setdefault(aid_g, [0.0, 0.0])
+                    st_a[0] += 1.0
+                    st_a[1] += dh
+                    if isinstance(prev_ak_g, tuple) and len(prev_ak_g) == 3:
+                        lxy_g = (int(prev_ak_g[1]), int(prev_ak_g[2]))
+                        st_lg = self._v05_goal_gain_by_locus.setdefault(lxy_g, [0.0, 0.0])
+                        st_lg[0] += 1.0
+                        st_lg[1] += dh
+                        if prev_info_g is not None:
+                            bh_g, bw_g = self.world_model._extract_bbox_hw(prev_info_g)
+                            col_g = int(prev_info_g.get("color", 0))
+                            mkey = (col_g, min(bh_g, bw_g), max(bh_g, bw_g))
+                            st_m = self._v05_goal_gain_by_morph.setdefault(mkey, [0.0, 0.0])
+                            st_m[0] += 1.0
+                            st_m[1] += dh
+            if not self.v05_stall_active:
+                self._update_v05_stall_state(avail)
+
+        if self.enable_v07_falsification_click and mirage_strike_just_fired:
+            self._v05_beam_attempted_states.clear()
+            v07_deep_mirage_plateau = bool(
+                self.level_step_count >= 180
+                and self._v05_steps_since_best_h >= 64
+                and self.v06_subgoal_stack is not None
+                and self.v06_subgoal_stack.subgoals_pushed < 2
+                and len(self._v07_novelty_window) >= 64
+                and sum(self._v07_novelty_window) <= 16
+            )
+            if (
+                v07_deep_mirage_plateau
+                and self.v06_subgoal_stack is not None
+                and not self.v06_subgoal_stack.is_active
+                and cur_nope_m is not None
+                and getattr(self.world_model, "jepa_sidecar", None) is not None
+            ):
+                tgt_c_m = self._collect_v06_target_colors(cur_nope_m, ego_colors=ego_c_m)
+                wall_c_m = self._get_v06_wall_colors(cur_nope_m, ego_colors=ego_c_m)
+                is_pc_m = (6 in avail) and not any(int(a) in (1, 2, 3, 4, 5) for a in avail)
+                pushed_m = self.v06_subgoal_stack.maybe_synthesize_on_plateau(
+                    cur_nope_m,
+                    tgt_c_m,
+                    self.world_model.jepa_sidecar,
+                    ego_colors=ego_c_m,
+                    wall_colors=wall_c_m,
+                    is_pure_click=is_pc_m,
+                    step_idx=self.level_step_count,
+                    state_hash=cur_hash,
+                    mirage_triggered=True,
+                    falsified_target_colors=(
+                        set(self._v07_falsified_target_colors)
+                        if self._v07_falsified_target_colors
+                        else None
+                    ),
+                )
+                if pushed_m is not None:
+                    self.v07_mirage_triggered_subgoals += 1
+                    self.planned_action_sequence.clear()
+                    self.planned_bfs_queue.clear()
+                    self._planned_bfs_mode = "bfs_frontier_navigation"
+                    self._v05_beam_attempted_states.clear()
+                    self._v06_empty_beam_streak = 0
+                    self._v05_steps_since_best_h = 0
         if (
             self.enable_v06_macro_causal
             and self.v05_stall_active
@@ -19357,7 +19936,14 @@ class DarkSnailArc3Agent:
         )
 
         # Fast-path planned BFS queue or planned action sequence before full deliberation
-        if self.planned_bfs_queue:
+        v07_mirage_requery_due = bool(
+            self.enable_v07_falsification_click
+            and self._v07_mirage_vlm_requery_pending
+            and self._v07_mirage_vlm_requeries_this_level < 1
+            and self.gemma4_calls_this_level < self.max_gemma4_calls_per_level
+            and self.lh_model is not None
+        )
+        if self.planned_bfs_queue and not v07_mirage_requery_due:
             if self.planned_bfs_queue[0][0] == cur_hash:
                 peek_bfs_act = self.planned_bfs_queue[0][1]
                 mode_bfs = getattr(self, "_planned_bfs_mode", "bfs_frontier_navigation")
@@ -19373,7 +19959,11 @@ class DarkSnailArc3Agent:
                     stay_unsafe = self.world_model.predict_stay_hazard(frame_2d)
                     max_wait_allowed = 4
                     if (
-                        (self.enable_v05_stall_solver or self.enable_v06_macro_causal)
+                        (
+                            self.enable_v05_stall_solver
+                            or self.enable_v06_macro_causal
+                            or self.enable_v07_falsification_click
+                        )
                         and getattr(self, "v05_stall_active", False)
                         and self.v05_prefix_tabu is not None
                     ):
@@ -19456,7 +20046,7 @@ class DarkSnailArc3Agent:
                 self._planned_bfs_mode = "bfs_frontier_navigation"
                 self._patrol_wait_streak = 0
 
-        if self.planned_action_sequence:
+        if self.planned_action_sequence and not v07_mirage_requery_due:
             next_plan_act = self.planned_action_sequence.popleft()
             tok = self.episodic_shell.encode_frame_token(
                 frame_2d,
@@ -19667,13 +20257,46 @@ class DarkSnailArc3Agent:
                 or bool(amygdala_state.get("should_call_gemma4_system2", False))
             )
 
+        is_pure_click_wake = (6 in avail) and not any(int(a) in (1, 2, 3, 4, 5) for a in avail)
+        v07_pure_click_forced = False
+        v07_mirage_requery_forced = False
+        if v07_mirage_requery_due:
+            wake_gate_ok = True
+            s2_wake_reason = "v07_mirage_falsification_requery"
+            self._last_s2_wake_reason = s2_wake_reason
+            v07_mirage_requery_forced = True
+        elif (
+            self.enable_v07_falsification_click
+            and is_pure_click_wake
+            and getattr(self, "v05_stall_active", False)
+            and self.gemma4_calls_this_level == 0
+            and not self._v07_pure_click_wake_used_this_level
+            and self.lh_model is not None
+        ):
+            wake_gate_ok = True
+            s2_wake_reason = "v07_pure_click_stall_wake"
+            self._last_s2_wake_reason = s2_wake_reason
+            v07_pure_click_forced = True
+
         should_deliberate_gemma4 = (
             self.lh_model is not None
-            and self.level_step_count >= 4
-            and not bool(amygdala_state.get("bypass_active", False))
+            and (self.level_step_count >= 4 or v07_mirage_requery_forced)
+            and (
+                v07_pure_click_forced
+                or v07_mirage_requery_forced
+                or not bool(amygdala_state.get("bypass_active", False))
+            )
             and wake_gate_ok
         )
         if should_deliberate_gemma4:
+            if v07_mirage_requery_forced:
+                self.gemma4_deliberated_states.discard(cur_hash)
+                self._v07_mirage_vlm_requery_pending = False
+                self._v07_mirage_vlm_requeries_this_level += 1
+                self.v07_mirage_vlm_requeries += 1
+            elif v07_pure_click_forced:
+                self._v07_pure_click_wake_used_this_level = True
+                self.v07_pure_click_vlm_wakes += 1
             prelim_cands = self._get_untried_actions_for_state(
                 cur_hash, avail, np.zeros(8, dtype=np.float32), tier=1
             )
@@ -19847,7 +20470,65 @@ class DarkSnailArc3Agent:
         # + v0.6.1 Option-Level Macro Planner & CausalSubgoalStack):
         # Strictly runs ONLY after level stall activation (`self.v05_stall_active == True`),
         # leaving fast baseline solves 100% untouched.
-        if (
+        v07_unstarved_plateau_ok = bool(
+            self.enable_v07_falsification_click
+            and getattr(self, "v05_stall_active", False)
+            and self.v06_subgoal_stack is not None
+            and not self.v06_subgoal_stack.is_active
+            and self.v06_subgoal_stack.subgoals_pushed < 2
+            and len(self._v07_novelty_window) >= 64
+            and sum(self._v07_novelty_window) <= 16
+            and (
+                (
+                    mirage_strike_just_fired
+                    and self.level_step_count >= 180
+                    and self._v05_steps_since_best_h >= 64
+                )
+                or (
+                    self.level_step_count >= 240
+                    and self._v05_steps_since_best_h >= 96
+                )
+            )
+            and getattr(self.world_model, "jepa_sidecar", None) is not None
+        )
+        if v07_unstarved_plateau_ok:
+            cur_nope_sg_syn = self.world_model.get_nope_frame(cur_hash)
+            if cur_nope_sg_syn is not None:
+                ego_c_sg_syn = (
+                    self.world_model.relational_dreamer.ego_colors
+                    if hasattr(self.world_model, "relational_dreamer")
+                    else None
+                )
+                tgt_c_sg_syn = self._collect_v06_target_colors(
+                    cur_nope_sg_syn, ego_colors=ego_c_sg_syn
+                )
+                wall_c_sg_syn = self._get_v06_wall_colors(
+                    cur_nope_sg_syn, ego_colors=ego_c_sg_syn
+                )
+                is_pc_sg_syn = (6 in avail) and not any(int(a) in (1, 2, 3, 4, 5) for a in avail)
+                pushed_sg = self.v06_subgoal_stack.maybe_synthesize_on_plateau(
+                    cur_nope_sg_syn,
+                    tgt_c_sg_syn,
+                    self.world_model.jepa_sidecar,
+                    ego_colors=ego_c_sg_syn,
+                    wall_colors=wall_c_sg_syn,
+                    is_pure_click=is_pc_sg_syn,
+                    step_idx=self.level_step_count,
+                    state_hash=cur_hash,
+                    mirage_triggered=bool(mirage_strike_just_fired),
+                    falsified_target_colors=(
+                        set(self._v07_falsified_target_colors)
+                        if self._v07_falsified_target_colors
+                        else None
+                    ),
+                )
+                if pushed_sg is not None:
+                    if mirage_strike_just_fired:
+                        self.v07_mirage_triggered_subgoals += 1
+                    self._v05_beam_attempted_states.clear()
+                    self._v06_empty_beam_streak = 0
+                    self._v05_steps_since_best_h = 0
+        elif (
             self.enable_v06_macro_causal
             and getattr(self, "v05_stall_active", False)
             and self.v06_subgoal_stack is not None
@@ -19896,7 +20577,11 @@ class DarkSnailArc3Agent:
             else f"{cur_hash}:{n_ops_b_bucket}"
         )
         if (
-            (self.enable_v05_stall_solver or self.enable_v06_macro_causal)
+            (
+                self.enable_v05_stall_solver
+                or self.enable_v06_macro_causal
+                or self.enable_v07_falsification_click
+            )
             and getattr(self, "v05_stall_active", False)
             and self.v05_beam_planner is not None
             and beam_state_key not in self._v05_beam_attempted_states
@@ -19914,6 +20599,21 @@ class DarkSnailArc3Agent:
             self._v05_beam_attempted_states.add(beam_state_key)
             cur_nope_b = self.world_model.get_nope_frame(cur_hash)
             if cur_nope_b is not None:
+                cur_latch_sig_b = (
+                    self._get_current_latch_sig()
+                    if self.enable_v07_falsification_click
+                    else "latch_default"
+                )
+                v07_mirage_states_b: Optional[Set[str]] = (
+                    getattr(self.v05_goal_distiller, "falsified_mirage_states", None)
+                    if (self.enable_v07_falsification_click and self.v05_goal_distiller is not None)
+                    else None
+                )
+                v07_allow_vlm_b = not bool(
+                    self.enable_v07_falsification_click and self._v07_flat_h_vlm_disarmed
+                )
+                eff_vlm_h_b = self.v05_vlm_goal_heuristic if v07_allow_vlm_b else None
+
                 def _v05_predict(f_in: np.ndarray, ak_in: ActionKey) -> Optional[np.ndarray]:
                     sh_in = self.world_model.splitter.hash_nope(f_in)
                     nxt_sh_obs = self.world_model.out_edges.get(sh_in, {}).get(ak_in)
@@ -19921,7 +20621,23 @@ class DarkSnailArc3Agent:
                         nf_obs = self.world_model.get_nope_frame(nxt_sh_obs)
                         if nf_obs is not None:
                             return nf_obs
-                    return self.world_model.predict_action_outcome(f_in, ak_in)
+                    pred_wm = self.world_model.predict_action_outcome(f_in, ak_in)
+                    if pred_wm is not None:
+                        return pred_wm
+                    if (
+                        self.enable_v07_falsification_click
+                        and self.v07_click_dreamer is not None
+                        and isinstance(ak_in, tuple)
+                        and len(ak_in) == 3
+                        and int(ak_in[0]) == 6
+                    ):
+                        pred_clk = self.v07_click_dreamer.predict_click(
+                            f_in, int(ak_in[1]), int(ak_in[2])
+                        )
+                        if pred_clk is not None:
+                            self.v07_click_law_predictions_used += 1
+                            return pred_clk
+                    return None
 
                 h_span_b = (
                     float(self.v05_goal_distiller.observed_h_span)
@@ -19953,6 +20669,10 @@ class DarkSnailArc3Agent:
                                 key=lambda item: item[0],
                                 reverse=True,
                             )
+                    macro_kw: Dict[str, Any] = {}
+                    if self.enable_v07_falsification_click:
+                        macro_kw["falsified_mirage_states"] = v07_mirage_states_b
+                        macro_kw["latch_id"] = cur_latch_sig_b
                     try:
                         res_m = self.v06_option_planner.plan_macro_sequence(
                             cur_nope_b,
@@ -19960,7 +20680,7 @@ class DarkSnailArc3Agent:
                             avail,
                             self.world_model,
                             _v05_predict,
-                            vlm_goal_heuristic=self.v05_vlm_goal_heuristic,
+                            vlm_goal_heuristic=eff_vlm_h_b,
                             vlm_init_scale=self._v05_vlm_init_scale,
                             subgoal_heuristic=subgoal_h_arg,
                             jepa_sidecar=getattr(self.world_model, "jepa_sidecar", None),
@@ -19973,6 +20693,7 @@ class DarkSnailArc3Agent:
                             scored_click_candidates=scored_clicks_b,
                             allow_jepa_only_fallback=False,
                             max_expansions=48,
+                            **macro_kw,
                         )
                     except TypeError:
                         res_m = self.v06_option_planner.plan_macro_sequence(
@@ -19981,7 +20702,7 @@ class DarkSnailArc3Agent:
                             avail,
                             self.world_model,
                             _v05_predict,
-                            vlm_goal_heuristic=self.v05_vlm_goal_heuristic,
+                            vlm_goal_heuristic=eff_vlm_h_b,
                             vlm_init_scale=self._v05_vlm_init_scale,
                             subgoal_heuristic=subgoal_h_arg,
                             jepa_sidecar=getattr(self.world_model, "jepa_sidecar", None),
@@ -20075,25 +20796,81 @@ class DarkSnailArc3Agent:
                             and len(beam_cands) < 24
                         ):
                             beam_cands.append(op_k)
+                    if (
+                        self.enable_v07_falsification_click
+                        and 6 in avail
+                        and self.v07_click_dreamer is not None
+                        and self.v07_click_dreamer.is_verified_for_game()
+                    ):
+                        med_v07 = self._get_state_medoids(cur_hash, frame_2d, expand=False)
+                        go_here_v07 = self.world_model.game_over_actions.get(cur_hash, set())
+                        sl_here_v07 = self.world_model.self_loops.get(cur_hash, set())
+                        ranked_meds_v07 = sorted(
+                            med_v07.values(),
+                            key=lambda m: (-float(m.get("salience", 1.0)), int(m["y"]), int(m["x"])),
+                        )
+                        added_unclicked_v07 = 0
+                        for m_v07 in ranked_meds_v07:
+                            if added_unclicked_v07 >= 12 or len(beam_cands) >= 28:
+                                break
+                            mx_v07, my_v07 = int(m_v07["x"]), int(m_v07["y"])
+                            ak_m_v07: ActionKey = (6, mx_v07, my_v07)
+                            if (
+                                ak_m_v07 in beam_cands
+                                or ak_m_v07 in go_here_v07
+                                or ak_m_v07 in sl_here_v07
+                            ):
+                                continue
+                            if (
+                                self.v07_click_dreamer.predict_click(cur_nope_b, mx_v07, my_v07)
+                                is not None
+                            ):
+                                beam_cands.append(ak_m_v07)
+                                added_unclicked_v07 += 1
                     can_run_v05 = bool(beam_cands) and (
                         (
                             self.v05_goal_distiller is not None
                             and self.v05_goal_distiller.num_predicates > 0
                         )
-                        or self.v05_vlm_goal_heuristic is not None
+                        or eff_vlm_h_b is not None
                     )
                     beam_seq: Optional[List[ActionKey]] = None
                     if can_run_v05:
-                        beam_seq = self.v05_beam_planner.plan_guided_sequence(
-                            cur_nope_b,
-                            cur_hash,
-                            beam_cands,
-                            _v05_predict,
-                            vlm_goal_heuristic=self.v05_vlm_goal_heuristic,
-                            vlm_init_scale=self._v05_vlm_init_scale,
-                            init_hash=init_hash,
-                            min_improvement=min_imp_b,
-                        )
+                        if self.enable_v07_falsification_click:
+                            try:
+                                beam_seq = self.v05_beam_planner.plan_guided_sequence(
+                                    cur_nope_b,
+                                    cur_hash,
+                                    beam_cands,
+                                    _v05_predict,
+                                    vlm_goal_heuristic=eff_vlm_h_b,
+                                    vlm_init_scale=self._v05_vlm_init_scale,
+                                    init_hash=init_hash,
+                                    min_improvement=min_imp_b,
+                                    latch_id=cur_latch_sig_b,
+                                )
+                            except TypeError:
+                                beam_seq = self.v05_beam_planner.plan_guided_sequence(
+                                    cur_nope_b,
+                                    cur_hash,
+                                    beam_cands,
+                                    _v05_predict,
+                                    vlm_goal_heuristic=eff_vlm_h_b,
+                                    vlm_init_scale=self._v05_vlm_init_scale,
+                                    init_hash=init_hash,
+                                    min_improvement=min_imp_b,
+                                )
+                        else:
+                            beam_seq = self.v05_beam_planner.plan_guided_sequence(
+                                cur_nope_b,
+                                cur_hash,
+                                beam_cands,
+                                _v05_predict,
+                                vlm_goal_heuristic=self.v05_vlm_goal_heuristic,
+                                vlm_init_scale=self._v05_vlm_init_scale,
+                                init_hash=init_hash,
+                                min_improvement=min_imp_b,
+                            )
                     if beam_seq:
                         if self.enable_v06_macro_causal and self.v06_option_planner is not None:
                             sim_v5_f: Optional[np.ndarray] = cur_nope_b
@@ -20104,16 +20881,15 @@ class DarkSnailArc3Agent:
                             v05_best_h: Optional[float] = None
                             if sim_v5_f is not None:
                                 try:
-                                    v05_best_h = self.v05_beam_planner.evaluate_fused_heuristic(
+                                    v05_best_h = self._eval_v05_fused_h(
                                         sim_v5_f,
-                                        vlm_goal_heuristic=self.v05_vlm_goal_heuristic,
-                                        vlm_init_scale=self._v05_vlm_init_scale,
                                         observe=False,
+                                        allow_vlm=v07_allow_vlm_b,
                                     )
                                 except TypeError:
                                     v05_best_h = self.v05_beam_planner.evaluate_fused_heuristic(
                                         sim_v5_f,
-                                        vlm_goal_heuristic=self.v05_vlm_goal_heuristic,
+                                        vlm_goal_heuristic=eff_vlm_h_b,
                                         vlm_init_scale=self._v05_vlm_init_scale,
                                     )
                             if v05_best_h is not None and v05_best_h >= 0.35:
@@ -20174,7 +20950,11 @@ class DarkSnailArc3Agent:
             else 0.0
         )
         if (
-            (self.enable_v05_stall_solver or self.enable_v06_macro_causal)
+            (
+                self.enable_v05_stall_solver
+                or self.enable_v06_macro_causal
+                or self.enable_v07_falsification_click
+            )
             and getattr(self, "v05_stall_active", False)
             and is_pure_click_board
             and self._v05_steps_since_best_h >= 3
@@ -20187,11 +20967,14 @@ class DarkSnailArc3Agent:
         ):
             cur_nope_astar = self.world_model.get_nope_frame(cur_hash)
             if cur_nope_astar is not None:
-                h_cur_astar = self.v05_beam_planner.evaluate_fused_heuristic(
+                v07_allow_vlm_a = not bool(
+                    self.enable_v07_falsification_click and self._v07_flat_h_vlm_disarmed
+                )
+                h_cur_astar = self._eval_v05_fused_h(
                     cur_nope_astar,
                     state_hash=cur_hash,
-                    vlm_goal_heuristic=self.v05_vlm_goal_heuristic,
-                    vlm_init_scale=self._v05_vlm_init_scale,
+                    observe=True,
+                    allow_vlm=v07_allow_vlm_a,
                 )
                 imp_thr = max(0.01, 0.12 * h_span_astar)
                 if h_cur_astar is not None and h_cur_astar > self._v05_best_h_seen + imp_thr:
@@ -20200,27 +20983,33 @@ class DarkSnailArc3Agent:
                     best_a_path: Optional[List[ActionKey]] = None
                     best_a_score: float = h_cur_astar - imp_thr
                     checked_a = 0
+                    v07_mirages_a = (
+                        getattr(self.v05_goal_distiller, "falsified_mirage_states", ())
+                        if (self.enable_v07_falsification_click and self.v05_goal_distiller is not None)
+                        else ()
+                    )
                     while q_a and checked_a < 192:
                         u_a, p_a = q_a.popleft()
                         if len(p_a) > 0:
                             checked_a += 1
-                            u_nope = self.world_model.get_nope_frame(u_a)
-                            if u_nope is not None:
-                                h_u = self.v05_beam_planner.evaluate_fused_heuristic(
-                                    u_nope,
-                                    state_hash=u_a,
-                                    vlm_goal_heuristic=self.v05_vlm_goal_heuristic,
-                                    vlm_init_scale=self._v05_vlm_init_scale,
-                                )
-                                if h_u is not None:
-                                    cand_cost = h_u + 0.004 * float(len(p_a))
-                                    if cand_cost < best_a_score:
-                                        u_untried = self._get_untried_actions_for_state(
-                                            u_a, avail, triad_priors, tier=1, _jepa_active=False
-                                        )
-                                        if u_untried:
-                                            best_a_score = cand_cost
-                                            best_a_path = p_a
+                            if not (v07_mirages_a and u_a in v07_mirages_a):
+                                u_nope = self.world_model.get_nope_frame(u_a)
+                                if u_nope is not None:
+                                    h_u = self._eval_v05_fused_h(
+                                        u_nope,
+                                        state_hash=u_a,
+                                        observe=True,
+                                        allow_vlm=v07_allow_vlm_a,
+                                    )
+                                    if h_u is not None:
+                                        cand_cost = h_u + 0.004 * float(len(p_a))
+                                        if cand_cost < best_a_score:
+                                            u_untried = self._get_untried_actions_for_state(
+                                                u_a, avail, triad_priors, tier=1, _jepa_active=False
+                                            )
+                                            if u_untried:
+                                                best_a_score = cand_cost
+                                                best_a_path = p_a
                         if len(p_a) >= 16:
                             continue
                         for ak_a, nxt_a in self.world_model.out_edges.get(u_a, {}).items():
@@ -20329,29 +21118,49 @@ class DarkSnailArc3Agent:
                                     )
                                 )
                     v05_goal_bonus = 0.0
+                    v07_allow_vlm_f = not bool(
+                        self.enable_v07_falsification_click and self._v07_flat_h_vlm_disarmed
+                    )
+                    v07_is_mirage_sh = bool(
+                        self.enable_v07_falsification_click
+                        and self.v05_goal_distiller is not None
+                        and sh in getattr(self.v05_goal_distiller, "falsified_mirage_states", ())
+                    )
                     if (
-                        (self.enable_v05_stall_solver or self.enable_v06_macro_causal)
+                        not v07_is_mirage_sh
+                        and (
+                            self.enable_v05_stall_solver
+                            or self.enable_v06_macro_causal
+                            or self.enable_v07_falsification_click
+                        )
                         and getattr(self, "v05_stall_active", False)
                         and self.v05_beam_planner is not None
                         and (
-                            (self.v05_goal_distiller is not None and self.v05_goal_distiller.num_predicates > 0)
-                            or self.v05_vlm_goal_heuristic is not None
+                            (
+                                self.v05_goal_distiller is not None
+                                and self.v05_goal_distiller.num_predicates > 0
+                            )
+                            or (v07_allow_vlm_f and self.v05_vlm_goal_heuristic is not None)
                         )
                     ):
                         sh_nope_v5 = self.world_model.get_nope_frame(sh)
                         if sh_nope_v5 is not None:
-                            h_sh_v5 = self.v05_beam_planner.evaluate_fused_heuristic(
+                            h_sh_v5 = self._eval_v05_fused_h(
                                 sh_nope_v5,
                                 state_hash=sh,
-                                vlm_goal_heuristic=self.v05_vlm_goal_heuristic,
-                                vlm_init_scale=self._v05_vlm_init_scale,
+                                observe=True,
+                                allow_vlm=v07_allow_vlm_f,
                             )
                             if h_sh_v5 is not None:
                                 v05_goal_bonus = 5.50 * max(0.0, 1.0 - h_sh_v5)
                     v05_rot_pen = (
                         self.v05_prefix_tabu.get_frontier_rotation_penalty(sh)
                         if (
-                            (self.enable_v05_stall_solver or self.enable_v06_macro_causal)
+                            (
+                                self.enable_v05_stall_solver
+                                or self.enable_v06_macro_causal
+                                or self.enable_v07_falsification_click
+                            )
                             and getattr(self, "v05_stall_active", False)
                             and self.v05_prefix_tabu is not None
                         )
@@ -20379,7 +21188,11 @@ class DarkSnailArc3Agent:
         v05_t_lim: Optional[int] = None
         v05_rem_c: Optional[int] = None
         if (
-            (self.enable_v05_stall_solver or self.enable_v06_macro_causal)
+            (
+                self.enable_v05_stall_solver
+                or self.enable_v06_macro_causal
+                or self.enable_v07_falsification_click
+            )
             and getattr(self, "v05_stall_active", False)
             and self.v05_prefix_tabu is not None
         ):
@@ -20405,7 +21218,11 @@ class DarkSnailArc3Agent:
         v05_path_pen_fn = (
             _v05_path_penalty
             if (
-                (self.enable_v05_stall_solver or self.enable_v06_macro_causal)
+                (
+                    self.enable_v05_stall_solver
+                    or self.enable_v06_macro_causal
+                    or self.enable_v07_falsification_click
+                )
                 and getattr(self, "v05_stall_active", False)
                 and self.v05_prefix_tabu is not None
             )
@@ -20478,7 +21295,11 @@ class DarkSnailArc3Agent:
         if bfs_res is not None:
             bfs_target_sh, path_actions = bfs_res
             if (
-                (self.enable_v05_stall_solver or self.enable_v06_macro_causal)
+                (
+                    self.enable_v05_stall_solver
+                    or self.enable_v06_macro_causal
+                    or self.enable_v07_falsification_click
+                )
                 and getattr(self, "v05_stall_active", False)
                 and self.v05_prefix_tabu is not None
             ):

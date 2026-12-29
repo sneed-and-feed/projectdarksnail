@@ -127,6 +127,16 @@ This module formalizes the core mathematical synthesis of **Project DarkSnail**
     $\Phi_T(s) = \mathrm{remPushes}(s) \cdot T + \mathrm{activeTTL}(s)$ that any valid execution
     trace of a TTL-gated `CausalSubgoalStack` performs at most $K_{\max} \cdot T$ subgoal-guided
     steps before guaranteed permanent return to the terminal goal heuristic.
+
+16. **DarkSnail v0.7.0 Finite Mirage Elimination under Empirical Sufficiency Falsification
+    (`mirage_falsification_bounded_detours`, `mirage_falsification_eventual_valid_goal`)**:
+    Over a finite predicate pool $P$ and finite latch-state space $Q$ partitioned into sufficient
+    predicates $P^\ast \subseteq P$ and Level-1-necessary-only mirages $P \setminus P^\ast$,
+    every reachable trace of empirical sufficiency falsification records only mirage pairs
+    `s.falsified ⊆ (Finset.univ \ P_star) ×ˢ Finset.univ`, maintains `s.detours = s.falsified.card`,
+    and incurs at most $|P \setminus P^\ast| \cdot |Q|$ terminal mirage detours; every infinite
+    valid trace stabilizes in finite time while keeping every sufficient predicate $p \in P^\ast$
+    strictly unfalsified across all latch states.
 -/
 
 @[expose] public section
@@ -1786,5 +1796,125 @@ theorem causal_subgoal_no_infinite_guided_loop (K_max T : ℕ)
     fun n => (causal_subgoal_step_invariant (hstep n)).2
   exact ⟨hbound, nat_mono_bounded_eventually_const (K_max * T) (fun n => (f n).subgoalSteps)
     hmono hbound⟩
+
+/-! ### Theorem 16: DarkSnail v0.7.0 Finite Mirage Elimination under Empirical Sufficiency Falsification -/
+
+/-- Abstract state of empirical sufficiency falsification over a finite predicate pool `P` and
+finite latch-state space `Q`:
+- `falsified`: set of `(predicate, latchState)` pairs empirically falsified as Level-1 mirages
+  (satisfied at a non-terminal state without advancing the level),
+- `detours`: cumulative number of terminal mirage detours incurred so far. -/
+structure MirageFalsificationState (P Q : Type*) where
+  falsified : Finset (P × Q)
+  detours : ℕ
+
+/-- Initial unfalsified state with zero recorded mirage pairs and zero detours. -/
+def MirageFalsificationState.init {P Q : Type*} : MirageFalsificationState P Q :=
+  ⟨∅, 0⟩
+
+/-- Single valid transition of empirical sufficiency falsification with sufficient predicate set
+`P_star : Finset P`:
+- `falsifyMirage`: visiting a fresh Level-1-necessary-only mirage `(p, q)` with `p ∉ P_star` and
+  `(p, q) ∉ s.falsified` records `(p, q)` permanently in `s.falsified` and increments `s.detours`,
+- `validStep`: any valid step that does not visit a fresh mirage preserves `s`. -/
+inductive MirageFalsificationStep {P Q : Type*} [DecidableEq P] [DecidableEq Q]
+    (P_star : Finset P) :
+    MirageFalsificationState P Q → MirageFalsificationState P Q → Prop
+  | falsifyMirage {s : MirageFalsificationState P Q} {p : P} {q : Q}
+      (hp : p ∉ P_star) (hfresh : (p, q) ∉ s.falsified) :
+      MirageFalsificationStep P_star s ⟨insert (p, q) s.falsified, s.detours + 1⟩
+  | validStep {s : MirageFalsificationState P Q} :
+      MirageFalsificationStep P_star s s
+
+/-- Single-step invariant of `MirageFalsificationStep`: every transition is monotone in both
+`falsified` and `detours`, preserves `s.falsified ⊆ (Finset.univ \ P_star) ×ˢ Finset.univ`,
+and preserves the exact detour count `s.detours = s.falsified.card`. -/
+theorem mirage_falsification_step_invariant {P Q : Type*}
+    [Fintype P] [DecidableEq P] [Fintype Q] [DecidableEq Q]
+    {P_star : Finset P} {s₁ s₂ : MirageFalsificationState P Q}
+    (h : MirageFalsificationStep P_star s₁ s₂) :
+    s₁.falsified ⊆ s₂.falsified ∧
+    s₁.detours ≤ s₂.detours ∧
+    (s₁.falsified ⊆ (Finset.univ \ P_star) ×ˢ Finset.univ →
+      s₂.falsified ⊆ (Finset.univ \ P_star) ×ˢ Finset.univ) ∧
+    (s₁.detours = s₁.falsified.card → s₂.detours = s₂.falsified.card) := by
+  cases h with
+  | falsifyMirage hp hfresh =>
+    refine ⟨Finset.subset_insert _ _, Nat.le_succ _, fun hsub => ?_, fun hcard => ?_⟩
+    · refine Finset.insert_subset ?_ hsub
+      exact Finset.mem_product.mpr ⟨Finset.mem_sdiff.mpr ⟨Finset.mem_univ _, hp⟩, Finset.mem_univ _⟩
+    · rw [Finset.card_insert_of_notMem hfresh, hcard]
+  | validStep =>
+    exact ⟨Finset.Subset.rfl, le_rfl, id, id⟩
+
+/-- **Theorem 16a (`mirage_falsification_bounded_detours`)**:
+Along any finite trace `Relation.ReflTransGen (MirageFalsificationStep P_star) .init s` over a
+finite predicate pool `P` and finite latch-state space `Q`:
+1. Only mirage pairs are ever falsified: `s.falsified ⊆ (Finset.univ \ P_star) ×ˢ Finset.univ`.
+2. Detour count matches the number of falsified mirage pairs: `s.detours = s.falsified.card`.
+3. Total terminal mirage detours are bounded by `|P \ P_star| · |Q|`:
+   `s.detours ≤ (Finset.univ \ P_star).card * Fintype.card Q`. -/
+theorem mirage_falsification_bounded_detours {P Q : Type*}
+    [Fintype P] [DecidableEq P] [Fintype Q] [DecidableEq Q]
+    (P_star : Finset P) {s : MirageFalsificationState P Q}
+    (h : Relation.ReflTransGen (MirageFalsificationStep P_star) .init s) :
+    s.falsified ⊆ (Finset.univ \ P_star) ×ˢ Finset.univ ∧
+    s.detours = s.falsified.card ∧
+    s.detours ≤ (Finset.univ \ P_star).card * Fintype.card Q := by
+  have hinv : s.falsified ⊆ (Finset.univ \ P_star) ×ˢ Finset.univ ∧
+      s.detours = s.falsified.card := by
+    induction h with
+    | refl => exact ⟨Finset.empty_subset _, rfl⟩
+    | tail _ hstep ih =>
+      have hs := mirage_falsification_step_invariant hstep
+      exact ⟨hs.2.2.1 ih.1, hs.2.2.2 ih.2⟩
+  refine ⟨hinv.1, hinv.2, ?_⟩
+  calc s.detours
+    _ = s.falsified.card := hinv.2
+    _ ≤ ((Finset.univ \ P_star) ×ˢ (Finset.univ : Finset Q)).card := Finset.card_le_card hinv.1
+    _ = (Finset.univ \ P_star).card * Fintype.card Q := by
+        rw [Finset.card_product, Finset.card_univ]
+
+/-- **Theorem 16b (`mirage_falsification_eventual_valid_goal`)**:
+Along any infinite valid trace `f : ℕ → MirageFalsificationState P Q` starting from `.init`:
+1. Every state incurs at most `|P \ P_star| · |Q|` terminal mirage detours.
+2. Both `detours` and `falsified` stabilize permanently at some finite time `N`
+   (zero infinite mirage-detour loops).
+3. Whenever `P_star.Nonempty`, at every time step `n` there exists a sufficient predicate
+   `p ∈ P_star` that remains strictly unfalsified across all latch states `q : Q`. -/
+theorem mirage_falsification_eventual_valid_goal {P Q : Type*}
+    [Fintype P] [DecidableEq P] [Fintype Q] [DecidableEq Q]
+    (P_star : Finset P)
+    (f : ℕ → MirageFalsificationState P Q)
+    (h0 : f 0 = .init)
+    (hstep : ∀ n, MirageFalsificationStep P_star (f n) (f (n + 1))) :
+    (∀ n, (f n).detours ≤ (Finset.univ \ P_star).card * Fintype.card Q) ∧
+    (∃ N, ∀ n ≥ N, (f n).detours = (f N).detours ∧ (f n).falsified = (f N).falsified) ∧
+    (P_star.Nonempty → ∀ n, ∃ p ∈ P_star, ∀ q : Q, (p, q) ∉ (f n).falsified) := by
+  have hreach : ∀ n, Relation.ReflTransGen (MirageFalsificationStep P_star) .init (f n) := fun n => by
+    induction n with
+    | zero => rw [h0]
+    | succ k ih => exact ih.tail (hstep k)
+  have hsub : ∀ n, (f n).falsified ⊆ (Finset.univ \ P_star) ×ˢ Finset.univ :=
+    fun n => (mirage_falsification_bounded_detours P_star (hreach n)).1
+  have hcard : ∀ n, (f n).detours = (f n).falsified.card :=
+    fun n => (mirage_falsification_bounded_detours P_star (hreach n)).2.1
+  have hbound : ∀ n, (f n).detours ≤ (Finset.univ \ P_star).card * Fintype.card Q :=
+    fun n => (mirage_falsification_bounded_detours P_star (hreach n)).2.2
+  have hmono_det : ∀ n, (f n).detours ≤ (f (n + 1)).detours :=
+    fun n => (mirage_falsification_step_invariant (hstep n)).2.1
+  have hmono_fal : Monotone (fun n => (f n).falsified) :=
+    monotone_nat_of_le_succ fun n => (mirage_falsification_step_invariant (hstep n)).1
+  obtain ⟨N, hN⟩ := nat_mono_bounded_eventually_const
+    ((Finset.univ \ P_star).card * Fintype.card Q) (fun n => (f n).detours) hmono_det hbound
+  refine ⟨hbound, ⟨N, fun n hn => ?_⟩, ?_⟩
+  · have hdet : (f n).detours = (f N).detours := hN n hn
+    have hfal : (f n).falsified = (f N).falsified :=
+      (Finset.eq_of_subset_of_card_le (hmono_fal hn)
+        (le_of_eq (by rw [← hcard n, ← hcard N, hdet]))).symm
+    exact ⟨hdet, hfal⟩
+  · rintro ⟨p, hp⟩ n
+    refine ⟨p, hp, fun q hmem => ?_⟩
+    exact (Finset.mem_sdiff.mp (Finset.mem_product.mp (hsub n hmem)).1).2 hp
 
 end Ultrametric.Analysis.OcclusionTriad

@@ -859,7 +859,7 @@ def test_executable_goal_dsl_parse_verify_compile_and_cli_flags():
         verify_goal_predicate,
     )
 
-    assert len(GOAL_DSL_KINDS) == 6
+    assert len(GOAL_DSL_KINDS) == 8
     for pred in (
         "@goal_clear",
         "@goal_contact",
@@ -867,11 +867,13 @@ def test_executable_goal_dsl_parse_verify_compile_and_cli_flags():
         "@goal_merge",
         "@goal_align_bbox",
         "@goal_sequence",
+        "@goal_match_pattern",
+        "@goal_uniform_color",
     ):
         assert pred in GOAL_DSL_SYSTEM_PROMPT
 
-    # 1. Parse all 6 schemas cleanly
-    all_six_text = " ".join(
+    # 1. Parse all 8 schemas cleanly
+    all_eight_text = " ".join(
         [
             "@goal_clear(color=3)",
             "@goal_contact(color_a=2, color_b=5)",
@@ -879,9 +881,11 @@ def test_executable_goal_dsl_parse_verify_compile_and_cli_flags():
             "@goal_merge(color=7)",
             "@goal_align_bbox(color_a=2, color_b=5)",
             "@goal_sequence(first_color=8, then_color=9)",
+            "@goal_match_pattern(color_a=4, color_b=6)",
+            "@goal_uniform_color(color=3)",
         ]
     )
-    parsed = parse_dsl_hypotheses(all_six_text)
+    parsed = parse_dsl_hypotheses(all_eight_text)
     assert [r.kind for r in parsed] == list(GOAL_DSL_KINDS)
 
     # 2. Construct synthetic 64x64 grids verifying monotone distance -> 0.0 at goal for every predicate
@@ -951,8 +955,8 @@ def test_executable_goal_dsl_parse_verify_compile_and_cli_flags():
     assert eval_goal_predicate_distance(by_kind["goal_sequence"], f_mid) == 4.0
     assert eval_goal_predicate_distance(by_kind["goal_sequence"], f_win) == 0.0
 
-    # 3. Verification accepts all 6 true predicates (both direct & via verify_hypothesis_retrodiction dispatch!)
-    for r in parsed:
+    # 3. Verification accepts all 6 core v0.5 predicates (both direct & via verify_hypothesis_retrodiction dispatch!)
+    for r in parsed[:6]:
         ok, acc, sup = verify_goal_predicate(r, obs_trs, prior_wins)
         assert ok is True and acc == 1.0 and sup >= 2
         ok2, acc2, _ = verify_hypothesis_retrodiction(r, obs_trs, strict_retrodiction=True)

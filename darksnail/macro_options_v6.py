@@ -26,7 +26,7 @@ from dataclasses import dataclass
 import heapq
 import math
 import time
-from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Set, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Set, Tuple, Union
 
 import numpy as np
 
@@ -297,10 +297,14 @@ class CausalSubgoalStack:
         is_pure_click: bool = False,
         step_idx: int = 0,
         state_hash: Optional[str] = None,
+        mirage_triggered: bool = False,
+        falsified_target_colors: Optional[Set[int]] = None,
     ) -> Optional[CausalSubgoal]:
         """
         Queries `jepa_sidecar.query_upstream_causal_slots(...)` on a terminal-goal plateau
         and pushes the highest-leverage eligible upstream switch slot onto the stack.
+        When `mirage_triggered=True`, explicitly avoids re-targeting any color in
+        `falsified_target_colors` so synthesis seeks missing upstream prerequisites.
         """
         if jepa_sidecar is None or len(self.stack) >= self.max_depth:
             return None
@@ -318,29 +322,60 @@ class CausalSubgoalStack:
         tgt_tuple = tuple(sorted({int(c) for c in target_colors}))
         ego_list = list(ego_colors) if ego_colors is not None else None
         wall_list = list(wall_colors) if wall_colors is not None else None
-        try:
-            cands: List[Tuple[float, SlotInfo]] = jepa_sidecar.query_upstream_causal_slots(
-                frame_nope,
-                tgt_tuple,
-                ego_colors=ego_list,
-                exclude_slots=exclude,
-                wall_colors=wall_list,
-                state_hash=state_hash,
-                top_k=3,
-            )
-        except TypeError:
-            cands = jepa_sidecar.query_upstream_causal_slots(
-                frame_nope,
-                tgt_tuple,
-                ego_colors=ego_list,
-                exclude_slots=exclude,
-                state_hash=state_hash,
-                top_k=3,
-            )
-        if not cands:
-            return None
+        falsified_cols: Set[int] = (
+            {int(c) for c in falsified_target_colors}
+            if falsified_target_colors is not None
+            else set()
+        )
+        query_top_k = 6 if mirage_triggered else 3
 
-        lev_score, sinfo = cands[0]
+        def _query_upstream(q_targets: Tuple[int, ...]) -> List[Tuple[float, SlotInfo]]:
+            try:
+                return list(
+                    jepa_sidecar.query_upstream_causal_slots(
+                        frame_nope,
+                        q_targets,
+                        ego_colors=ego_list,
+                        exclude_slots=exclude,
+                        wall_colors=wall_list,
+                        state_hash=state_hash,
+                        top_k=query_top_k,
+                    )
+                )
+            except TypeError:
+                return list(
+                    jepa_sidecar.query_upstream_causal_slots(
+                        frame_nope,
+                        q_targets,
+                        ego_colors=ego_list,
+                        exclude_slots=exclude,
+                        state_hash=state_hash,
+                        top_k=query_top_k,
+                    )
+                )
+
+        cands: List[Tuple[float, SlotInfo]] = _query_upstream(tgt_tuple)
+        if mirage_triggered and falsified_cols:
+            non_falsified = [
+                item for item in cands if int(item[1].color) not in falsified_cols
+            ]
+            if not non_falsified:
+                merged_targets = tuple(sorted(set(tgt_tuple) | falsified_cols))
+                if merged_targets != tgt_tuple:
+                    cands_merged = _query_upstream(merged_targets)
+                    non_falsified = [
+                        item for item in cands_merged if int(item[1].color) not in falsified_cols
+                    ]
+            if non_falsified:
+                lev_score, sinfo = non_falsified[0]
+            elif cands:
+                lev_score, sinfo = cands[0]
+            else:
+                return None
+        else:
+            if not cands:
+                return None
+            lev_score, sinfo = cands[0]
         arr = _to_2d_grid(frame_nope)
         sh = state_hash or hash_grid_fast(arr)
         tok = jepa_sidecar._get_cached_tokenization(
@@ -1427,6 +1462,8 @@ class OptionLevelBeamPlanner:
         ] = None,
         allow_jepa_only_fallback: bool = True,
         max_expansions: Optional[int] = None,
+        falsified_mirage_states: Optional[Set[str]] = None,
+        latch_id: Union[str, int] = "latch_default",
     ) -> Optional[Tuple[List[ActionKey], Dict[str, Any]]]:
         """
         Runs an option-level beam search bounded by a deterministic node expansion cap
@@ -1442,6 +1479,13 @@ class OptionLevelBeamPlanner:
         # Keep a 500ms emergency watchdog ceiling; normal cutoff is strictly deterministic via max_expansions
         watchdog_deadline = t_start + max(0.500, float(self.time_budget_ms) / 1000.0)
         start_grid = _to_2d_grid(start_frame_nope)
+
+        mirage_banned: Set[str] = set()
+        if falsified_mirage_states:
+            mirage_banned.update(str(s) for s in falsified_mirage_states)
+        dist_mirages = getattr(self.distiller, "falsified_mirage_states", None)
+        if dist_mirages:
+            mirage_banned.update(str(s) for s in dist_mirages)
 
         eff_vlm_scale = vlm_init_scale
         if eff_vlm_scale is None and vlm_goal_heuristic is not None and subgoal_heuristic is None:
@@ -1461,13 +1505,23 @@ class OptionLevelBeamPlanner:
                 except (ValueError, TypeError, RuntimeError):
                     return None
                 return None
-            return self._base_planner.evaluate_fused_heuristic(
-                frame,
-                state_hash=sh,
-                vlm_goal_heuristic=vlm_goal_heuristic,
-                vlm_init_scale=eff_vlm_scale,
-                observe=False,
-            )
+            try:
+                return self._base_planner.evaluate_fused_heuristic(
+                    frame,
+                    state_hash=sh,
+                    vlm_goal_heuristic=vlm_goal_heuristic,
+                    vlm_init_scale=eff_vlm_scale,
+                    latch_id=latch_id,
+                    observe=False,
+                )
+            except TypeError:
+                return self._base_planner.evaluate_fused_heuristic(
+                    frame,
+                    state_hash=sh,
+                    vlm_goal_heuristic=vlm_goal_heuristic,
+                    vlm_init_scale=eff_vlm_scale,
+                    observe=False,
+                )
 
         base_h = _eval_active_h(start_grid, start_hash)
         if base_h is None or not avail:
@@ -1777,11 +1831,15 @@ class OptionLevelBeamPlanner:
                         opt_step_hashes = [cur_sh] + [None] * (len(opt.actions) - 1)
                     new_step_hashes = seq_hashes + opt_step_hashes
                     eff_h = float(nh) + 0.05 * tabu_p + 0.0005 * float(len(new_seq))
+                    is_mirage_terminal = bool(mirage_banned and str(end_h) in mirage_banned)
 
-                    if nh < best_h - 1e-4 or (
-                        abs(nh - best_h) <= 1e-4
-                        and best_seq is not None
-                        and len(new_seq) < len(best_seq)
+                    if not is_mirage_terminal and (
+                        nh < best_h - 1e-4
+                        or (
+                            abs(nh - best_h) <= 1e-4
+                            and best_seq is not None
+                            and len(new_seq) < len(best_seq)
+                        )
                     ):
                         best_h = float(nh)
                         best_seq = new_seq
@@ -1790,12 +1848,16 @@ class OptionLevelBeamPlanner:
                         best_end_hash = end_h
                         best_step_hashes = new_step_hashes
 
-                    if not _is_explored_endpoint(end_h, new_kinds) and (
-                        nh < best_uv_h - 1e-4
-                        or (
-                            abs(nh - best_uv_h) <= 1e-4
-                            and best_uv_seq is not None
-                            and len(new_seq) < len(best_uv_seq)
+                    if (
+                        not is_mirage_terminal
+                        and not _is_explored_endpoint(end_h, new_kinds)
+                        and (
+                            nh < best_uv_h - 1e-4
+                            or (
+                                abs(nh - best_uv_h) <= 1e-4
+                                and best_uv_seq is not None
+                                and len(new_seq) < len(best_uv_seq)
+                            )
                         )
                     ):
                         best_uv_h = float(nh)

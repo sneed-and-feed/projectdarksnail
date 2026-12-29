@@ -343,8 +343,9 @@ def _instantiate_darksnail_agent(
     enable_v05_stall_solver: bool = False,
     enable_vlm_goal_dsl: bool = False,
     enable_v06_macro_causal: bool = False,
+    enable_v07_falsification_click: bool = False,
 ) -> Any:
-    """Instantiates `DarkSnailArc3Agent`, forwarding optional JEPA/System-2/v0.5/v0.6 kwargs safely."""
+    """Instantiates `DarkSnailArc3Agent`, forwarding optional JEPA/System-2/v0.5/v0.6/v0.7 kwargs safely."""
     desired_kwargs: Dict[str, Any] = {
         "max_actions": max_actions,
         "seed": seed,
@@ -355,6 +356,7 @@ def _instantiate_darksnail_agent(
         "enable_v05_stall_solver": bool(enable_v05_stall_solver),
         "enable_vlm_goal_dsl": bool(enable_vlm_goal_dsl),
         "enable_v06_macro_causal": bool(enable_v06_macro_causal),
+        "enable_v07_falsification_click": bool(enable_v07_falsification_click),
     }
     try:
         sig = inspect.signature(DarkSnailArc3Agent.__init__)
@@ -377,6 +379,7 @@ def _instantiate_darksnail_agent(
         "enable_v05_stall_solver",
         "enable_vlm_goal_dsl",
         "enable_v06_macro_causal",
+        "enable_v07_falsification_click",
     ):
         if attr_name not in filtered and not hasattr(agent, attr_name):
             setattr(agent, attr_name, desired_kwargs[attr_name])
@@ -492,6 +495,19 @@ def _extract_per_game_telemetry(agent: Any, res: Dict[str, Any]) -> None:
     else:
         res["v06_diagnostics"] = _json_safe(res["v06_diagnostics"])
 
+    if "v07_diagnostics" not in res or res["v07_diagnostics"] is None:
+        raw_v07: Any = None
+        if hasattr(agent, "get_v07_diagnostics") and callable(agent.get_v07_diagnostics):
+            try:
+                raw_v07 = agent.get_v07_diagnostics()
+            except Exception:
+                raw_v07 = None
+        if raw_v07 is None and isinstance(res.get("v05_diagnostics"), dict):
+            raw_v07 = res["v05_diagnostics"].get("v07_diagnostics")
+        res["v07_diagnostics"] = _json_safe(raw_v07) if isinstance(raw_v07, dict) else {}
+    else:
+        res["v07_diagnostics"] = _json_safe(res["v07_diagnostics"])
+
 
 def _aggregate_v06_diagnostics(per_game: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
     """Aggregates per-game `v06_diagnostics` into a condition-level summary dict."""
@@ -531,6 +547,58 @@ def _aggregate_v06_diagnostics(per_game: Sequence[Dict[str, Any]]) -> Dict[str, 
         "carried_goals_revalidated": carried_reval,
         "jepa_rollout_fallbacks_used": jepa_fallbacks,
         "adaptive_saturation_triggers": adaptive_triggers,
+    }
+
+
+def _aggregate_v07_diagnostics(per_game: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
+    """Aggregates per-game `v07_diagnostics` into a condition-level summary dict."""
+    any_enabled = False
+    mirage_strikes = 0
+    mirage_subgoals = 0
+    click_laws_induced = 0
+    click_law_kinds: Dict[str, int] = {}
+    click_law_predictions_used = 0
+    observed_click_transitions = 0
+    flat_h_stall_triggers = 0
+    flat_h_reset_safety_disarms = 0
+    pure_click_vlm_wakes = 0
+    mirage_vlm_requeries = 0
+    for g in per_game:
+        d = g.get("v07_diagnostics")
+        if not isinstance(d, dict) or not d:
+            continue
+        any_enabled = True
+        mirage_strikes += int(d.get("mirage_strikes_recorded", 0))
+        mirage_subgoals += int(d.get("mirage_triggered_subgoals", 0))
+        click_laws_induced += int(d.get("click_laws_induced", 0))
+        kinds_raw = d.get("click_law_kinds")
+        if isinstance(kinds_raw, (list, tuple, set)):
+            for k in kinds_raw:
+                ks = str(k)
+                click_law_kinds[ks] = click_law_kinds.get(ks, 0) + 1
+        elif isinstance(kinds_raw, dict):
+            for k, v in kinds_raw.items():
+                ks = str(k)
+                click_law_kinds[ks] = click_law_kinds.get(ks, 0) + int(v)
+        click_law_predictions_used += int(d.get("click_law_predictions_used", 0))
+        observed_click_transitions += int(d.get("observed_click_transitions", 0))
+        flat_h_stall_triggers += int(d.get("flat_h_stall_triggers", 0))
+        flat_h_reset_safety_disarms += int(d.get("flat_h_reset_safety_disarms", 0))
+        pure_click_vlm_wakes += int(d.get("pure_click_vlm_wakes", 0))
+        mirage_vlm_requeries += int(d.get("mirage_vlm_requeries", 0))
+    if not any_enabled:
+        return {}
+    return {
+        "mirage_strikes_recorded": mirage_strikes,
+        "mirage_triggered_subgoals": mirage_subgoals,
+        "click_laws_induced": click_laws_induced,
+        "click_law_kinds": dict(sorted(click_law_kinds.items())),
+        "click_law_predictions_used": click_law_predictions_used,
+        "observed_click_transitions": observed_click_transitions,
+        "flat_h_stall_triggers": flat_h_stall_triggers,
+        "flat_h_reset_safety_disarms": flat_h_reset_safety_disarms,
+        "pure_click_vlm_wakes": pure_click_vlm_wakes,
+        "mirage_vlm_requeries": mirage_vlm_requeries,
     }
 
 
@@ -697,6 +765,7 @@ def evaluate_condition(
     enable_v05_stall_solver: bool = False,
     enable_vlm_goal_dsl: bool = False,
     enable_v06_macro_causal: bool = False,
+    enable_v07_falsification_click: bool = False,
 ) -> Dict[str, Any]:
     _require_arc_runtime()
     arc = Arcade(operation_mode=OperationMode.OFFLINE, environments_dir=str(env_dir))
@@ -715,6 +784,7 @@ def evaluate_condition(
             res.setdefault("jepa_diagnostics", {})
             res.setdefault("v05_diagnostics", {})
             res.setdefault("v06_diagnostics", {})
+            res.setdefault("v07_diagnostics", {})
         elif condition_name == "unshielded_greedy":
             res = run_unshielded_greedy_episode(env, max_actions=max_actions, seed=seed + idx)
             res.setdefault("verified_dsl_rules_count", 0)
@@ -723,6 +793,7 @@ def evaluate_condition(
             res.setdefault("jepa_diagnostics", {})
             res.setdefault("v05_diagnostics", {})
             res.setdefault("v06_diagnostics", {})
+            res.setdefault("v07_diagnostics", {})
         elif condition_name == "darksnail_v2_arc3":
             agent = _instantiate_darksnail_agent(
                 max_actions=max_actions,
@@ -734,6 +805,7 @@ def evaluate_condition(
                 enable_v05_stall_solver=enable_v05_stall_solver,
                 enable_vlm_goal_dsl=enable_vlm_goal_dsl,
                 enable_v06_macro_causal=enable_v06_macro_causal,
+                enable_v07_falsification_click=enable_v07_falsification_click,
             )
             if lh_model is not None and system2_mode != "symbolic_offline":
                 try:
@@ -834,6 +906,7 @@ def evaluate_condition(
         "total_verified_goal_rules": total_verified_goal_rules,
         "total_rejected_dsl_rules": total_rejected_dsl_rules,
         "v06_diagnostics": _aggregate_v06_diagnostics(per_game),
+        "v07_diagnostics": _aggregate_v07_diagnostics(per_game),
         "mean_actions_per_completed_level": round(
             float(total_actions) / float(total_levels_completed), 2
         )
@@ -976,6 +1049,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=False,
         help="Enable DarkSnail v0.6.0 Option-Level Macro Beam Planner, CausalSubgoalStack, Adaptive Saturation, and Role-Goal Carryover.",
     )
+    parser.add_argument(
+        "--enable-v07-falsification-click",
+        action="store_true",
+        default=False,
+        help="Enable DarkSnail v0.7.0 Empirical Goal Falsification, ComponentClickDreamer, Safe Flat-H Stall Wake, and 8-Schema Predicates.",
+    )
     return parser
 
 
@@ -1055,6 +1134,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
             enable_v05_stall_solver=bool(args.enable_v05_stall_solver) if cond == "darksnail_v2_arc3" else False,
             enable_vlm_goal_dsl=bool(args.enable_vlm_goal_dsl) if cond == "darksnail_v2_arc3" else False,
             enable_v06_macro_causal=bool(args.enable_v06_macro_causal) if cond == "darksnail_v2_arc3" else False,
+            enable_v07_falsification_click=bool(args.enable_v07_falsification_click) if cond == "darksnail_v2_arc3" else False,
         )
         if cond in existing_summary.get("conditions", {}) and len(game_ids) < len(all_game_ids):
             prev_games = {g["game_id"].split("-")[0]: g for g in existing_summary["conditions"][cond].get("per_game", [])}
@@ -1080,6 +1160,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
                 int(g.get("rejected_dsl_rules_count", 0)) for g in merged_per_game
             )
             cond_res["v06_diagnostics"] = _aggregate_v06_diagnostics(merged_per_game)
+            cond_res["v07_diagnostics"] = _aggregate_v07_diagnostics(merged_per_game)
             cond_res["mean_actions_per_completed_level"] = (
                 round(float(cond_res["total_actions_taken"]) / float(cond_res["total_levels_completed"]), 2)
                 if cond_res["total_levels_completed"] > 0
@@ -1131,6 +1212,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         "enable_v05_stall_solver": bool(args.enable_v05_stall_solver),
         "enable_vlm_goal_dsl": bool(args.enable_vlm_goal_dsl),
         "enable_v06_macro_causal": bool(args.enable_v06_macro_causal),
+        "enable_v07_falsification_click": bool(args.enable_v07_falsification_click),
         "conditions": results_by_cond,
         "paired_statistics": paired_stats,
     }

@@ -174,6 +174,8 @@ def test_option4_parse_and_eval_all_six_goal_predicates():
         "@goal_merge(color=7)\n"
         "@goal_align_bbox(color_a=2, color_b=8)\n"
         "@goal_sequence(first_color=4, then_color=9)\n"
+        "@goal_match_pattern(color_a=3, color_b=6)\n"
+        "@goal_uniform_color(color=4)\n"
     )
     rules = parse_dsl_hypotheses(dsl_text)
     parsed_kinds = [r.kind for r in rules]

@@ -47,6 +47,7 @@ from .arc3_system2 import (
 )
 from .goal_distiller_v5 import (
     CrossLevelRelationalGoalDistiller,
+    enrich_prior_win_summary_v07,
     extract_color_roles,
     extract_relational_grid_summary,
     format_topological_hud,
@@ -2545,14 +2546,17 @@ def _goal_ep_match_color_count(
     a_act = int(rng.integers(1, 5))
 
     base = np.full((GRID_HEIGHT, GRID_WIDTH), bg, dtype=np.int32)
-    ref_y = int(rng.integers(6, 16))
-    ref_x0 = int(rng.integers(6, 26))
-    for k in range(4):
-        _draw_rect(base, ref_y, ref_x0 + k * 6, 3, 3, c_ref)
+    ref_y = int(rng.integers(6, 15))
+    ref_x0 = int(rng.integers(6, 40))
+    # Draw c_ref as a 2x2 grid of 3x3 blocks (36 px, bbox 9x9) so its shape is strictly NOT
+    # D4-equivalent to c_paint's horizontal 4x(3x3) strip (36 px, bbox 3x21).
+    for ry_k in range(2):
+        for rx_k in range(2):
+            _draw_rect(base, ref_y + ry_k * 6, ref_x0 + rx_k * 6, 3, 3, c_ref)
     dec_y, dec_x = int(rng.integers(48, 56)), int(rng.integers(44, 56))
     _draw_rect(base, dec_y, dec_x, 3, 3, c_decoy)
 
-    act_y = int(rng.integers(26, 38))
+    act_y = int(rng.integers(28, 38))
     act_x0 = int(rng.integers(6, 26))
     slots = [(act_y, act_x0 + k * 6, 3, 3) for k in range(4)]
 
@@ -2592,6 +2596,7 @@ def _goal_ep_match_color_count(
     hard_negatives = [
         f"@goal_match_color_count(color_a={c_paint}, color_b={c_decoy})",
         f"@goal_match_color_count(color_a={c_ref}, color_b={c_decoy})",
+        f"@goal_match_pattern(color_a={c_paint}, color_b={c_ref})",
         f"@goal_clear(color={c_paint})",
     ]
     return frames, transitions, cands, positives, hard_negatives, (), step_actions[-1]
@@ -2837,6 +2842,310 @@ def _goal_ep_sequence(
     return frames, transitions, cands, positives, hard_negatives, (), step_actions[-1]
 
 
+_ASYM_POLYOMINO_TEMPLATES: Tuple[Tuple[Tuple[int, int], ...], ...] = (
+    ((0, 1), (0, 2), (1, 0), (1, 1), (2, 1)),                                    # 5-px F
+    ((0, 0), (1, 0), (2, 0), (3, 0), (3, 1)),                                    # 5-px L
+    ((0, 0), (0, 1), (1, 1), (2, 1), (2, 2)),                                    # 5-px Z
+    ((0, 0), (0, 1), (0, 2), (1, 1), (2, 1), (2, 2)),                            # 6-px T-hook
+    ((0, 0), (1, 0), (2, 0), (2, 1), (2, 2), (3, 2)),                            # 6-px stepped L
+    ((0, 0), (0, 1), (1, 0), (2, 0), (3, 0), (3, 1), (3, 2)),                    # 7-px L-claw
+    ((0, 0), (0, 1), (0, 2), (1, 1), (2, 1), (2, 2), (2, 3)),                    # 7-px Z-hook
+    ((0, 0), (0, 1), (0, 2), (0, 3), (1, 1), (2, 1), (2, 2), (3, 2)),            # 8-px T-branch
+    ((0, 0), (0, 1), (0, 2), (1, 0), (2, 0), (2, 1), (2, 2), (3, 2), (3, 3)),    # 9-px S-hook
+)
+
+
+def _is_4_connected_cells(cells: Set[Tuple[int, int]]) -> bool:
+    if not cells:
+        return False
+    start = next(iter(cells))
+    visited = {start}
+    stack = [start]
+    while stack:
+        cy, cx = stack.pop()
+        for dy, dx in ((-1, 0), (1, 0), (0, -1), (0, 1)):
+            nb = (cy + dy, cx + dx)
+            if nb in cells and nb not in visited:
+                visited.add(nb)
+                stack.append(nb)
+    return len(visited) == len(cells)
+
+
+def _cells_to_tight_mask(cells: Iterable[Tuple[int, int]]) -> np.ndarray:
+    pts = list(cells)
+    ys = [p[0] for p in pts]
+    xs = [p[1] for p in pts]
+    y0, y1 = min(ys), max(ys)
+    x0, x1 = min(xs), max(xs)
+    mask = np.zeros((y1 - y0 + 1, x1 - x0 + 1), dtype=bool)
+    for py, px in pts:
+        mask[py - y0, px - x0] = True
+    return mask
+
+
+def _d4_mask_mismatch_distance(ref_mask: np.ndarray, work_mask: np.ndarray) -> float:
+    ha, wa = ref_mask.shape
+    flipped = np.fliplr(work_mask)
+    best = float("inf")
+    for k in range(4):
+        for t_mb in (np.rot90(work_mask, k), np.rot90(flipped, k)):
+            hb, wb = t_mb.shape
+            mh = max(ha, hb)
+            mw = max(wa, wb)
+            pa = np.zeros((mh, mw), dtype=bool)
+            pb = np.zeros((mh, mw), dtype=bool)
+            pa[:ha, :wa] = ref_mask
+            pb[:hb, :wb] = t_mb
+            inter = int(np.count_nonzero(pa & pb))
+            union = int(np.count_nonzero(pa | pb))
+            if inter == union:
+                return 0.0
+            d_val = (1.0 - float(inter) / float(max(1, union))) * float(max(1, union))
+            if d_val < best:
+                best = d_val
+    return float(best)
+
+
+def _goal_ep_match_pattern(
+    rng: np.random.Generator,
+) -> Tuple[List[np.ndarray], List[ObservedTransition], List[Tuple[float, Any]], List[str], List[str], Tuple[int, ...], Any]:
+    colors = [int(c) for c in rng.choice(NUM_COLORS, size=5, replace=False)]
+    bg, c_ref, c_work, c_decoy1, c_decoy2 = colors[0], colors[1], colors[2], colors[3], colors[4]
+    use_click = bool(rng.integers(0, 2) == 0)
+    a_act = int(rng.integers(1, 5))
+
+    template = _ASYM_POLYOMINO_TEMPLATES[int(rng.integers(0, len(_ASYM_POLYOMINO_TEMPLATES)))]
+    ref_mask = _cells_to_tight_mask(template)
+
+    # Apply random D4 dihedral transform for the workspace target pattern
+    d4_k = int(rng.integers(0, 4))
+    d4_flip = bool(rng.integers(0, 2) == 0)
+    target_work_mask = np.rot90(np.fliplr(ref_mask) if d4_flip else ref_mask, d4_k)
+    tw_h, tw_w = target_work_mask.shape
+
+    # Embed target_work_mask inside an 8x8 local workspace box at offset (2, 2)
+    box_size = 8
+    off_y = (box_size - tw_h) // 2
+    off_x = (box_size - tw_w) // 2
+    target_cells: Set[Tuple[int, int]] = {
+        (int(y) + off_y, int(x) + off_x)
+        for y, x in zip(*np.nonzero(target_work_mask))
+    }
+
+    # Construct 3 single-pixel connected rearrangements backwards from target_cells
+    # preserving exact pixel count and single 4-connected component (b0 == 1) on every frame.
+    rev_states: List[Set[Tuple[int, int]]] = [set(target_cells)]
+    rev_clicks: List[Tuple[int, int]] = []
+    seen_frozen: Set[frozenset] = {frozenset(target_cells)}
+    cur_cells = set(target_cells)
+    cur_dist = 0.0
+
+    for _step in range(3):
+        cand_strict: List[Tuple[float, Tuple[int, int], Tuple[int, int], Set[Tuple[int, int]]]] = []
+        cand_fallback: List[Tuple[float, Tuple[int, int], Tuple[int, int], Set[Tuple[int, int]]]] = []
+        cur_list = sorted(cur_cells)
+        for rem in cur_list:
+            reduced = cur_cells - {rem}
+            if not _is_4_connected_cells(reduced):
+                continue
+            adj_empty: Set[Tuple[int, int]] = set()
+            for cy, cx in reduced:
+                for dy, dx in ((-1, 0), (1, 0), (0, -1), (0, 1)):
+                    ny, nx = cy + dy, cx + dx
+                    if 0 <= ny < box_size and 0 <= nx < box_size and (ny, nx) not in cur_cells:
+                        adj_empty.add((ny, nx))
+            for add in sorted(adj_empty):
+                nxt = reduced | {add}
+                f_nxt = frozenset(nxt)
+                if f_nxt in seen_frozen:
+                    continue
+                d_nxt = _d4_mask_mismatch_distance(ref_mask, _cells_to_tight_mask(nxt))
+                if d_nxt > cur_dist + 1e-6:
+                    cand_strict.append((d_nxt, rem, add, nxt))
+                elif d_nxt > 1e-6:
+                    cand_fallback.append((d_nxt, rem, add, nxt))
+        pool = cand_strict if cand_strict else cand_fallback
+        pick_idx = int(rng.integers(0, len(pool)))
+        d_pick, rem_pick, _add_pick, nxt_pick = pool[pick_idx]
+        cur_cells = nxt_pick
+        cur_dist = d_pick
+        seen_frozen.add(frozenset(cur_cells))
+        rev_states.append(set(cur_cells))
+        # Forward transition moves _add_pick -> rem_pick, so clicking rem_pick toggles target cell ON
+        rev_clicks.append(rem_pick)
+
+    fwd_states = list(reversed(rev_states))
+    fwd_clicks = list(reversed(rev_clicks))
+
+    # Place 4 disjoint quadrants: c_ref (5-9 px), c_work (5-9 px), c_decoy1 (16 px), c_decoy2 (20 px)
+    quad_origins = [
+        (int(rng.integers(6, 16)), int(rng.integers(6, 16))),
+        (int(rng.integers(38, 48)), int(rng.integers(38, 48))),
+        (int(rng.integers(6, 16)), int(rng.integers(38, 48))),
+        (int(rng.integers(38, 48)), int(rng.integers(6, 16))),
+    ]
+    q_perm = [int(i) for i in rng.permutation(4)]
+    ry0, rx0 = quad_origins[q_perm[0]]
+    wy0, wx0 = quad_origins[q_perm[1]]
+    d1y, d1x = quad_origins[q_perm[2]]
+    d2y, d2x = quad_origins[q_perm[3]]
+
+    base = np.full((GRID_HEIGHT, GRID_WIDTH), bg, dtype=np.int32)
+    for py, px in zip(*np.nonzero(ref_mask)):
+        base[ry0 + int(py), rx0 + int(px)] = c_ref
+    _draw_rect(base, d1y, d1x, 4, 4, c_decoy1)  # 16 px > 9 px so c_ref stays immobile_target
+    _draw_rect(base, d2y, d2x, 4, 5, c_decoy2)  # 20 px > 16 px
+
+    frames: List[np.ndarray] = []
+    for st_cells in fwd_states:
+        fr = base.copy()
+        for py, px in st_cells:
+            fr[wy0 + py, wx0 + px] = c_work
+        frames.append(fr)
+
+    step_actions: List[Any] = [
+        (6, wx0 + fwd_clicks[t][1], wy0 + fwd_clicks[t][0]) if use_click else a_act
+        for t in range(3)
+    ]
+    transitions = [
+        _make_observed_transition(
+            frames[t],
+            frames[t + 1],
+            step_actions[t],
+            context_tag="match_pattern_edit",
+            outcome_tag="level_up" if t == 2 else "reshaped",
+            level_advanced=(t == 2),
+        )
+        for t in range(3)
+    ]
+    if use_click:
+        cands: List[Tuple[float, Any]] = [
+            (0.60, step_actions[2]),
+            (0.16, (6, rx0 + 1, ry0 + 1)),
+            (0.14, (6, d1x + 1, d1y + 1)),
+            (0.10, a_act),
+        ]
+    else:
+        alt = [a for a in (1, 2, 3, 4) if a != a_act]
+        cands = [(0.60, a_act), (0.16, alt[0]), (0.14, alt[1]), (0.10, alt[2])]
+
+    positives = [f"@goal_match_pattern(color_a={c_ref}, color_b={c_work})"]
+    hard_negatives = [
+        f"@goal_match_color_count(color_a={c_ref}, color_b={c_work})",
+        f"@goal_match_pattern(color_a={c_ref}, color_b={c_decoy1})",
+        f"@goal_match_pattern(color_a={c_work}, color_b={c_decoy1})",
+        f"@goal_clear(color={c_work})",
+        f"@goal_merge(color={c_work})",
+    ]
+    return frames, transitions, cands, positives, hard_negatives, (), step_actions[-1]
+
+
+def _goal_ep_uniform_color(
+    rng: np.random.Generator,
+) -> Tuple[List[np.ndarray], List[ObservedTransition], List[Tuple[float, Any]], List[str], List[str], Tuple[int, ...], Any]:
+    colors = [int(c) for c in rng.choice(NUM_COLORS, size=4, replace=False)]
+    bg, c_wall, c_tgt, c_other = colors[0], colors[1], colors[2], colors[3]
+    use_click = bool(rng.integers(0, 2) == 0)
+    a_act = int(rng.integers(1, 5))
+
+    # 4x3 or 3x4 cluster of 12 mutable 3x3 tiles (1-px bg gap, total 108 px) enclosed by a 1-px
+    # hollow static frame c_wall (19x15 or 15x19 -> 64 px).
+    # Initial counts on frames[0]: c_tgt=27 px (3 tiles, smallest moved -> movable_non_ego/rarest),
+    # c_other=81 px (9 tiles, multi_component), c_wall=64 px (static enclosing frame -> immobile_target).
+    # Notice |count_init(c_tgt) - count(c_wall)| = 37 < 44 = |count_win(c_tgt) - count(c_wall)|!
+    horiz = bool(rng.integers(0, 2) == 0)
+    n_rows, n_cols = (3, 4) if horiz else (4, 3)
+    inner_h = n_rows * 3 + (n_rows - 1)
+    inner_w = n_cols * 3 + (n_cols - 1)
+    frame_h = inner_h + 4
+    frame_w = inner_w + 4
+
+    fy0 = int(rng.integers(6, GRID_HEIGHT - frame_h - 6))
+    fx0 = int(rng.integers(6, GRID_WIDTH - frame_w - 6))
+    fy1 = fy0 + frame_h - 1
+    fx1 = fx0 + frame_w - 1
+
+    base = np.full((GRID_HEIGHT, GRID_WIDTH), bg, dtype=np.int32)
+    base[fy0, fx0 : fx1 + 1] = c_wall
+    base[fy1, fx0 : fx1 + 1] = c_wall
+    base[fy0 : fy1 + 1, fx0] = c_wall
+    base[fy0 : fy1 + 1, fx1] = c_wall
+
+    tile_coords: List[Tuple[int, int]] = []
+    for r in range(n_rows):
+        for c in range(n_cols):
+            tile_coords.append((fy0 + 2 + r * 4, fx0 + 2 + c * 4))
+
+    perm = [int(i) for i in rng.permutation(len(tile_coords))]
+    tgt_idx = perm[:3]     # 3 tiles of c_tgt (27 px)
+    other_idx = perm[3:]   # 9 tiles of c_other (81 px)
+
+    # 4 transitions converting c_other -> c_tgt:
+    #   t=0: 3 tiles -> c_tgt  (6 c_tgt, 6 c_other)
+    #   t=1: 3 tiles -> c_tgt  (9 c_tgt, 3 c_other)
+    #   t=2: 2 tiles -> c_tgt  (frames[-2]: 11 c_tgt, 1 c_other)
+    #   t=3: 1 tile  -> c_tgt  (frames[-1]: uniform 12 c_tgt = 108 px, level_advanced=True)
+    step_batches: List[List[int]] = [
+        other_idx[:3],
+        other_idx[3:6],
+        other_idx[6:8],
+        other_idx[8:],
+    ]
+
+    cur_tile_colors: Dict[int, int] = {}
+    for i in tgt_idx:
+        cur_tile_colors[i] = c_tgt
+    for i in other_idx:
+        cur_tile_colors[i] = c_other
+
+    def _render_tiles(cmap: Mapping[int, int]) -> np.ndarray:
+        fr = base.copy()
+        for ti, (ty, tx) in enumerate(tile_coords):
+            _draw_rect(fr, ty, tx, 3, 3, cmap[ti])
+        return fr
+
+    frames: List[np.ndarray] = [_render_tiles(cur_tile_colors)]
+    step_actions: List[Any] = []
+    for batch in step_batches:
+        rep_ti = batch[0]
+        ry, rx = tile_coords[rep_ti]
+        step_actions.append((6, rx + 1, ry + 1) if use_click else a_act)
+        for ti in batch:
+            cur_tile_colors[ti] = c_tgt
+        frames.append(_render_tiles(cur_tile_colors))
+
+    transitions = [
+        _make_observed_transition(
+            frames[t],
+            frames[t + 1],
+            step_actions[t],
+            context_tag="recolor_uniform",
+            outcome_tag="level_up" if t == 3 else "recolored",
+            level_advanced=(t == 3),
+        )
+        for t in range(4)
+    ]
+    if use_click:
+        cands: List[Tuple[float, Any]] = [
+            (0.60, step_actions[3]),
+            (0.16, (6, fx0, fy0)),
+            (0.14, (6, tile_coords[tgt_idx[0]][1] + 1, tile_coords[tgt_idx[0]][0] + 1)),
+            (0.10, a_act),
+        ]
+    else:
+        alt = [a for a in (1, 2, 3, 4) if a != a_act]
+        cands = [(0.60, a_act), (0.16, alt[0]), (0.14, alt[1]), (0.10, alt[2])]
+
+    positives = [f"@goal_uniform_color(color={c_tgt})"]
+    hard_negatives = [
+        f"@goal_clear(color={c_tgt})",
+        f"@goal_clear(color={c_wall})",
+        f"@goal_uniform_color(color={c_wall})",
+        f"@goal_match_color_count(color_a={c_tgt}, color_b={c_wall})",
+    ]
+    return frames, transitions, cands, positives, hard_negatives, (), step_actions[-1]
+
+
 _GOAL_FAMILY_DISPATCH = {
     "goal_clear": _goal_ep_clear,
     "goal_contact": _goal_ep_contact,
@@ -2844,6 +3153,8 @@ _GOAL_FAMILY_DISPATCH = {
     "goal_merge": _goal_ep_merge,
     "goal_align_bbox": _goal_ep_align_bbox,
     "goal_sequence": _goal_ep_sequence,
+    "goal_match_pattern": _goal_ep_match_pattern,
+    "goal_uniform_color": _goal_ep_uniform_color,
 }
 
 
@@ -2865,8 +3176,11 @@ def _permute_non_bg_palette(
     return [lut[fr] for fr in frames], cmap
 
 
+_enrich_prior_win_summary_v07 = enrich_prior_win_summary_v07
+
+
 def generate_goal_dsl_curriculum(
-    n_episodes: int = 600,
+    n_episodes: int = 640,
     seed: int = 2026,
     split: str = "train",
     *,
@@ -2878,8 +3192,9 @@ def generate_goal_dsl_curriculum(
 ) -> List[SyntheticCurriculumEpisode]:
     """
     Generates `n_episodes` zero-leakage synthetic 64x64 16-color grid-POMDP episodes across all
-    6 DarkSnail v0.5/v0.6 executable `@goal_*` primitives (`goal_clear`, `goal_contact`,
-    `goal_match_color_count`, `goal_merge`, `goal_align_bbox`, `goal_sequence`).
+    8 DarkSnail v0.5/v0.6/v0.7 executable `@goal_*` primitives (`goal_clear`, `goal_contact`,
+    `goal_match_color_count`, `goal_merge`, `goal_align_bbox`, `goal_sequence`,
+    `goal_match_pattern`, `goal_uniform_color`).
 
     - Supports optional `family_weights` (e.g. `{"goal_merge": 2.0, "goal_align_bbox": 2.0}`)
       on `"train"` splits while keeping `"val"` strictly uniform across `selected` families.
@@ -2952,7 +3267,10 @@ def generate_goal_dsl_curriculum(
             l1_frames, l1_cmap = _permute_non_bg_palette([frames[0], frames[-2], frames[-1]], rng)
             l1_ego = tuple(l1_cmap[c] for c in ego_c) if ego_c else None
             l1_moved = {l1_cmap[c] for c in moved_c} if moved_c else None
-            l1_distiller = CrossLevelRelationalGoalDistiller(enable_role_predicates=False)
+            l1_distiller = CrossLevelRelationalGoalDistiller(
+                enable_role_predicates=False,
+                enable_v07_predicates=True,
+            )
             l1_distiller.record_level_win(
                 l1_frames[0],
                 l1_frames[1],
@@ -2980,7 +3298,10 @@ def generate_goal_dsl_curriculum(
         else:
             # Same-palette L1->L2 episode (spatially flipped board, identical palette): single literal target
             l1_frames = [fr[::-1, ::-1].copy() for fr in (frames[0], frames[-2], frames[-1])]
-            l1_distiller = CrossLevelRelationalGoalDistiller(enable_role_predicates=False)
+            l1_distiller = CrossLevelRelationalGoalDistiller(
+                enable_role_predicates=False,
+                enable_v07_predicates=True,
+            )
             l1_distiller.record_level_win(
                 l1_frames[0],
                 l1_frames[1],
