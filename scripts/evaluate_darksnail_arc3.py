@@ -342,8 +342,9 @@ def _instantiate_darksnail_agent(
     enable_vljepa_gate: bool = False,
     enable_v05_stall_solver: bool = False,
     enable_vlm_goal_dsl: bool = False,
+    enable_v06_macro_causal: bool = False,
 ) -> Any:
-    """Instantiates `DarkSnailArc3Agent`, forwarding optional JEPA/System-2/v0.5 kwargs safely."""
+    """Instantiates `DarkSnailArc3Agent`, forwarding optional JEPA/System-2/v0.5/v0.6 kwargs safely."""
     desired_kwargs: Dict[str, Any] = {
         "max_actions": max_actions,
         "seed": seed,
@@ -353,6 +354,7 @@ def _instantiate_darksnail_agent(
         "enable_vljepa_gate": bool(enable_vljepa_gate),
         "enable_v05_stall_solver": bool(enable_v05_stall_solver),
         "enable_vlm_goal_dsl": bool(enable_vlm_goal_dsl),
+        "enable_v06_macro_causal": bool(enable_v06_macro_causal),
     }
     try:
         sig = inspect.signature(DarkSnailArc3Agent.__init__)
@@ -374,6 +376,7 @@ def _instantiate_darksnail_agent(
         "enable_vljepa_gate",
         "enable_v05_stall_solver",
         "enable_vlm_goal_dsl",
+        "enable_v06_macro_causal",
     ):
         if attr_name not in filtered and not hasattr(agent, attr_name):
             setattr(agent, attr_name, desired_kwargs[attr_name])
@@ -475,6 +478,60 @@ def _extract_per_game_telemetry(agent: Any, res: Dict[str, Any]) -> None:
         res["v05_diagnostics"] = _json_safe(raw_v05) if isinstance(raw_v05, dict) else {}
     else:
         res["v05_diagnostics"] = _json_safe(res["v05_diagnostics"])
+
+    if "v06_diagnostics" not in res or res["v06_diagnostics"] is None:
+        raw_v06: Any = None
+        if hasattr(agent, "get_v06_diagnostics") and callable(agent.get_v06_diagnostics):
+            try:
+                raw_v06 = agent.get_v06_diagnostics()
+            except Exception:
+                raw_v06 = None
+        if raw_v06 is None and isinstance(res.get("v05_diagnostics"), dict):
+            raw_v06 = res["v05_diagnostics"].get("v06_diagnostics")
+        res["v06_diagnostics"] = _json_safe(raw_v06) if isinstance(raw_v06, dict) else {}
+    else:
+        res["v06_diagnostics"] = _json_safe(res["v06_diagnostics"])
+
+
+def _aggregate_v06_diagnostics(per_game: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
+    """Aggregates per-game `v06_diagnostics` into a condition-level summary dict."""
+    any_enabled = False
+    macro_plans = 0
+    weighted_prim_len = 0.0
+    subgoals_pushed = 0
+    subgoals_achieved = 0
+    subgoals_expired = 0
+    carried_reval = 0
+    jepa_fallbacks = 0
+    adaptive_triggers = 0
+    for g in per_game:
+        d = g.get("v06_diagnostics")
+        if not isinstance(d, dict) or not d:
+            continue
+        any_enabled = True
+        mp = int(d.get("macro_plans_triggered", 0))
+        macro_plans += mp
+        weighted_prim_len += float(d.get("mean_macro_primitive_len", 0.0)) * float(mp)
+        subgoals_pushed += int(d.get("causal_subgoals_pushed", 0))
+        subgoals_achieved += int(d.get("causal_subgoals_achieved", 0))
+        subgoals_expired += int(d.get("causal_subgoals_expired", 0))
+        carried_reval += int(d.get("carried_goals_revalidated", 0))
+        jepa_fallbacks += int(d.get("jepa_rollout_fallbacks_used", 0))
+        adaptive_triggers += int(d.get("adaptive_saturation_triggers", 0))
+    if not any_enabled:
+        return {}
+    return {
+        "macro_plans_triggered": macro_plans,
+        "mean_macro_primitive_len": (
+            round(weighted_prim_len / float(macro_plans), 3) if macro_plans > 0 else 0.0
+        ),
+        "causal_subgoals_pushed": subgoals_pushed,
+        "causal_subgoals_achieved": subgoals_achieved,
+        "causal_subgoals_expired": subgoals_expired,
+        "carried_goals_revalidated": carried_reval,
+        "jepa_rollout_fallbacks_used": jepa_fallbacks,
+        "adaptive_saturation_triggers": adaptive_triggers,
+    }
 
 
 def apply_stiefel_lora_adapter(lh_model: Any, stiefel_lora_path: str) -> Dict[str, Any]:
@@ -639,6 +696,7 @@ def evaluate_condition(
     enable_vljepa_gate: bool = False,
     enable_v05_stall_solver: bool = False,
     enable_vlm_goal_dsl: bool = False,
+    enable_v06_macro_causal: bool = False,
 ) -> Dict[str, Any]:
     _require_arc_runtime()
     arc = Arcade(operation_mode=OperationMode.OFFLINE, environments_dir=str(env_dir))
@@ -656,6 +714,7 @@ def evaluate_condition(
             res.setdefault("rejected_dsl_rules_count", 0)
             res.setdefault("jepa_diagnostics", {})
             res.setdefault("v05_diagnostics", {})
+            res.setdefault("v06_diagnostics", {})
         elif condition_name == "unshielded_greedy":
             res = run_unshielded_greedy_episode(env, max_actions=max_actions, seed=seed + idx)
             res.setdefault("verified_dsl_rules_count", 0)
@@ -663,6 +722,7 @@ def evaluate_condition(
             res.setdefault("rejected_dsl_rules_count", 0)
             res.setdefault("jepa_diagnostics", {})
             res.setdefault("v05_diagnostics", {})
+            res.setdefault("v06_diagnostics", {})
         elif condition_name == "darksnail_v2_arc3":
             agent = _instantiate_darksnail_agent(
                 max_actions=max_actions,
@@ -673,6 +733,7 @@ def evaluate_condition(
                 enable_vljepa_gate=enable_vljepa_gate,
                 enable_v05_stall_solver=enable_v05_stall_solver,
                 enable_vlm_goal_dsl=enable_vlm_goal_dsl,
+                enable_v06_macro_causal=enable_v06_macro_causal,
             )
             if lh_model is not None and system2_mode != "symbolic_offline":
                 try:
@@ -772,6 +833,7 @@ def evaluate_condition(
         "total_verified_dsl_rules": total_verified_dsl_rules,
         "total_verified_goal_rules": total_verified_goal_rules,
         "total_rejected_dsl_rules": total_rejected_dsl_rules,
+        "v06_diagnostics": _aggregate_v06_diagnostics(per_game),
         "mean_actions_per_completed_level": round(
             float(total_actions) / float(total_levels_completed), 2
         )
@@ -908,6 +970,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=False,
         help="Enable DarkSnail v0.5 Executable @goal_* Predicate DSL compilation on System-2.",
     )
+    parser.add_argument(
+        "--enable-v06-macro-causal",
+        action="store_true",
+        default=False,
+        help="Enable DarkSnail v0.6.0 Option-Level Macro Beam Planner, CausalSubgoalStack, Adaptive Saturation, and Role-Goal Carryover.",
+    )
     return parser
 
 
@@ -986,6 +1054,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
             enable_vljepa_gate=bool(args.enable_vljepa_gate) if cond == "darksnail_v2_arc3" else False,
             enable_v05_stall_solver=bool(args.enable_v05_stall_solver) if cond == "darksnail_v2_arc3" else False,
             enable_vlm_goal_dsl=bool(args.enable_vlm_goal_dsl) if cond == "darksnail_v2_arc3" else False,
+            enable_v06_macro_causal=bool(args.enable_v06_macro_causal) if cond == "darksnail_v2_arc3" else False,
         )
         if cond in existing_summary.get("conditions", {}) and len(game_ids) < len(all_game_ids):
             prev_games = {g["game_id"].split("-")[0]: g for g in existing_summary["conditions"][cond].get("per_game", [])}
@@ -1010,6 +1079,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
             cond_res["total_rejected_dsl_rules"] = sum(
                 int(g.get("rejected_dsl_rules_count", 0)) for g in merged_per_game
             )
+            cond_res["v06_diagnostics"] = _aggregate_v06_diagnostics(merged_per_game)
             cond_res["mean_actions_per_completed_level"] = (
                 round(float(cond_res["total_actions_taken"]) / float(cond_res["total_levels_completed"]), 2)
                 if cond_res["total_levels_completed"] > 0
@@ -1060,6 +1130,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         "enable_vljepa_gate": bool(args.enable_vljepa_gate),
         "enable_v05_stall_solver": bool(args.enable_v05_stall_solver),
         "enable_vlm_goal_dsl": bool(args.enable_vlm_goal_dsl),
+        "enable_v06_macro_causal": bool(args.enable_v06_macro_causal),
         "conditions": results_by_cond,
         "paired_statistics": paired_stats,
     }

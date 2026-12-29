@@ -113,6 +113,20 @@ This module formalizes the core mathematical synthesis of **Project DarkSnail**
     Step-0 homotopy $v + 0 \cdot d_{\mathrm{tan}} = v$ (including exact spherical retraction), and
     exact coordinatewise/vector cancellation of shared additive background confounds under
     cloned-state action forks $(f(s, a_1) + b(s)) - (f(s, a_2) + b(s)) = f(s, a_1) - f(s, a_2)$.
+
+15. **DarkSnail v0.6.0 $S_{16}$ Role-Invariance & TTL-Gated Causal Subgoal Stack Termination
+    (`colorPixels_perm_invariant`, `role_goal_distance_perm_invariant`,
+    `role_goal_distance_2d_perm_invariant`, `extractRole_perm_equivariant`,
+    `extractRole_is_unique_argmin`, `role_extracted_goal_distance_perm_invariant`,
+    `causal_subgoal_stack_bounded_overhead`, `causal_subgoal_no_infinite_guided_loop`)**:
+    Proving exact $S_{16}$ palette-permutation invariance of role-resolved goal distance
+    functionals (`goalClearDist`, `goalMatchCountDist`, L1/Chebyshev `goalContactDist`) under
+    palette bijection $\sigma \in S_{16}$ with role re-binding, exact $S_{16}$-equivariance and
+    strict uniqueness of coordinate-order `(score, firstCoord)` role extraction (`extractRole`,
+    composing end-to-end without pre-bound colors), and proving via the Lyapunov potential
+    $\Phi_T(s) = \mathrm{remPushes}(s) \cdot T + \mathrm{activeTTL}(s)$ that any valid execution
+    trace of a TTL-gated `CausalSubgoalStack` performs at most $K_{\max} \cdot T$ subgoal-guided
+    steps before guaranteed permanent return to the terminal goal heuristic.
 -/
 
 @[expose] public section
@@ -1443,5 +1457,334 @@ theorem fork_difference_cancels_shared_background {S A : Type*} {M : ℕ}
     (fun k : Fin M => (f s a₁ k + b s k) - (f s a₂ k + b s k)) =
       (fun k : Fin M => f s a₁ k - f s a₂ k) :=
   ⟨fun _ => add_sub_add_right_eq_sub .., funext fun _ => add_sub_add_right_eq_sub ..⟩
+
+/-! ### Theorem 15: DarkSnail v0.6.0 Role-Invariance & TTL-Gated Causal Subgoal Termination -/
+
+/-- Active pixel support $\{p \in \iota \mid G(p) = c\}$ of color $c \in \mathrm{Fin}\,16$
+in a finite-indexed 16-color grid $G : \iota \to \mathrm{Fin}\,16$. -/
+def colorPixels {ι : Type*} [Fintype ι] (G : ι → Fin 16) (c : Fin 16) : Finset ι :=
+  Finset.univ.filter fun p => G p = c
+
+/-- Color-clear distance: remaining pixel count of role color $c$ in grid $G$. -/
+def goalClearDist {ι : Type*} [Fintype ι] (G : ι → Fin 16) (c : Fin 16) : ℕ :=
+  (colorPixels G c).card
+
+/-- Pairwise count discrepancy $|N_G(c_1) - N_G(c_2)|$ between role colors $c_1, c_2$. -/
+def goalMatchCountDist {ι : Type*} [Fintype ι] (G : ι → Fin 16) (c₁ c₂ : Fin 16) : ℕ :=
+  Int.natAbs (((colorPixels G c₁).card : ℤ) - (colorPixels G c₂).card)
+
+/-- L1 (Manhattan) distance between two 2D grid coordinates $(y_1, x_1)$ and $(y_2, x_2)$. -/
+def gridL1Dist {H W : ℕ} (p q : Fin H × Fin W) : ℕ :=
+  Int.natAbs ((p.1 : ℤ) - q.1) + Int.natAbs ((p.2 : ℤ) - q.2)
+
+/-- $L_\infty$ (Chebyshev) distance between two 2D grid coordinates $(y_1, x_1)$ and $(y_2, x_2)$. -/
+def gridChebyshevDist {H W : ℕ} (p q : Fin H × Fin W) : ℕ :=
+  max (Int.natAbs ((p.1 : ℤ) - q.1)) (Int.natAbs ((p.2 : ℤ) - q.2))
+
+/-- Pairwise minimum metric contact distance between the active pixel supports of role colors
+$c_1, c_2$ under any pixel metric $d : \iota \to \iota \to \mathbb{N}$ (returning $\top$ when
+either color is absent from the grid). -/
+def goalContactDist {ι : Type*} [Fintype ι] (d : ι → ι → ℕ)
+    (G : ι → Fin 16) (c₁ c₂ : Fin 16) : WithTop ℕ :=
+  (colorPixels G c₁ ×ˢ colorPixels G c₂).inf fun pq => (d pq.1 pq.2 : WithTop ℕ)
+
+/-- Palette permutation $\sigma \in S_{16}$ leaves the pixel support of every rebound color
+$\sigma(c)$ identically unchanged: `colorPixels (σ ∘ G) (σ c) = colorPixels G c`. -/
+theorem colorPixels_perm_invariant {ι : Type*} [Fintype ι]
+    (G : ι → Fin 16) (σ : Equiv.Perm (Fin 16)) (c : Fin 16) :
+    colorPixels (σ ∘ G) (σ c) = colorPixels G c := by
+  simp only [colorPixels, Function.comp_apply, σ.injective.eq_iff]
+
+/-- Any unary or binary goal functional depending on a grid solely through color pixel supports
+is strictly invariant under palette permutations $\sigma \in S_{16}$ with role re-binding. -/
+theorem support_goal_dist_perm_invariant {ι α : Type*} [Fintype ι]
+    (f₁ : Finset ι → α) (f₂ : Finset ι → Finset ι → α)
+    (G : ι → Fin 16) (σ : Equiv.Perm (Fin 16)) (c₁ c₂ : Fin 16) :
+    f₁ (colorPixels (σ ∘ G) (σ c₁)) = f₁ (colorPixels G c₁) ∧
+    f₂ (colorPixels (σ ∘ G) (σ c₁)) (colorPixels (σ ∘ G) (σ c₂)) =
+      f₂ (colorPixels G c₁) (colorPixels G c₂) := by
+  simp only [colorPixels_perm_invariant, and_self]
+
+/-- **Theorem 15a (`role_goal_distance_perm_invariant`)**:
+For any finite grid $G : \iota \to \mathrm{Fin}\,16$, pixel metric $d : \iota \to \iota \to \mathbb{N}$,
+palette permutation $\sigma \in S_{16}$, and role colors $c_1, c_2 \in \mathrm{Fin}\,16$:
+applying $\sigma$ to the grid and re-binding roles via $\sigma$ leaves `goalClearDist`,
+`goalMatchCountDist`, and `goalContactDist` strictly invariant. -/
+theorem role_goal_distance_perm_invariant {ι : Type*} [Fintype ι]
+    (d : ι → ι → ℕ) (G : ι → Fin 16) (σ : Equiv.Perm (Fin 16)) (c₁ c₂ : Fin 16) :
+    goalClearDist (σ ∘ G) (σ c₁) = goalClearDist G c₁ ∧
+    goalMatchCountDist (σ ∘ G) (σ c₁) (σ c₂) = goalMatchCountDist G c₁ c₂ ∧
+    goalContactDist d (σ ∘ G) (σ c₁) (σ c₂) = goalContactDist d G c₁ c₂ := by
+  simp only [goalClearDist, goalMatchCountDist, goalContactDist,
+    colorPixels_perm_invariant, and_self]
+
+/-- Corollary (`role_goal_distance_2d_perm_invariant`):
+2D finite-grid instantiation of Theorem 15a on $G : \mathrm{Fin}\,H \times \mathrm{Fin}\,W \to \mathrm{Fin}\,16$
+for both L1 (`gridL1Dist`) and Chebyshev (`gridChebyshevDist`) contact distances. -/
+theorem role_goal_distance_2d_perm_invariant {H W : ℕ}
+    (G : Fin H × Fin W → Fin 16) (σ : Equiv.Perm (Fin 16)) (c₁ c₂ : Fin 16) :
+    goalClearDist (σ ∘ G) (σ c₁) = goalClearDist G c₁ ∧
+    goalMatchCountDist (σ ∘ G) (σ c₁) (σ c₂) = goalMatchCountDist G c₁ c₂ ∧
+    goalContactDist gridL1Dist (σ ∘ G) (σ c₁) (σ c₂) =
+      goalContactDist gridL1Dist G c₁ c₂ ∧
+    goalContactDist gridChebyshevDist (σ ∘ G) (σ c₁) (σ c₂) =
+      goalContactDist gridChebyshevDist G c₁ c₂ := by
+  simp only [goalClearDist, goalMatchCountDist, goalContactDist,
+    colorPixels_perm_invariant, and_self]
+
+/-- Palette-agnostic lexicographic role key `(score(S), min(S))` for color $c$ with support
+$S = \mathrm{colorPixels}(G, c)$ on a linearly ordered grid $\iota$ (e.g., row-major `(y, x)`),
+returning $\top$ when $c$ is absent or ineligible (`elig S = false`). Setting `score := Finset.card`
+recovers exact `(pixelCount, firstCoord)` tie-breaking without raw color-ID bias. -/
+def roleKey {ι : Type*} [Fintype ι] [LinearOrder ι]
+    (elig : Finset ι → Bool) (score : Finset ι → ℕ)
+    (G : ι → Fin 16) (c : Fin 16) : WithTop (ℕ ×ₗ ι) :=
+  if h : (colorPixels G c).Nonempty ∧ elig (colorPixels G c) = true then
+    ↑(toLex (score (colorPixels G c), (colorPixels G c).min' h.1))
+  else
+    ⊤
+
+/-- Re-binding color $c \mapsto \sigma(c)$ under $\sigma \in S_{16}$ leaves `roleKey` invariant. -/
+theorem roleKey_perm_invariant {ι : Type*} [Fintype ι] [LinearOrder ι]
+    (elig : Finset ι → Bool) (score : Finset ι → ℕ)
+    (G : ι → Fin 16) (σ : Equiv.Perm (Fin 16)) (c : Fin 16) :
+    roleKey elig score (σ ∘ G) (σ c) = roleKey elig score G c := by
+  simp only [roleKey, colorPixels_perm_invariant]
+
+/-- The minimum `(score, firstCoord)` key across all 16 colors is strictly $S_{16}$-invariant. -/
+theorem inf_roleKey_perm_invariant {ι : Type*} [Fintype ι] [LinearOrder ι]
+    (elig : Finset ι → Bool) (score : Finset ι → ℕ)
+    (G : ι → Fin 16) (σ : Equiv.Perm (Fin 16)) :
+    Finset.univ.inf (roleKey elig score (σ ∘ G)) = Finset.univ.inf (roleKey elig score G) := by
+  refine le_antisymm (Finset.le_inf fun c _ => ?_) (Finset.le_inf fun c _ => ?_)
+  · rw [← roleKey_perm_invariant elig score G σ c]
+    exact Finset.inf_le (Finset.mem_univ (σ c))
+  · rw [← σ.apply_symm_apply c, roleKey_perm_invariant]
+    exact Finset.inf_le (Finset.mem_univ (σ.symm c))
+
+/-- Distinct eligible present colors have strictly distinct `(score, firstCoord)` keys because
+disjoint non-empty color supports cannot share their minimum grid coordinate. -/
+theorem roleKey_injective_of_ne_top {ι : Type*} [Fintype ι] [LinearOrder ι]
+    (elig : Finset ι → Bool) (score : Finset ι → ℕ)
+    (G : ι → Fin 16) {c₁ c₂ : Fin 16}
+    (h₁ : roleKey elig score G c₁ ≠ ⊤)
+    (heq : roleKey elig score G c₁ = roleKey elig score G c₂) :
+    c₁ = c₂ := by
+  by_cases hc₁ : (colorPixels G c₁).Nonempty ∧ elig (colorPixels G c₁) = true
+  · by_cases hc₂ : (colorPixels G c₂).Nonempty ∧ elig (colorPixels G c₂) = true
+    · simp only [roleKey, dite_eq_left hc₁, dite_eq_left hc₂] at heq
+      have hp : (colorPixels G c₁).min' hc₁.1 = (colorPixels G c₂).min' hc₂.1 := by
+        simpa using congrArg (fun k => (ofLex k).2) (WithTop.coe_injective heq)
+      have hm₁ := (Finset.mem_filter.mp (Finset.min'_mem (colorPixels G c₁) hc₁.1)).2
+      have hm₂ := (Finset.mem_filter.mp (Finset.min'_mem (colorPixels G c₂) hc₂.1)).2
+      exact hm₁.symm.trans (hp ▸ hm₂)
+    · simp only [roleKey, dite_eq_left hc₁, dite_eq_right hc₂] at heq
+      exact absurd heq WithTop.coe_ne_top
+  · simp only [roleKey, dite_eq_right hc₁] at h₁
+    exact absurd rfl h₁
+
+/-- First coordinate of the winning eligible color under `(score, firstCoord)` ordering
+(falling back to the minimum coordinate `min ι` when no color passes `elig`). -/
+def extractRoleCoord {ι : Type*} [Fintype ι] [LinearOrder ι] [Nonempty ι]
+    (elig : Finset ι → Bool) (score : Finset ι → ℕ) (G : ι → Fin 16) : ι :=
+  WithTop.recTopCoe
+    (Finset.univ.min' Finset.univ_nonempty)
+    (fun k => (ofLex k).2)
+    (Finset.univ.inf (roleKey elig score G))
+
+/-- Coordinate-order role extractor `extractRole`: returns the unique eligible present color
+minimizing `(score (colorPixels G c), firstCoord G c)` (e.g., `(pixelCount, firstCoord)` when
+`score := Finset.card`), falling back to `G (min ι)` if no color passes `elig`. -/
+def extractRole {ι : Type*} [Fintype ι] [LinearOrder ι] [Nonempty ι]
+    (elig : Finset ι → Bool) (score : Finset ι → ℕ) (G : ι → Fin 16) : Fin 16 :=
+  G (extractRoleCoord elig score G)
+
+/-- **Theorem 15a (Role Extraction Equivariance, `extractRole_perm_equivariant`)**:
+Any coordinate-order role selector determined purely by `(score, firstCoord)` over eligible
+supports is strictly $S_{16}$-equivariant:
+$$\mathrm{extractRole}(\sigma \circ G) = \sigma(\mathrm{extractRole}(G)).$$ -/
+theorem extractRole_perm_equivariant {ι : Type*} [Fintype ι] [LinearOrder ι] [Nonempty ι]
+    (elig : Finset ι → Bool) (score : Finset ι → ℕ)
+    (G : ι → Fin 16) (σ : Equiv.Perm (Fin 16)) :
+    extractRole elig score (σ ∘ G) = σ (extractRole elig score G) := by
+  simp only [extractRole, extractRoleCoord, Function.comp_apply, inf_roleKey_perm_invariant]
+
+/-- Optimality and strict uniqueness of `extractRole`: whenever at least one present color
+passes `elig`, `c* = extractRole elig score G` is eligible, present, attains the global minimum
+`(score, firstCoord)` key, and is the unique color attaining it. -/
+theorem extractRole_is_unique_argmin {ι : Type*} [Fintype ι] [LinearOrder ι] [Nonempty ι]
+    (elig : Finset ι → Bool) (score : Finset ι → ℕ) (G : ι → Fin 16)
+    (hex : ∃ c, (colorPixels G c).Nonempty ∧ elig (colorPixels G c) = true) :
+    let c_star := extractRole elig score G
+    ((colorPixels G c_star).Nonempty ∧ elig (colorPixels G c_star) = true) ∧
+    (∀ c, roleKey elig score G c_star ≤ roleKey elig score G c) ∧
+    (∀ c, roleKey elig score G c = roleKey elig score G c_star → c = c_star) := by
+  rcases Finset.exists_mem_eq_inf Finset.univ Finset.univ_nonempty (roleKey elig score G) with
+    ⟨c₀, _, hmin⟩
+  rcases hex with ⟨c₁, hc₁⟩
+  have hne₀ : roleKey elig score G c₀ ≠ ⊤ := fun htop => by
+    have hle : roleKey elig score G c₀ ≤ roleKey elig score G c₁ :=
+      hmin ▸ Finset.inf_le (Finset.mem_univ c₁)
+    rw [htop, top_le_iff] at hle
+    simp only [roleKey, dite_eq_left hc₁] at hle
+    exact WithTop.coe_ne_top hle
+  have hc₀ : (colorPixels G c₀).Nonempty ∧ elig (colorPixels G c₀) = true := by
+    by_contra h
+    exact hne₀ (by simp only [roleKey, dite_eq_right h])
+  have hstar : extractRole elig score G = c₀ := by
+    unfold extractRole extractRoleCoord
+    rw [hmin]
+    simp only [roleKey, dite_eq_left hc₀, WithTop.recTopCoe_coe, ofLex_toLex]
+    exact (Finset.mem_filter.mp (Finset.min'_mem (colorPixels G c₀) hc₀.1)).2
+  dsimp only
+  rw [hstar]
+  exact ⟨hc₀, fun c => hmin ▸ Finset.inf_le (Finset.mem_univ c),
+    fun c heq => (roleKey_injective_of_ne_top elig score G hne₀ heq.symm).symm⟩
+
+/-- **Theorem 15a (End-to-End Composed Invariance, `role_extracted_goal_distance_perm_invariant`)**:
+Composing coordinate-order role extraction (`extractRole`) with `role_goal_distance_perm_invariant`
+guarantees exact $S_{16}$ invariance of `goalClearDist`, `goalMatchCountDist`, and
+`goalContactDist` directly from raw grids without assuming pre-bound role colors. -/
+theorem role_extracted_goal_distance_perm_invariant {ι : Type*}
+    [Fintype ι] [LinearOrder ι] [Nonempty ι]
+    (d : ι → ι → ℕ) (elig₁ elig₂ : Finset ι → Bool) (score₁ score₂ : Finset ι → ℕ)
+    (G : ι → Fin 16) (σ : Equiv.Perm (Fin 16)) :
+    goalClearDist (σ ∘ G) (extractRole elig₁ score₁ (σ ∘ G)) =
+      goalClearDist G (extractRole elig₁ score₁ G) ∧
+    goalMatchCountDist (σ ∘ G)
+        (extractRole elig₁ score₁ (σ ∘ G)) (extractRole elig₂ score₂ (σ ∘ G)) =
+      goalMatchCountDist G
+        (extractRole elig₁ score₁ G) (extractRole elig₂ score₂ G) ∧
+    goalContactDist d (σ ∘ G)
+        (extractRole elig₁ score₁ (σ ∘ G)) (extractRole elig₂ score₂ (σ ∘ G)) =
+      goalContactDist d G
+        (extractRole elig₁ score₁ G) (extractRole elig₂ score₂ G) := by
+  simp_rw [extractRole_perm_equivariant]
+  exact role_goal_distance_perm_invariant d G σ _ _
+
+/-- Abstract state of a TTL-gated `CausalSubgoalStack`:
+- `remPushes`: remaining subgoal synthesis budget (initialized to $K_{\max}$),
+- `ttls`: remaining TTL counters of all currently stacked subgoals (head = top of stack),
+- `subgoalSteps`: cumulative number of subgoal-guided planner steps executed. -/
+structure CausalSubgoalState where
+  remPushes : ℕ
+  ttls : List ℕ
+  subgoalSteps : ℕ
+
+/-- Initial empty `CausalSubgoalStack` state with push budget $K_{\max}$. -/
+def CausalSubgoalState.init (K_max : ℕ) : CausalSubgoalState :=
+  ⟨K_max, [], 0⟩
+
+/-- Total remaining active TTL across all subgoals currently on the stack. -/
+def CausalSubgoalState.activeTTL (s : CausalSubgoalState) : ℕ :=
+  s.ttls.sum
+
+/-- Lyapunov potential $\Phi_T(s) = \mathrm{remPushes}(s) \cdot T + \mathrm{activeTTL}(s)$
+bounding the remaining subgoal-guided steps available from state $s$. -/
+def CausalSubgoalState.potential (T : ℕ) (s : CausalSubgoalState) : ℕ :=
+  s.remPushes * T + s.activeTTL
+
+/-- Single valid state transition of a TTL-gated `CausalSubgoalStack` with per-subgoal TTL
+cap $T$:
+- `push`: spend 1 push budget to push a subgoal with $\mathrm{ttl} \le T$,
+- `guidedStep`: execute 1 subgoal-guided step, decrementing the top subgoal's positive TTL,
+- `guidedStepAndPop`: execute 1 subgoal-guided step that achieves/expires and pops the top subgoal,
+- `pop`: pop the top subgoal without executing a subgoal-guided step (expiry/achievement/reset),
+- `terminalStep`: execute a terminal goal-heuristic step when the stack is empty. -/
+inductive CausalSubgoalStep (T : ℕ) : CausalSubgoalState → CausalSubgoalState → Prop
+  | push {r ttl : ℕ} {rest : List ℕ} {steps : ℕ} (httl : ttl ≤ T) :
+      CausalSubgoalStep T ⟨r + 1, rest, steps⟩ ⟨r, ttl :: rest, steps⟩
+  | guidedStep {r t : ℕ} {rest : List ℕ} {steps : ℕ} :
+      CausalSubgoalStep T ⟨r, (t + 1) :: rest, steps⟩ ⟨r, t :: rest, steps + 1⟩
+  | guidedStepAndPop {r t : ℕ} {rest : List ℕ} {steps : ℕ} :
+      CausalSubgoalStep T ⟨r, (t + 1) :: rest, steps⟩ ⟨r, rest, steps + 1⟩
+  | pop {r t : ℕ} {rest : List ℕ} {steps : ℕ} :
+      CausalSubgoalStep T ⟨r, t :: rest, steps⟩ ⟨r, rest, steps⟩
+  | terminalStep {r steps : ℕ} :
+      CausalSubgoalStep T ⟨r, [], steps⟩ ⟨r, [], steps⟩
+
+/-- Single-step Lyapunov invariant: every `CausalSubgoalStep` preserves
+$\Phi_T(s_2) + \mathrm{subgoalSteps}(s_2) \le \Phi_T(s_1) + \mathrm{subgoalSteps}(s_1)$
+and is monotonically non-decreasing in `subgoalSteps`. -/
+theorem causal_subgoal_step_invariant {T : ℕ} {s₁ s₂ : CausalSubgoalState}
+    (h : CausalSubgoalStep T s₁ s₂) :
+    s₂.potential T + s₂.subgoalSteps ≤ s₁.potential T + s₁.subgoalSteps ∧
+    s₁.subgoalSteps ≤ s₂.subgoalSteps := by
+  cases h <;>
+    simp only [CausalSubgoalState.potential, CausalSubgoalState.activeTTL,
+      List.sum_cons, add_mul, one_mul] <;>
+    exact ⟨by omega, by omega⟩
+
+/-- Multi-step trace lifting of `causal_subgoal_step_invariant` along any finite
+execution trace `Relation.ReflTransGen (CausalSubgoalStep T)`. -/
+theorem causal_subgoal_trace_invariant {T : ℕ} {s₁ s₂ : CausalSubgoalState}
+    (h : Relation.ReflTransGen (CausalSubgoalStep T) s₁ s₂) :
+    s₂.potential T + s₂.subgoalSteps ≤ s₁.potential T + s₁.subgoalSteps ∧
+    s₁.subgoalSteps ≤ s₂.subgoalSteps := by
+  induction h with
+  | refl => exact ⟨le_rfl, le_rfl⟩
+  | tail _ hstep ih =>
+    have hs := causal_subgoal_step_invariant hstep
+    exact ⟨le_trans hs.1 ih.1, le_trans ih.2 hs.2⟩
+
+/-- **Theorem 15b (`causal_subgoal_stack_bounded_overhead`)**:
+Starting from an empty `CausalSubgoalStack` with push budget $K_{\max}$ and per-subgoal TTL $T$,
+every reachable state $s$ along any valid execution trace satisfies:
+1. Potential-step conservation bound:
+   $\mathrm{remPushes}(s) \cdot T + \mathrm{activeTTL}(s) + \mathrm{subgoalSteps}(s) \le K_{\max} \cdot T$.
+2. Hard subgoal overhead cap: $\mathrm{subgoalSteps}(s) \le K_{\max} \cdot T$.
+3. Guaranteed permanent return to the terminal goal heuristic at saturation:
+   once $\mathrm{subgoalSteps}(s) = K_{\max} \cdot T$, every subsequent reachable state $s'$
+   satisfies $\mathrm{subgoalSteps}(s') = K_{\max} \cdot T$ and $\mathrm{activeTTL}(s') = 0$. -/
+theorem causal_subgoal_stack_bounded_overhead (K_max T : ℕ) {s : CausalSubgoalState}
+    (h : Relation.ReflTransGen (CausalSubgoalStep T) (.init K_max) s) :
+    s.potential T + s.subgoalSteps ≤ K_max * T ∧
+    s.subgoalSteps ≤ K_max * T ∧
+    (s.subgoalSteps = K_max * T → ∀ {s' : CausalSubgoalState},
+      Relation.ReflTransGen (CausalSubgoalStep T) s s' →
+      s'.subgoalSteps = K_max * T ∧ s'.activeTTL = 0) := by
+  have hinit : (CausalSubgoalState.init K_max).potential T +
+      (CausalSubgoalState.init K_max).subgoalSteps = K_max * T := by
+    simp [CausalSubgoalState.init, CausalSubgoalState.potential, CausalSubgoalState.activeTTL]
+  have hinv : s.potential T + s.subgoalSteps ≤ K_max * T :=
+    hinit ▸ (causal_subgoal_trace_invariant h).1
+  refine ⟨hinv, by omega, fun hsat {s'} h' => ?_⟩
+  have htot : s'.potential T + s'.subgoalSteps ≤ K_max * T :=
+    hinit ▸ (causal_subgoal_trace_invariant (h.trans h')).1
+  have hmono : s.subgoalSteps ≤ s'.subgoalSteps := (causal_subgoal_trace_invariant h').2
+  unfold CausalSubgoalState.potential at htot
+  exact ⟨by omega, by omega⟩
+
+private theorem nat_mono_bounded_eventually_const :
+    ∀ (B : ℕ) (g : ℕ → ℕ), (∀ n, g n ≤ g (n + 1)) → (∀ n, g n ≤ B) →
+      ∃ N, ∀ n ≥ N, g n = g N
+  | 0, g, _, hB => ⟨0, fun n _ => by have := hB n; have := hB 0; omega⟩
+  | B + 1, g, hmono, hB => by
+    by_cases hhit : ∃ N, g N = B + 1
+    · rcases hhit with ⟨N, hN⟩
+      exact ⟨N, fun n hn => le_antisymm (hN ▸ hB n) (monotone_nat_of_le_succ hmono hn)⟩
+    · exact nat_mono_bounded_eventually_const B g hmono fun n => by
+        have := hB n; have : g n ≠ B + 1 := fun h => hhit ⟨n, h⟩; omega
+
+/-- Corollary (`causal_subgoal_no_infinite_guided_loop`):
+Along any infinite valid execution trace $f : \mathbb{N} \to \mathrm{CausalSubgoalState}$
+starting from `.init K_max`, the cumulative subgoal-guided step count never exceeds
+$K_{\max} \cdot T$ and stabilizes at some finite time $N$ (zero infinite subgoal loops). -/
+theorem causal_subgoal_no_infinite_guided_loop (K_max T : ℕ)
+    (f : ℕ → CausalSubgoalState)
+    (h0 : f 0 = .init K_max)
+    (hstep : ∀ n, CausalSubgoalStep T (f n) (f (n + 1))) :
+    (∀ n, (f n).subgoalSteps ≤ K_max * T) ∧
+    ∃ N, ∀ n ≥ N, (f n).subgoalSteps = (f N).subgoalSteps := by
+  have hreach : ∀ n, Relation.ReflTransGen (CausalSubgoalStep T) (.init K_max) (f n) := fun n => by
+    induction n with
+    | zero => rw [h0]
+    | succ k ih => exact ih.tail (hstep k)
+  have hbound : ∀ n, (f n).subgoalSteps ≤ K_max * T :=
+    fun n => (causal_subgoal_stack_bounded_overhead K_max T (hreach n)).2.1
+  have hmono : ∀ n, (f n).subgoalSteps ≤ (f (n + 1)).subgoalSteps :=
+    fun n => (causal_subgoal_step_invariant (hstep n)).2
+  exact ⟨hbound, nat_mono_bounded_eventually_const (K_max * T) (fun n => (f n).subgoalSteps)
+    hmono hbound⟩
 
 end Ultrametric.Analysis.OcclusionTriad

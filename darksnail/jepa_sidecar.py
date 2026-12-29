@@ -28,7 +28,6 @@ from __future__ import annotations
 from collections import OrderedDict, deque
 from dataclasses import dataclass, field
 import hashlib
-import json
 import math
 from pathlib import Path
 import time
@@ -319,8 +318,9 @@ def parse_action_key(
 
 
 def hash_grid_fast(frame: np.ndarray) -> str:
-    arr = np.ascontiguousarray(frame, dtype=np.int16)
-    return hashlib.blake2b(arr.tobytes(), digest_size=8).hexdigest()
+    """Deterministic 128-bit Blake2b digest (32 hex chars) matching `arc3._blake2b_grid`."""
+    arr = np.ascontiguousarray(frame, dtype=np.int8)
+    return hashlib.blake2b(arr.tobytes(), digest_size=16).hexdigest()
 
 
 # ============================================================================
@@ -374,7 +374,8 @@ def _fast_extract_4cc(
     """
     Ultra-fast pure-NumPy/Python 4-connected component extractor scanning ONLY foreground pixels.
     Returns `(components, bg_color)` where each component is:
-    `(area, y0, x0, y1, x1, color, cy, cx)` sorted deterministically by `(-area, y0, x0, color)`.
+    `(area, y0, x0, y1, x1, color, cy, cx)` sorted deterministically by `(-area, y0, x0, first_y, first_x)`
+    for strict S_16 palette-permutation equivariance (zero raw color-ID tie-breaking).
     """
     arr = np.asarray(grid, dtype=np.int32)
     if arr.ndim == 3:
@@ -393,7 +394,7 @@ def _fast_extract_4cc(
 
     flat = arr.ravel().tolist()
     visited = bytearray(h * w)
-    raw_comps: List[Tuple[int, int, int, int, int, int, float, float]] = []
+    raw_comps: List[Tuple[int, int, int, int, int, int, float, float, int, int]] = []
 
     ys_list = fg_ys.tolist()
     xs_list = fg_xs.tolist()
@@ -446,11 +447,11 @@ def _fast_extract_4cc(
                     stack.append(nb)
         if area >= min_area:
             raw_comps.append(
-                (area, y0, x0, y1, x1, col, sum_y / float(area), sum_x / float(area))
+                (area, y0, x0, y1, x1, col, sum_y / float(area), sum_x / float(area), y_start, x_start)
             )
 
-    raw_comps.sort(key=lambda item: (-item[0], item[1], item[2], item[5]))
-    return raw_comps[:max_components], bg_color
+    raw_comps.sort(key=lambda item: (-item[0], item[1], item[2], item[8], item[9]))
+    return [item[:8] for item in raw_comps[:max_components]], bg_color
 
 
 class ObjectSlotTokenizer:
@@ -1216,14 +1217,6 @@ class DriftRecoveryPool:
         raw = 0.45 * a_ema + 0.25 * h_ema + 0.35 * float(uncertainty) + 0.15 * float(predicted_disp)
         return float(np.clip(math.tanh(max(0.0, raw) / 0.85), 0.0, 1.0))
 
-    @staticmethod
-    def apply_tangent_recovery(
-        z_ar: torch.Tensor,
-        tangent_dir: torch.Tensor,
-        gain: Union[float, torch.Tensor] = 0.25,
-    ) -> torch.Tensor:
-        return rank2_spherical_tangent_recovery(z_ar, tangent_dir, gain=gain)
-
 
 # ============================================================================
 # 4. VLJEPACallosalGate: Compact (<1M Param) Rule-Shift Predictor & Conformal Gate
@@ -1264,67 +1257,11 @@ class VLJEPACallosalGate(nn.Module):
             nn.init.zeros_(self.out_head.weight)
             nn.init.constant_(self.out_head.bias, -1.75)
 
-    def _online_trainable_params(self) -> List[nn.Parameter]:
-        gate_param_ids = (
-            {id(p) for p in self.vljepa_gate.parameters()}
-            if getattr(self, "vljepa_gate", None) is not None
-            else set()
-        )
-        return [
-            p for p in self.parameters() if p.requires_grad and id(p) not in gate_param_ids
-        ]
-
-    def _rebuild_online_optimizer(self) -> None:
-        params = self._online_trainable_params()
-        if params:
-            self._optimizer = torch.optim.Adam(params, lr=self.lr, foreach=False)
-        else:
-            self._optimizer = None
-
-    def configure_online_adaptation(
-        self,
-        *,
-        freeze_wide_backbone: bool = True,
-        lr: Optional[float] = None,
-        online_update_every: Optional[int] = None,
-    ) -> None:
-        """
-        Configures conservative online test-time adaptation. When `backbone_mode == "wide"`
-        and `freeze_wide_backbone=True`, freezes `wide_in` and `wide_blocks` so ONLY the
-        lightweight `so(16)` Cayley rotor head & task heads adapt online (preventing
-        catastrophic forgetting and keeping `_score_cache` hot).
-        """
-        if freeze_wide_backbone and self.backbone_mode == "wide":
-            if self.wide_in is not None:
-                for p in self.wide_in.parameters():
-                    p.requires_grad_(False)
-            if self.wide_blocks is not None:
-                for p in self.wide_blocks.parameters():
-                    p.requires_grad_(False)
-        if lr is not None:
-            self.lr = float(lr)
-        if online_update_every is not None:
-            self.online_update_every = max(1, int(online_update_every))
-        self._np_weights = None
-        self._rebuild_online_optimizer()
-
-    def to(self, *args: Any, **kwargs: Any) -> "SphericalForkJEPASidecar":
-        res = super().to(*args, **kwargs)
-        self._np_weights = None
-        if hasattr(self, "_optimizer"):
-            self._rebuild_online_optimizer()
-        return res
-
     def count_trainable_params(self) -> int:
-        return sum(p.numel() for p in self._online_trainable_params())
+        return sum(p.numel() for p in self.parameters() if p.requires_grad)
 
     def count_total_params(self) -> int:
-        gate_param_ids = (
-            {id(p) for p in self.vljepa_gate.parameters()}
-            if getattr(self, "vljepa_gate", None) is not None
-            else set()
-        )
-        return sum(p.numel() for p in self.parameters() if id(p) not in gate_param_ids)
+        return sum(p.numel() for p in self.parameters())
 
     @staticmethod
     def extract_transition_features(
@@ -1696,6 +1633,7 @@ class SphericalForkJEPASidecar(nn.Module):
         self._causal_src_active: np.ndarray = np.zeros(self.k_slots, dtype=np.float64)
         self._causal_tgt_changed: np.ndarray = np.zeros(self.k_slots, dtype=np.float64)
         self._causal_co_occur: np.ndarray = np.zeros((self.k_slots, self.k_slots), dtype=np.float64)
+        self._causal_direct_co_occur: np.ndarray = np.zeros((self.k_slots, self.k_slots), dtype=np.float64)
         self._causal_total_steps: float = 0.0
         self._causal_epoch: int = 0
 
@@ -1705,6 +1643,7 @@ class SphericalForkJEPASidecar(nn.Module):
         self._np_weights: Optional[Dict[str, np.ndarray]] = None
         self._rng = np.random.RandomState(self.seed)
         self._tok_cache: OrderedDict[str, SlotTokenization] = OrderedDict()
+        self._spec_tok_cache: OrderedDict[Tuple[str, Tuple[int, ...], int], SlotTokenization] = OrderedDict()
         self._score_cache: Dict[Tuple[str, ActionKey, int], float] = {}
         self._click_infl_cache: Dict[Tuple[str, int], np.ndarray] = {}
 
@@ -1794,12 +1733,14 @@ class SphericalForkJEPASidecar(nn.Module):
         self.fork_buffer.reset_level()
         self.drift_pool.reset_level()
         self._tok_cache.clear()
+        self._spec_tok_cache.clear()
         self._score_cache.clear()
         self._click_infl_cache.clear()
         self.causal_influence_matrix.fill(0.0)
         self._causal_src_active.fill(0.0)
         self._causal_tgt_changed.fill(0.0)
         self._causal_co_occur.fill(0.0)
+        self._causal_direct_co_occur.fill(0.0)
         self._causal_total_steps = 0.0
         self._causal_epoch += 1
         self._ar_z = None
@@ -1809,6 +1750,10 @@ class SphericalForkJEPASidecar(nn.Module):
         if not preserve_weights:
             self.num_online_updates = 0
             self.num_steps_observed = 0
+            self._last_update_step = -100
+            self._total_step_ms = 0.0
+            self._np_weights = None
+            self._np_weights_epoch = -1
 
     def attach_vljepa_gate(self, gate: VLJEPACallosalGate) -> None:
         self.vljepa_gate = gate
@@ -1889,7 +1834,9 @@ class SphericalForkJEPASidecar(nn.Module):
         k_slots, d_slot = z.shape
         a_slot = np.broadcast_to(w["action_emb"][aid % self.num_actions], (k_slots, self.d_act)).copy()
         if is_clk:
-            c_yx = np.array([ny, nx], dtype=np.float32)
+            # Align click coordinate scale with L2-normalized S^{d_slot-1} slot centroid features z[:, 4:6]
+            coord_scale = 1.0 / math.sqrt(float(self.d_slot) * 0.35)
+            c_yx = np.array([ny * coord_scale, nx * coord_scale], dtype=np.float32)
             rel = z[:, 4:6] - c_yx[None, :]
             clk_in = np.concatenate([np.broadcast_to(c_yx, (k_slots, 2)), rel], axis=-1)
             a_slot = a_slot + (clk_in @ w["click_w"] + w["click_b"])
@@ -1956,12 +1903,14 @@ class SphericalForkJEPASidecar(nn.Module):
         a_base = self.action_emb(action_ids.long().clamp(0, self.num_actions - 1))  # (B, d_act)
         a_exp = a_base.unsqueeze(1).expand(bsz, k_slots, self.d_act)
         if click_coords is not None:
-            # click_coords: (B, 3) -> [ny, nx, is_click]
+            # click_coords: (B, 3) -> [ny, nx, is_click]; scale to match L2-normalized slot centroid z[..., 4:6]
             cc = click_coords.to(dtype=z.dtype, device=z.device)
             is_clk = cc[:, 2:3].unsqueeze(1)  # (B, 1, 1)
+            coord_scale = 1.0 / math.sqrt(float(self.d_slot) * 0.35)
+            c_yx = cc[:, 0:2].unsqueeze(1) * coord_scale  # (B, 1, 2)
             slot_yx = z[..., 4:6]  # (B, K, 2)
-            rel_yx = slot_yx - cc[:, 0:2].unsqueeze(1)  # (B, K, 2)
-            clk_in = torch.cat([cc[:, 0:2].unsqueeze(1).expand(bsz, k_slots, 2), rel_yx], dim=-1)
+            rel_yx = slot_yx - c_yx  # (B, K, 2)
+            clk_in = torch.cat([c_yx.expand(bsz, k_slots, 2), rel_yx], dim=-1)
             a_exp = a_exp + is_clk * self.click_proj(clk_in)
         return a_exp
 
@@ -2263,16 +2212,19 @@ class SphericalForkJEPASidecar(nn.Module):
         """
         k = self.k_slots
         self._causal_total_steps += 1.0
-        src_act = (src_feat[:, 0] > 0.25) | (src_feat[:, 1] > 0.5)
+        src_direct = src_feat[:, 1] > 0.5
+        src_act = (src_feat[:, 0] > 0.25) | src_direct
         tgt_chg = changed.copy()
 
-        # Boost direct trigger signal (click or ego-contact on slot i)
-        trigger_weight = np.where(src_feat[:, 1] > 0.5, 1.5, np.where(src_act, 1.0, 0.0))
-
-        self._causal_src_active += (trigger_weight > 0.0).astype(np.float64)
-        self._causal_tgt_changed += tgt_chg.astype(np.float64)
-        self._causal_co_occur += np.outer(trigger_weight, tgt_chg.astype(np.float64))
+        # Track unweighted binary co-occurrence so P(tgt | src) and P(tgt | ~src) stay strictly in [0, 1]
+        src_bin = src_act.astype(np.float64)
+        tgt_bin = tgt_chg.astype(np.float64)
+        self._causal_src_active += src_bin
+        self._causal_tgt_changed += tgt_bin
+        self._causal_co_occur += np.outer(src_bin, tgt_bin)
+        self._causal_direct_co_occur += np.outer(src_direct.astype(np.float64), tgt_bin)
         np.fill_diagonal(self._causal_co_occur, 0.0)
+        np.fill_diagonal(self._causal_direct_co_occur, 0.0)
 
         # Compute conditional causal lift M_lift[i, j] = P(tgt_j | src_i) - P(tgt_j | ~src_i)
         n_tot = max(1.0, self._causal_total_steps)
@@ -2283,18 +2235,22 @@ class SphericalForkJEPASidecar(nn.Module):
         co = self._causal_co_occur
         # Smooth Laplace denominator so 1-step noise doesn't saturate
         p_t_given_s = co / (n_src + 0.5)
-        co_not = np.maximum(0.0, n_tgt - np.minimum(co, n_tgt))
+        co_not = np.maximum(0.0, n_tgt - co)
         p_t_given_not_s = co_not / (n_not_src + 0.5)
         lift = np.maximum(0.0, p_t_given_s - p_t_given_not_s)
 
+        # Bounded post-lift boost for direct click/ego-contact triggers, clamped to [0, 1]
+        direct_frac = self._causal_direct_co_occur / np.maximum(1.0, co)
+        direct_boost = 1.0 + 0.35 * np.clip(direct_frac, 0.0, 1.0)
+
         # Specificity scaling: penalize slots that fire constantly on non-target steps
         specificity = np.clip(1.0 - (n_src / (n_tot + 1.0)) * 0.65, 0.25, 1.0)
-        m_stat = (lift * specificity).astype(np.float32)
+        m_stat = np.clip(lift * specificity * direct_boost, 0.0, 1.0).astype(np.float32)
         np.fill_diagonal(m_stat, 0.0)
 
         if attn_weights is not None and attn_weights.shape == (k, k):
             # attn_weights[j, i] is source i -> target j; transpose to M[i -> j]
-            m_neural = attn_weights.T.astype(np.float32)
+            m_neural = np.clip(attn_weights.T, 0.0, 1.0).astype(np.float32)
             np.fill_diagonal(m_neural, 0.0)
             # Only inject neural attention onto targets that actually have observed variance
             tgt_has_signal = (self._causal_tgt_changed > 0.0).astype(np.float32)[None, :]
@@ -2302,7 +2258,8 @@ class SphericalForkJEPASidecar(nn.Module):
         else:
             m_comb = m_stat
 
-        # Sparsify small numerical noise
+        # Sparsify small numerical noise and keep entries strictly bounded in [0, 1]
+        m_comb = np.clip(m_comb, 0.0, 1.0)
         m_comb[m_comb < 0.02] = 0.0
         np.fill_diagonal(m_comb, 0.0)
         self.causal_influence_matrix = m_comb
@@ -2320,20 +2277,23 @@ class SphericalForkJEPASidecar(nn.Module):
         update_tracker: bool = False,
         ego_colors: Optional[Set[int]] = None,
     ) -> SlotTokenization:
+        key = state_hash if state_hash else hash_grid_fast(frame_nope)
         if not update_tracker:
-            key = state_hash if state_hash else hash_grid_fast(frame_nope)
-            cached = self._tok_cache.get(key)
+            # Keep speculative tokenizations strictly isolated from live tracked `_tok_cache`
+            # so `observe_transition` is never poisoned by `update_tracker=False` / `ego_colors=None`.
+            ego_key = tuple(sorted(int(c) for c in ego_colors)) if ego_colors else ()
+            spec_key = (key, ego_key, self.tokenizer._step_counter)
+            cached = self._spec_tok_cache.get(spec_key)
             if cached is not None:
-                self._tok_cache.move_to_end(key)
+                self._spec_tok_cache.move_to_end(spec_key)
                 return cached
             tok = self.tokenizer.tokenize(frame_nope, update_tracker=False, ego_colors=ego_colors)
-            self._tok_cache[key] = tok
-            if len(self._tok_cache) > 256:
-                self._tok_cache.popitem(last=False)
+            self._spec_tok_cache[spec_key] = tok
+            if len(self._spec_tok_cache) > 256:
+                self._spec_tok_cache.popitem(last=False)
             return tok
 
         tok = self.tokenizer.tokenize(frame_nope, update_tracker=True, ego_colors=ego_colors)
-        key = state_hash if state_hash else hash_grid_fast(frame_nope)
         self._tok_cache[key] = tok
         if len(self._tok_cache) > 256:
             self._tok_cache.popitem(last=False)
@@ -2345,12 +2305,12 @@ class SphericalForkJEPASidecar(nn.Module):
         transitions: Sequence[TransitionSample],
         *,
         src_activity_override: Optional[np.ndarray] = None,
-        changed_override: Optional[np.ndarray] = None,
     ) -> Dict[str, float]:
         """Executes a single fast stacked-batch gradient step combining Fork-JEPA + Slow SVReg + SIGReg + C-JEPA."""
         dev = next(self.parameters()).device
         self.train()
-        self._optimizer.zero_grad(set_to_none=True)
+        if self._optimizer is not None:
+            self._optimizer.zero_grad(set_to_none=True)
 
         total_loss = torch.zeros((), dtype=torch.float32, device=dev)
         fork_loss_val = 0.0
@@ -2544,8 +2504,12 @@ class SphericalForkJEPASidecar(nn.Module):
         sh_prev = state_hash_prev or hash_grid_fast(frame_prev_nope)
         sh_next = state_hash_next or hash_grid_fast(frame_next_nope)
 
-        # Reuse cached prev tokenization when available so tracker only advances once per step
+        # Reuse tracked prev tokenization when available & ego-consistent so tracker advances once per step
         tok_prev = self._tok_cache.get(sh_prev)
+        if tok_prev is not None and ego_colors:
+            ego_set_obs = {int(c) for c in ego_colors}
+            if any(s.active and s.color in ego_set_obs and not s.is_fast for s in tok_prev.slots):
+                tok_prev = None
         if tok_prev is None:
             tok_prev = self._get_cached_tokenization(
                 frame_prev_nope, state_hash=sh_prev, update_tracker=True, ego_colors=ego_colors
@@ -2618,8 +2582,12 @@ class SphericalForkJEPASidecar(nn.Module):
                 horizon=1,
                 mask=(tok_prev.mask | tok_next.mask),
             )
-            self._ar_z = None if is_game_over else z_pred_np.copy()
-            self._ar_horizon = 0 if is_game_over else 1
+            if is_game_over or is_undo:
+                self._ar_z = None
+                self._ar_horizon = 0
+            else:
+                self._ar_z = z_pred_np.copy()
+                self._ar_horizon = 1
 
         # Harvest counterfactual forks
         harvested = self.fork_buffer.record_transition(
@@ -2939,6 +2907,167 @@ class SphericalForkJEPASidecar(nn.Module):
         self._click_infl_cache[cache_key] = infl_map
         return infl_map.copy() if copy else infl_map
 
+    def query_upstream_causal_slots(
+        self,
+        frame_nope: np.ndarray,
+        target_colors: Iterable[int],
+        *,
+        ego_colors: Optional[Iterable[int]] = None,
+        exclude_slots: Optional[Set[int]] = None,
+        wall_colors: Optional[Iterable[int]] = None,
+        state_hash: Optional[str] = None,
+        top_k: int = 3,
+    ) -> List[Tuple[float, SlotInfo]]:
+        """
+        Queries upstream causal slots driving active target slots of `target_colors` via
+        1-hop + 2-hop transitive causal leverage `L = (M + 0.45 * (M @ M))[:, T].sum(axis=1)`.
+        Adds a small deterministic dormant/slow-slot fallback signal (`0.15` weight when
+        `max(L) < 0.05`, excluding known `wall_colors`) so untested upstream switches remain
+        discoverable when `M` is sparse.
+        """
+        k_lim = max(0, int(top_k))
+        if k_lim <= 0:
+            return []
+
+        arr = np.asarray(frame_nope)
+        if arr.ndim == 3:
+            arr = arr[-1]
+        sh = state_hash or hash_grid_fast(arr)
+        ego_set: Set[int] = {int(c) for c in ego_colors} if ego_colors is not None else set()
+        target_set: Set[int] = {int(c) for c in target_colors} if target_colors is not None else set()
+        excl_set: Set[int] = {int(s) for s in exclude_slots} if exclude_slots is not None else set()
+        wall_set: Set[int] = {int(c) for c in wall_colors} if wall_colors is not None else set()
+
+        tok = self._get_cached_tokenization(
+            arr, state_hash=sh, update_tracker=False, ego_colors=(ego_set or None)
+        )
+        if not tok.slots:
+            return []
+
+        target_ids = sorted(
+            {s.slot_id for s in tok.slots if s.active and s.color in target_set}
+        )
+        target_id_set = set(target_ids)
+
+        eligible: List[SlotInfo] = []
+        for sinfo in tok.slots:
+            if not sinfo.active:
+                continue
+            if sinfo.slot_id in target_id_set or sinfo.slot_id in excl_set:
+                continue
+            if sinfo.color in ego_set:
+                continue
+            if not ego_set and sinfo.is_fast:
+                continue
+            eligible.append(sinfo)
+
+        if not eligible:
+            return []
+
+        M = np.nan_to_num(
+            np.asarray(self.causal_influence_matrix, dtype=np.float64),
+            nan=0.0,
+            posinf=0.0,
+            neginf=0.0,
+        )
+        M = np.clip(M, 0.0, 1.0)
+        np.fill_diagonal(M, 0.0)
+
+        if target_ids:
+            M_trans = M + 0.45 * (M @ M)
+            L_vec = M_trans[:, target_ids].sum(axis=1)
+        else:
+            L_vec = np.zeros(self.k_slots, dtype=np.float64)
+
+        max_lev = max((float(L_vec[s.slot_id]) for s in eligible), default=0.0)
+        use_sparse_fallback = max_lev < 0.05
+
+        ranked: List[Tuple[float, SlotInfo]] = []
+        for sinfo in eligible:
+            lev = float(L_vec[sinfo.slot_id])
+            if (
+                use_sparse_fallback
+                and bool(tok.slow_mask[sinfo.slot_id])
+                and not sinfo.is_fast
+                and sinfo.color not in wall_set
+            ):
+                # Deterministic compactness-ordered dormant/slow-slot fallback (~0.15)
+                area_tie = 1.0 - 0.05 * min(1.0, math.log1p(max(1, int(sinfo.area))) / 8.0)
+                lev += 0.15 * area_tie
+            if lev > 0.0:
+                ranked.append((lev, sinfo))
+
+        ranked.sort(key=lambda item: (-item[0], item[1].area, item[1].slot_id))
+        return ranked[:k_lim]
+
+    @torch.no_grad()
+    def score_target_slot_rollout(
+        self,
+        frame_nope: np.ndarray,
+        action_seq: Sequence[ActionKey],
+        target_slot_ids: Optional[Sequence[int]] = None,
+        *,
+        state_hash: Optional[str] = None,
+    ) -> float:
+        """
+        Scores a multi-step action sequence (`<= 6` steps) via spherical rollout on S^{15}
+        with Drift-JEPA recovery, measuring mean geodesic displacement on `target_slot_ids`
+        (fallback: active slow slots, then active slots), scaled via `tanh(disp / 0.85)`
+        and discounted by `1.0 - 0.5 * mean_drift_risk`.
+        """
+        seq = list(action_seq)[:6]
+        if not seq:
+            return 0.0
+
+        arr = np.asarray(frame_nope)
+        if arr.ndim == 3:
+            arr = arr[-1]
+        sh = state_hash or hash_grid_fast(arr)
+        tok = self._get_cached_tokenization(arr, state_hash=sh, update_tracker=False)
+        if not np.any(tok.mask):
+            return 0.0
+
+        dev = next(self.parameters()).device
+        z0 = torch.from_numpy(tok.z).to(dev)
+        sm = torch.from_numpy(tok.slow_mask).to(dev)
+        am = torch.from_numpy(tok.mask).to(dev)
+
+        traj = self.rollout(
+            z0,
+            seq,
+            slow_mask=sm,
+            active_mask=am,
+            frame_shape=tok.frame_shape,
+            apply_drift_recovery=True,
+        )
+        z_end = traj[-1]
+        ang = geodesic_angle(z0, z_end)
+
+        valid_targets: List[int] = []
+        if target_slot_ids is not None:
+            for sid in target_slot_ids:
+                idx_s = int(sid)
+                if 0 <= idx_s < self.k_slots and bool(tok.mask[idx_s]):
+                    valid_targets.append(idx_s)
+
+        if valid_targets:
+            t_idx = torch.tensor(valid_targets, dtype=torch.long, device=dev)
+            disp = float(ang[t_idx].mean().item())
+        else:
+            slow_act = sm & am
+            if slow_act.any():
+                disp = float(ang[slow_act].mean().item())
+            else:
+                disp = float(ang[am].mean().item())
+
+        risks = [
+            float(self.drift_pool.estimate_drift_risk(ak, horizon=step_i + 1))
+            for step_i, ak in enumerate(seq)
+        ]
+        mean_drift_risk = float(np.mean(risks)) if risks else 0.0
+        score = math.tanh(max(0.0, disp) / 0.85) * (1.0 - 0.5 * mean_drift_risk)
+        return float(np.clip(score, 0.0, 1.0))
+
     # ------------------------------------------------------------------
     # Diagnostics & Checkpoint Persistence
     # ------------------------------------------------------------------
@@ -2947,9 +3076,9 @@ class SphericalForkJEPASidecar(nn.Module):
         """
         Empirically calibrated, loss-gated confidence weight in [0, 1]:
           - Pretrained checkpoints (`loaded_from_checkpoint=True`) wait for brief in-game
-            warmup (`steps_observed >= 20`, `forks >= 4`) so zero-shot domain shift never
-            scrambles fast Level-1 corridor exploration (e.g. `m0r0`), then ramp smoothly
-            up to `0.45` weighted by empirical in-game geodesic accuracy (`last_theta_rad < 0.40`).
+            warmup (`steps_observed >= 48`, `forks >= 16`) so zero-shot domain shift never
+            scrambles fast Level-1 corridor exploration, then ramp smoothly up to `0.14`
+            weighted by empirical in-game geodesic accuracy (`last_theta_rad < 0.28`).
           - Cold-start online sidecars wait for `online_updates >= 10`, `forks >= 24`, and
             `last_theta_rad < 0.30`, capped conservatively at `0.10` as a bounded tie-breaker.
         """
@@ -3007,9 +3136,6 @@ class SphericalForkJEPASidecar(nn.Module):
         out_path = Path(path)
         out_path.parent.mkdir(parents=True, exist_ok=True)
         sd = {k: v.detach().cpu().contiguous() for k, v in self.state_dict().items()}
-        if self.vljepa_gate is not None:
-            for k, v in self.vljepa_gate.state_dict().items():
-                sd[f"vljepa_gate.{k}"] = v.detach().cpu().contiguous()
         meta = {
             "kind": "SphericalForkJEPASidecar",
             "k_slots": str(self.k_slots),
@@ -3110,7 +3236,6 @@ class SphericalForkJEPASidecar(nn.Module):
 def _coerce_fork_item_to_pair(
     item: Any,
     tokenizer: ObjectSlotTokenizer,
-    idx: int,
 ) -> Optional[ForkPair]:
     """
     Converts a `ForkCurriculumPair` dataclass, dict, or `ForkPair` into a tokenized `ForkPair`.
@@ -3285,8 +3410,8 @@ def train_offline_fork_pairs(
     raw_items = list(fork_pairs[:max_pairs]) if max_pairs is not None else list(fork_pairs)
     tok = ObjectSlotTokenizer(k_slots=sidecar.k_slots, d_slot=sidecar.d_slot)
     tokenized: List[ForkPair] = []
-    for i, item in enumerate(raw_items):
-        fp = _coerce_fork_item_to_pair(item, tok, i)
+    for item in raw_items:
+        fp = _coerce_fork_item_to_pair(item, tok)
         if fp is not None:
             tokenized.append(fp)
 

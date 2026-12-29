@@ -10,23 +10,26 @@ Strictly zero-leakage and 100% game-agnostic (ARC3_INTEGRITY_MANIFEST compliant)
     SphericalForkJEPASidecar multi-step rollouts).
 
 Components:
-  1. `CrossLevelRelationalGoalDistiller`: Records `(F_init, F_before_win, action, F_win)` on solved
-     levels 1..k, induces 100%-consistent universal win predicates across 8 relational primitives
-     (`color_eliminated`, `color_count_decreased`, `component_contact`, `centroid_docking`,
-     `subpanel_match`, `component_count_reduced`, `bbox_containment`, `ego_reach_rare_color`),
-     and compiles a fast normalized distance heuristic `H_goal(frame_nope) -> float in [0, 1]`.
-  2. `CrossResetPrefixTabu`: Tracks cross-reset prefix & state-action trajectories on a stalled level,
+  1. `extract_color_roles` & `format_topological_hud`: Pure-NumPy domain-general role resolver
+     (`ego`, `rarest_non_ego`, `immobile_target`, `multi_component`, `movable_non_ego`,
+     `matched_pair_minor`, `matched_pair_major`) and compact 3-line Topological HUD (`<= 70` tokens).
+  2. `CrossLevelRelationalGoalDistiller`: Records `(F_init, F_before_win, action, F_win)` on solved
+     levels 1..k, induces 100%-consistent universal win predicates across 14 relational families
+     (10 concrete + 4 S16 palette-permutation-invariant role families: `role_eliminated`,
+     `role_contact`, `role_merge`, `role_align_bbox`), and compiles a fast normalized distance
+     heuristic `H_goal(frame_nope) -> float in [0, 1]`.
+  3. `CrossResetPrefixTabu`: Tracks cross-reset prefix & state-action trajectories on a stalled level,
      performs backward dead-basin closure over observed transitions, and steers post-reset exploration
      onto untried sibling branches (never banning the last legal exit from `init_hash`).
-  3. `ActionEquivalencePruner`: Deduplicates redundant click/action candidates via `(color, shape, D4-orbit)`
+  4. `ActionEquivalencePruner`: Deduplicates redundant click/action candidates via `(color, shape, D4-orbit)`
      equivalence classes when stalled on high-branching boards.
-  4. `StallGuidedBeamPlanner`: Multi-step (`depth <= 6`) forward beam search minimizing fused
+  5. `StallGuidedBeamPlanner`: Multi-step (`depth <= 6`) forward beam search minimizing fused
      `H_goal + VLM executable_goal_heuristic` with `CrossResetPrefixTabu` and optional JEPA lookahead.
 """
 
 from __future__ import annotations
 
-from collections import Counter, deque
+from collections import Counter
 from dataclasses import dataclass, field
 import math
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Set, Tuple, Union
@@ -56,6 +59,7 @@ class RelationalGridSummary:
     color_min_dist: Dict[Tuple[int, int], float]  # (c1, c2) with c1 < c2 -> min bbox L_inf gap
     rarest_color: Optional[int]
     total_fg_components: int
+    color_first_yx: Dict[int, Tuple[int, int]] = field(default_factory=dict)  # color -> first raster (y, x)
 
 
 def _bbox_chebyshev_gap(
@@ -78,6 +82,207 @@ def _bbox_containment_ratio(
     inter = float((iy1 - iy0 + 1) * (ix1 - ix0 + 1))
     inner_area = float(max(1, (inner[2] - inner[0] + 1) * (inner[3] - inner[1] + 1)))
     return float(np.clip(inter / inner_area, 0.0, 1.0))
+
+
+def _bbox_l1_dist(
+    b1: Tuple[int, int, int, int], b2: Tuple[int, int, int, int]
+) -> float:
+    return 0.5 * float(
+        abs(int(b1[0]) - int(b2[0]))
+        + abs(int(b1[1]) - int(b2[1]))
+        + abs(int(b1[2]) - int(b2[2]))
+        + abs(int(b1[3]) - int(b2[3]))
+    )
+
+
+COLOR_ROLE_NAMES: Tuple[str, ...] = (
+    "ego",
+    "rarest_non_ego",
+    "immobile_target",
+    "multi_component",
+    "movable_non_ego",
+    "matched_pair_minor",
+    "matched_pair_major",
+)
+
+
+def extract_color_roles(
+    summary: RelationalGridSummary,
+    ego_colors: Optional[Iterable[int]] = None,
+    moved_colors: Optional[Iterable[int]] = None,
+) -> Dict[str, Optional[int]]:
+    """
+    Resolves 7 domain-general, strictly S16 palette-permutation-equivariant structural color roles
+    from a `RelationalGridSummary` (tie-breaking strictly by raster-first coordinate `color_first_yx[c]`,
+    never by raw color ID):
+      - `"ego"`: primary player/controllable sprite color (resolved strictly from explicit
+        `ego_colors`; `None` when `ego_colors` is not provided).
+      - `"rarest_non_ego"`: non-ego foreground color with minimum pixel count.
+      - `"immobile_target"`: smallest static (non-moved) non-ego foreground color.
+      - `"multi_component"`: foreground color with `beta_0 >= 2` (prioritizing non-ego moved
+        multi-component targets, then highest `beta_0`, then smallest pixel count).
+      - `"movable_non_ego"`: smallest non-ego foreground color observed in `moved_colors`.
+      - `"matched_pair_minor"` / `"matched_pair_major"`: distinct non-ego foreground color pair
+        ordered by pixel count (`minor <= major`) suitable for count-equalization or paired alignment.
+    """
+    present = list(summary.present_colors)
+    present_set = set(present)
+    ego_set = {int(c) for c in (ego_colors or ()) if int(c) in present_set}
+    moved_set = {int(c) for c in (moved_colors or ()) if int(c) in present_set}
+
+    def _cnt(c: int) -> int:
+        return int(summary.color_counts[c])
+
+    def _b0(c: int) -> int:
+        return int(summary.comp_counts.get(c, 0))
+
+    def _fyx(c: int) -> Tuple[int, int]:
+        yx = summary.color_first_yx.get(c)
+        if yx is not None:
+            return yx
+        bb = summary.color_bboxes.get(c)
+        if bb is not None:
+            return (int(bb[0]), int(bb[1]))
+        return (10**6, 10**6)
+
+    # 1. ego (only resolved from explicit ego_colors so non-ego movable/eliminated targets are never hijacked)
+    resolved_ego: Optional[int] = (
+        min(ego_set, key=lambda c: (_cnt(c), _b0(c), _fyx(c))) if ego_set else None
+    )
+
+    eff_ego_set = set(ego_set)
+    non_ego = [c for c in present if c not in eff_ego_set]
+
+    # 2. rarest_non_ego
+    rarest_non_ego: Optional[int] = (
+        min(non_ego, key=lambda c: (_cnt(c), _b0(c), _fyx(c))) if non_ego else None
+    )
+
+    # 3. movable_non_ego
+    mov_non_ego = [c for c in non_ego if c in moved_set]
+    movable_non_ego: Optional[int] = (
+        min(mov_non_ego, key=lambda c: (_cnt(c), _b0(c), _fyx(c))) if mov_non_ego else None
+    )
+
+    # 4. immobile_target (smallest static non-ego foreground color)
+    immob_non_ego = [c for c in non_ego if c not in moved_set]
+    immobile_target: Optional[int] = (
+        min(immob_non_ego, key=lambda c: (_cnt(c), _b0(c), _fyx(c))) if immob_non_ego else None
+    )
+
+    # 5. multi_component (beta_0 >= 2; prioritize non-ego, then moved, then highest beta_0 & smallest area)
+    mc_non_ego = [c for c in non_ego if _b0(c) >= 2]
+    mc_pool = mc_non_ego if mc_non_ego else [c for c in present if _b0(c) >= 2]
+    multi_component: Optional[int] = (
+        min(mc_pool, key=lambda c: (0 if c in moved_set else 1, -_b0(c), _cnt(c), _fyx(c)))
+        if mc_pool
+        else None
+    )
+
+    # 6 & 7. matched_pair_minor / matched_pair_major
+    matched_minor: Optional[int] = None
+    matched_major: Optional[int] = None
+    if len(non_ego) >= 2:
+        grid_area = max(1, int(summary.shape[0]) * int(summary.shape[1]))
+        non_wall = [c for c in non_ego if _cnt(c) < 0.25 * float(grid_area)]
+        pair_pool = non_wall if len(non_wall) >= 2 else non_ego
+        if movable_non_ego is not None and movable_non_ego in pair_pool:
+            others = [c for c in pair_pool if c != movable_non_ego]
+            diff_others = [c for c in others if _cnt(c) != _cnt(movable_non_ego)]
+            if diff_others:
+                larger = [c for c in diff_others if _cnt(c) > _cnt(movable_non_ego)]
+                partner_pool = larger if larger else diff_others
+                partner = min(
+                    partner_pool,
+                    key=lambda c: (abs(_cnt(c) - _cnt(movable_non_ego)), _cnt(c), _b0(c), _fyx(c)),
+                )
+            else:
+                partner = min(others, key=lambda c: (_cnt(c), _b0(c), _fyx(c)))
+            a, b = sorted((movable_non_ego, partner), key=lambda c: (_cnt(c), _b0(c), _fyx(c)))
+            matched_minor, matched_major = int(a), int(b)
+        else:
+            best_pair: Optional[Tuple[int, int]] = None
+            best_key: Optional[Tuple[int, int, int, Tuple[int, int], Tuple[int, int]]] = None
+            for i in range(len(pair_pool)):
+                for j in range(i + 1, len(pair_pool)):
+                    c1, c2 = sorted((pair_pool[i], pair_pool[j]), key=lambda c: (_cnt(c), _b0(c), _fyx(c)))
+                    diff = abs(_cnt(c2) - _cnt(c1))
+                    key = (diff, _cnt(c1) + _cnt(c2), _b0(c1) + _b0(c2), _fyx(c1), _fyx(c2))
+                    if best_key is None or key < best_key:
+                        best_key = key
+                        best_pair = (int(c1), int(c2))
+            if best_pair is not None:
+                matched_minor, matched_major = best_pair
+
+    return {
+        "ego": resolved_ego,
+        "rarest_non_ego": rarest_non_ego,
+        "immobile_target": immobile_target,
+        "multi_component": multi_component,
+        "movable_non_ego": movable_non_ego,
+        "matched_pair_minor": matched_minor,
+        "matched_pair_major": matched_major,
+    }
+
+
+def format_topological_hud(
+    frame_nope: np.ndarray,
+    ego_colors: Optional[Iterable[int]] = None,
+    moved_colors: Optional[Iterable[int]] = None,
+    max_colors: int = 6,
+) -> str:
+    """
+    Pure-NumPy 3-line Topological HUD (`<= 70` tokens) summarizing exact per-color connected
+    components (`b0`), pixel count (`px`), union bounding box (`bb`), centroid (`ctr`),
+    top-4 smallest non-background pairwise Chebyshev gaps (`GAPS:`), and resolved structural
+    roles (`ROLES:`).
+    """
+    summary = extract_relational_grid_summary(frame_nope)
+    roles = extract_color_roles(summary, ego_colors=ego_colors, moved_colors=moved_colors)
+
+    def _fyx(c: int) -> Tuple[int, int]:
+        return summary.color_first_yx.get(c, (10**6, 10**6))
+
+    cap = max(1, min(6, int(max_colors)))
+    role_color_set = {c for c in roles.values() if c is not None}
+    ordered_colors = sorted(
+        summary.present_colors,
+        key=lambda c: (0 if c in role_color_set else 1, int(summary.color_counts[c]), _fyx(c)),
+    )[:cap]
+
+    # Line 1: TOPO: c<id> b0_<n> px_<area> bb_<y0>_<x0>_<y1>_<x1> ctr_<cy>_<cx>
+    topo_entries: List[str] = []
+    for c in ordered_colors:
+        b0 = int(summary.comp_counts.get(c, 0))
+        px = int(summary.color_counts[c])
+        y0, x0, y1, x1 = summary.color_bboxes.get(c, (0, 0, 0, 0))
+        cy, cx = summary.color_centroids.get(c, (0.0, 0.0))
+        topo_entries.append(
+            f"c{c} b0_{b0} px_{px} bb_{y0}_{x0}_{y1}_{x1} ctr_{int(round(cy))}_{int(round(cx))}"
+        )
+    topo_line = "TOPO: " + (" ".join(topo_entries) if topo_entries else "none")
+
+    # Line 2: GAPS: top-4 smallest non-bg Chebyshev gaps (S16-equivariant coordinate tie-break)
+    gap_items = sorted(
+        summary.color_min_dist.items(),
+        key=lambda kv: (
+            float(kv[1]),
+            min(_fyx(kv[0][0]), _fyx(kv[0][1])),
+            max(_fyx(kv[0][0]), _fyx(kv[0][1])),
+        ),
+    )[:4]
+    gap_entries = [f"c{c1}_c{c2}={int(round(d))}" for (c1, c2), d in gap_items]
+    gaps_line = "GAPS: " + (" ".join(gap_entries) if gap_entries else "none")
+
+    # Line 3: ROLES: resolved non-None role -> color map
+    role_entries = [
+        f"{rname}=c{roles[rname]}"
+        for rname in COLOR_ROLE_NAMES
+        if roles.get(rname) is not None
+    ]
+    roles_line = "ROLES: " + (" ".join(role_entries) if role_entries else "none")
+
+    return f"{topo_line}\n{gaps_line}\n{roles_line}"
 
 
 def _compute_global_symmetries(grid: np.ndarray) -> Dict[str, float]:
@@ -147,8 +352,18 @@ def extract_relational_grid_summary(
     arr = np.clip(arr, 0, 15)
     h, w = int(arr.shape[0]), int(arr.shape[1])
 
-    counts = np.bincount(arr.ravel(), minlength=16).astype(np.int64)
-    bg = int(bg_color) if bg_color is not None else int(np.argmax(counts))
+    vals, first_idx, cnts = np.unique(arr.ravel(), return_index=True, return_counts=True)
+    counts = np.zeros(16, dtype=np.int64)
+    color_first_yx: Dict[int, Tuple[int, int]] = {}
+    for v_raw, idx_raw, cnt_raw in zip(vals.tolist(), first_idx.tolist(), cnts.tolist()):
+        vi = int(v_raw)
+        counts[vi] = int(cnt_raw)
+        color_first_yx[vi] = (int(idx_raw // w), int(idx_raw % w))
+    bg = (
+        int(bg_color)
+        if bg_color is not None
+        else min(color_first_yx.keys(), key=lambda c: (-int(counts[c]), color_first_yx[c]))
+    )
 
     comps, _ = _fast_extract_4cc(arr, max_components=64, min_area=1)
     comp_counts: Dict[int, int] = {}
@@ -214,7 +429,7 @@ def extract_relational_grid_summary(
 
     rarest_color: Optional[int] = None
     if present:
-        rarest_color = min(present, key=lambda c: (int(counts[c]), c))
+        rarest_color = min(present, key=lambda c: (int(counts[c]), color_first_yx.get(c, (h, w))))
 
     return RelationalGridSummary(
         shape=(h, w),
@@ -227,6 +442,7 @@ def extract_relational_grid_summary(
         color_min_dist=color_min_dist,
         rarest_color=rarest_color,
         total_fg_components=len(comps),
+        color_first_yx=color_first_yx,
     )
 
 
@@ -243,6 +459,8 @@ class WinTransitionRecord:
     before_summary: RelationalGridSummary
     win_summary: RelationalGridSummary
     ego_colors: Tuple[int, ...] = ()
+    moved_colors: Tuple[int, ...] = ()
+    init_roles: Dict[str, Optional[int]] = field(default_factory=dict)
     subpanel_pair: Optional[Tuple[Tuple[int, int, int, int], Tuple[int, int, int, int]]] = None
     subpanel_hamming_init: float = 1.0
     subpanel_hamming_win: float = 1.0
@@ -265,12 +483,13 @@ class InducedGoalPredicate:
 class CrossLevelRelationalGoalDistiller:
     """
     Records observed `(F_init, F_before_win, action, F_win)` transitions on solved levels 1..k,
-    automatically induces 100%-consistent universal win predicates across 8 relational families,
-    and compiles a fast normalized distance heuristic `H_goal(frame_nope) -> float in [0, 1]`
-    for guiding Level k+1 once stalled.
+    automatically induces 100%-consistent universal win predicates across 14 relational families
+    (10 concrete + 4 S16 palette-permutation-invariant role families), and compiles a fast
+    normalized distance heuristic `H_goal(frame_nope) -> float in [0, 1]` for guiding Level k+1.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, enable_role_predicates: bool = True) -> None:
+        self.enable_role_predicates: bool = bool(enable_role_predicates)
         self.wins: List[WinTransitionRecord] = []
         self.predicates: List[InducedGoalPredicate] = []
         self.prior_winning_action_types: Set[int] = set()
@@ -280,6 +499,8 @@ class CrossLevelRelationalGoalDistiller:
         ] = None
         self._level_init_subpanel_hamming: float = 1.0
         self._level_init_sym: Dict[str, float] = {}
+        self._level_ego_colors: Set[int] = set()
+        self._level_moved_colors: Set[int] = set()
         self._pred_observed_min: Dict[int, float] = {}
         self._pred_observed_max: Dict[int, float] = {}
         self._pred_init_vals: Dict[int, float] = {}
@@ -294,7 +515,13 @@ class CrossLevelRelationalGoalDistiller:
         self.prior_winning_action_types.clear()
         self.reset_level_reference()
 
-    def reset_level_reference(self, f_init_nope: Optional[np.ndarray] = None) -> None:
+    def reset_level_reference(
+        self,
+        f_init_nope: Optional[np.ndarray] = None,
+        *,
+        ego_colors: Optional[Iterable[int]] = None,
+        moved_colors: Optional[Iterable[int]] = None,
+    ) -> None:
         self._cache.clear()
         self._pred_observed_min.clear()
         self._pred_observed_max.clear()
@@ -302,6 +529,8 @@ class CrossLevelRelationalGoalDistiller:
         self._observed_h_min = 1.0
         self._observed_h_max = 0.0
         self._level_obs_count = 0
+        self._level_ego_colors = {int(c) for c in (ego_colors or ()) if 0 <= int(c) <= 15}
+        self._level_moved_colors = {int(c) for c in (moved_colors or ()) if 0 <= int(c) <= 15}
         if f_init_nope is not None:
             arr = np.asarray(f_init_nope, dtype=np.int32)
             self._level_init_summary = extract_relational_grid_summary(arr)
@@ -366,6 +595,22 @@ class CrossLevelRelationalGoalDistiller:
                 h_win = float(np.mean(f_win[b1[0] : b1[2], b1[1] : b1[3]] != f_win[b2[0] : b2[2], b2[1] : b2[3]]))
 
         ego_t = tuple(sorted(int(c) for c in ego_colors)) if ego_colors else ()
+        moved_set: Set[int] = set()
+        for c in s_init.present_colors:
+            if (
+                int(s_win.color_counts[c]) != int(s_init.color_counts[c])
+                or int(s_bef.color_counts[c]) != int(s_init.color_counts[c])
+                or s_win.color_bboxes.get(c) != s_init.color_bboxes.get(c)
+                or s_bef.color_bboxes.get(c) != s_init.color_bboxes.get(c)
+                or (
+                    f_init.shape == f_win.shape
+                    and bool(np.any((f_init == c) != (f_win == c)))
+                )
+            ):
+                moved_set.add(int(c))
+        moved_t = tuple(sorted(moved_set))
+        init_roles = extract_color_roles(s_init, ego_colors=ego_t, moved_colors=moved_t)
+
         win_act_id = int(action_key[0]) if isinstance(action_key, tuple) else int(action_key)
         self.prior_winning_action_types.add(win_act_id)
         sym_init = _compute_global_symmetries(f_init)
@@ -378,6 +623,8 @@ class CrossLevelRelationalGoalDistiller:
                 before_summary=s_bef,
                 win_summary=s_win,
                 ego_colors=ego_t,
+                moved_colors=moved_t,
+                init_roles=init_roles,
                 subpanel_pair=sp_pair,
                 subpanel_hamming_init=h_init,
                 subpanel_hamming_win=h_win,
@@ -662,12 +909,257 @@ class CrossLevelRelationalGoalDistiller:
                     )
                 )
 
+        # ------------------------------------------------------------------
+        # S16 Palette-Permutation-Invariant Role Predicate Families (11..14)
+        # ------------------------------------------------------------------
+        if not self.enable_role_predicates:
+            return
+        # 11. role_eliminated
+        non_ego_roles = tuple(r for r in COLOR_ROLE_NAMES if r != "ego")
+        for rname in non_ego_roles:
+            elig_r: List[Tuple[WinTransitionRecord, int]] = []
+            for w in self.wins:
+                rc = w.init_roles.get(rname)
+                if (
+                    rc is not None
+                    and rc != w.init_summary.bg_color
+                    and rc not in w.ego_colors
+                    and w.init_summary.color_counts[rc] > 0
+                ):
+                    elig_r.append((w, rc))
+            if not elig_r:
+                continue
+            if all(w.win_summary.color_counts[rc] == 0 for w, rc in elig_r):
+                self.predicates.append(
+                    InducedGoalPredicate(
+                        kind="role_eliminated",
+                        params={"role": rname},
+                        weight=1.85,
+                        support=len(elig_r),
+                        description=f"eliminate role {rname}",
+                    )
+                )
+
+        # 12. role_merge (beta_0 reduced while remaining >= 1)
+        for rname in COLOR_ROLE_NAMES:
+            elig_m: List[Tuple[WinTransitionRecord, int]] = []
+            for w in self.wins:
+                rc = w.init_roles.get(rname)
+                if rc is not None and w.init_summary.comp_counts.get(rc, 0) >= 2:
+                    elig_m.append((w, rc))
+            if not elig_m:
+                continue
+            if all(
+                1 <= w.win_summary.comp_counts.get(rc, 0) < w.init_summary.comp_counts.get(rc, 0)
+                for w, rc in elig_m
+            ):
+                self.predicates.append(
+                    InducedGoalPredicate(
+                        kind="role_merge",
+                        params={"role": rname},
+                        weight=1.35,
+                        support=len(elig_m),
+                        description=f"merge components of role {rname}",
+                    )
+                )
+
+        # 13. role_contact & 14. role_align_bbox
+        for i in range(len(COLOR_ROLE_NAMES)):
+            r1 = COLOR_ROLE_NAMES[i]
+            for j in range(i + 1, len(COLOR_ROLE_NAMES)):
+                r2 = COLOR_ROLE_NAMES[j]
+                elig_pair: List[Tuple[WinTransitionRecord, int, int]] = []
+                for w in self.wins:
+                    c1 = w.init_roles.get(r1)
+                    c2 = w.init_roles.get(r2)
+                    if c1 is None or c2 is None or c1 == c2:
+                        continue
+                    pair = (min(c1, c2), max(c1, c2))
+                    if (
+                        pair in w.init_summary.color_min_dist
+                        and c1 in w.win_summary.color_bboxes
+                        and c2 in w.win_summary.color_bboxes
+                    ):
+                        elig_pair.append((w, c1, c2))
+                if not elig_pair:
+                    continue
+
+                if all(
+                    w.init_summary.color_min_dist[(min(c1, c2), max(c1, c2))] >= 3.0
+                    and w.win_summary.color_min_dist.get((min(c1, c2), max(c1, c2)), 99.0) <= 1.0
+                    for w, c1, c2 in elig_pair
+                ):
+                    self.predicates.append(
+                        InducedGoalPredicate(
+                            kind="role_contact",
+                            params={"role_a": r1, "role_b": r2},
+                            weight=1.40,
+                            support=len(elig_pair),
+                            description=f"bring role {r1} into contact with role {r2}",
+                        )
+                    )
+                elif all(
+                    w.init_summary.color_min_dist[(min(c1, c2), max(c1, c2))] >= 6.0
+                    and w.win_summary.color_min_dist.get((min(c1, c2), max(c1, c2)), 99.0)
+                    <= 0.45 * w.init_summary.color_min_dist[(min(c1, c2), max(c1, c2))]
+                    for w, c1, c2 in elig_pair
+                ):
+                    self.predicates.append(
+                        InducedGoalPredicate(
+                            kind="role_contact",
+                            params={"role_a": r1, "role_b": r2},
+                            weight=1.00,
+                            support=len(elig_pair),
+                            description=f"reduce gap between role {r1} and role {r2}",
+                        )
+                    )
+
+                align_ok = True
+                for w, c1, c2 in elig_pair:
+                    bi1 = w.init_summary.color_bboxes.get(c1)
+                    bi2 = w.init_summary.color_bboxes.get(c2)
+                    bw1 = w.win_summary.color_bboxes.get(c1)
+                    bw2 = w.win_summary.color_bboxes.get(c2)
+                    if not (bi1 and bi2 and bw1 and bw2):
+                        align_ok = False
+                        break
+                    di = _bbox_l1_dist(bi1, bi2)
+                    dw = _bbox_l1_dist(bw1, bw2)
+                    if not (di >= 4.0 and dw <= 1.0 and dw <= 0.25 * di):
+                        align_ok = False
+                        break
+                if align_ok:
+                    self.predicates.append(
+                        InducedGoalPredicate(
+                            kind="role_align_bbox",
+                            params={"role_a": r1, "role_b": r2},
+                            weight=1.45,
+                            support=len(elig_pair),
+                            description=f"align bbox of role {r1} with role {r2}",
+                        )
+                    )
+
+    def _resolve_level_roles(
+        self,
+        init_s: RelationalGridSummary,
+        *,
+        ego_colors: Optional[Iterable[int]] = None,
+        moved_colors: Optional[Iterable[int]] = None,
+    ) -> Dict[str, Optional[int]]:
+        eff_ego: Set[int] = set(self._level_ego_colors)
+        if ego_colors is not None:
+            eff_ego.update(int(c) for c in ego_colors if 0 <= int(c) <= 15)
+        if not eff_ego and self.wins:
+            pres = set(init_s.present_colors)
+            for w in self.wins[-2:]:
+                for ec in w.ego_colors:
+                    if ec in pres:
+                        eff_ego.add(int(ec))
+        eff_moved: Set[int] = set(self._level_moved_colors)
+        if moved_colors is not None:
+            eff_moved.update(int(c) for c in moved_colors if 0 <= int(c) <= 15)
+        return extract_color_roles(
+            init_s,
+            ego_colors=eff_ego if eff_ego else None,
+            moved_colors=eff_moved if eff_moved else None,
+        )
+
+    def get_target_colors(
+        self,
+        frame_nope: Optional[np.ndarray] = None,
+        *,
+        ego_colors: Optional[Iterable[int]] = None,
+        moved_colors: Optional[Iterable[int]] = None,
+    ) -> Set[int]:
+        """
+        Returns the set of non-background target colors referenced by induced goal predicates
+        (resolving S16 role predicates dynamically against `frame_nope` or the level's initial summary).
+        Used by `CausalSubgoalStack` to query upstream causal leverage in `SphericalForkJEPASidecar`.
+        """
+        if not self.predicates:
+            return set()
+
+        summary: Optional[RelationalGridSummary] = None
+        if frame_nope is not None:
+            summary = extract_relational_grid_summary(frame_nope)
+        elif self._level_init_summary is not None:
+            summary = self._level_init_summary
+        elif self.wins:
+            summary = self.wins[-1].init_summary
+
+        eff_ego: Set[int] = set(self._level_ego_colors)
+        if ego_colors is not None:
+            eff_ego.update(int(c) for c in ego_colors if 0 <= int(c) <= 15)
+        elif self.wins:
+            for w in self.wins[-2:]:
+                eff_ego.update(w.ego_colors)
+
+        roles: Dict[str, Optional[int]] = (
+            self._resolve_level_roles(summary, ego_colors=eff_ego, moved_colors=moved_colors)
+            if summary is not None
+            else {}
+        )
+        if roles.get("ego") is not None:
+            eff_ego.add(int(roles["ego"]))
+
+        present_set: Optional[Set[int]] = set(summary.present_colors) if summary is not None else None
+        bg_c = summary.bg_color if summary is not None else -1
+
+        def _valid(c: Optional[int], allow_ego: bool = False) -> bool:
+            if c is None or c == bg_c or not (0 <= int(c) <= 15):
+                return False
+            if present_set is not None and int(c) not in present_set:
+                return False
+            if not allow_ego and int(c) in eff_ego:
+                return False
+            return True
+
+        targets: Set[int] = set()
+        for pred in self.predicates:
+            k = pred.kind
+            p = pred.params
+            if k in ("color_eliminated", "color_count_decreased", "component_count_reduced"):
+                c = int(p["color"])
+                if _valid(c, allow_ego=(k == "component_count_reduced")):
+                    targets.add(c)
+            elif k in ("component_contact", "centroid_docking", "color_count_equalized"):
+                ca, cb = int(p["color_a"]), int(p["color_b"])
+                if _valid(ca):
+                    targets.add(ca)
+                if _valid(cb):
+                    targets.add(cb)
+            elif k == "bbox_containment":
+                ci, co = int(p["inner_color"]), int(p["outer_color"])
+                if _valid(ci):
+                    targets.add(ci)
+                if _valid(co):
+                    targets.add(co)
+            elif k == "ego_reach_rare_color":
+                rc = roles.get("rarest_non_ego") or (summary.rarest_color if summary is not None else None)
+                if _valid(rc):
+                    targets.add(int(rc))
+            elif k in ("role_eliminated", "role_merge"):
+                rc = roles.get(str(p.get("role", "")))
+                if _valid(rc, allow_ego=(k == "role_merge")):
+                    targets.add(int(rc))
+            elif k in ("role_contact", "role_align_bbox"):
+                ca = roles.get(str(p.get("role_a", "")))
+                cb = roles.get(str(p.get("role_b", "")))
+                if _valid(ca):
+                    targets.add(int(ca))
+                if _valid(cb):
+                    targets.add(int(cb))
+
+        return targets
+
     def score_goal_distance(
         self,
         frame_nope: np.ndarray,
         *,
         state_hash: Optional[str] = None,
         f_init_nope: Optional[np.ndarray] = None,
+        ego_colors: Optional[Iterable[int]] = None,
+        moved_colors: Optional[Iterable[int]] = None,
     ) -> float:
         """
         Evaluates compiled universal win predicates on `frame_nope`, returning normalized
@@ -679,29 +1171,67 @@ class CrossLevelRelationalGoalDistiller:
         arr = np.asarray(frame_nope, dtype=np.int32)
         if arr.ndim == 3:
             arr = arr[-1]
+
+        if ego_colors is not None:
+            new_ego = {int(c) for c in ego_colors if 0 <= int(c) <= 15}
+            if not new_ego.issubset(self._level_ego_colors):
+                self._level_ego_colors.update(new_ego)
+                self._cache.clear()
+        if moved_colors is not None:
+            new_mov = {int(c) for c in moved_colors if 0 <= int(c) <= 15}
+            if not new_mov.issubset(self._level_moved_colors):
+                self._level_moved_colors.update(new_mov)
+                self._cache.clear()
+
+        if f_init_nope is not None and self._level_init_summary is None:
+            self.reset_level_reference(
+                f_init_nope,
+                ego_colors=self._level_ego_colors or ego_colors,
+                moved_colors=self._level_moved_colors or moved_colors,
+            )
+
         sh = state_hash or hash_grid_fast(arr)
         cached = self._cache.get(sh)
         if cached is not None:
             return cached
-
-        if f_init_nope is not None and self._level_init_summary is None:
-            self.reset_level_reference(f_init_nope)
 
         init_s = self._level_init_summary
         bg = init_s.bg_color if init_s is not None else None
         cur_s = extract_relational_grid_summary(arr, bg_color=bg)
         if init_s is None:
             init_s = cur_s
+        else:
+            # Automatically detect moved/mutated non-bg colors relative to level init
+            newly_moved = False
+            for c in init_s.present_colors:
+                if c in self._level_moved_colors:
+                    continue
+                if (
+                    int(cur_s.color_counts[c]) != int(init_s.color_counts[c])
+                    or cur_s.color_bboxes.get(c) != init_s.color_bboxes.get(c)
+                    or cur_s.color_centroids.get(c) != init_s.color_centroids.get(c)
+                ):
+                    self._level_moved_colors.add(int(c))
+                    newly_moved = True
+            if newly_moved:
+                self._cache.clear()
 
-        weighted_sum = 0.0
-        total_w = 0.0
+        level_roles = self._resolve_level_roles(init_s) if self.enable_role_predicates else {}
+
         self._level_obs_count += 1
         filter_controllable = self._level_obs_count >= 12
+
+        # Accumulate concrete and role_* terms separately so role_* acts strictly as a
+        # full-weight palette-shift fallback when no concrete predicates apply on this frame.
+        concrete_terms: List[Tuple[float, float]] = []
+        role_terms_by_sig: Dict[Tuple[Any, ...], Tuple[float, float]] = {}
 
         for p_idx, pred in enumerate(self.predicates):
             k = pred.kind
             p = pred.params
             val: Optional[float] = None
+            is_role = k.startswith("role_")
+            fam_sig: Optional[Tuple[Any, ...]] = None
 
             if k in ("color_eliminated", "color_count_decreased"):
                 c = int(p["color"])
@@ -765,14 +1295,67 @@ class CrossLevelRelationalGoalDistiller:
                     val = float(np.clip(diff_cur / diff_init, 0.0, 1.0))
 
             elif k == "ego_reach_rare_color":
-                ec = int(p["ego_color"])
-                rc = init_s.rarest_color
+                if self.enable_role_predicates:
+                    ec_dyn = level_roles.get("ego")
+                    ec = int(ec_dyn) if ec_dyn is not None else int(p["ego_color"])
+                    rc = level_roles.get("rarest_non_ego")
+                    if rc is None:
+                        rc = init_s.rarest_color
+                else:
+                    ec = int(p["ego_color"])
+                    rc = init_s.rarest_color
                 if rc is not None and rc != ec and ec in cur_s.color_centroids:
                     if rc not in cur_s.color_centroids:
                         val = 0.0
                     else:
                         me, mr = cur_s.color_centroids[ec], cur_s.color_centroids[rc]
                         val = float(np.clip((abs(me[0] - mr[0]) + abs(me[1] - mr[1])) / 64.0, 0.0, 1.0))
+
+            elif k == "role_eliminated":
+                rc = level_roles.get(str(p["role"]))
+                if rc is not None:
+                    c_init = int(init_s.color_counts[rc])
+                    if c_init > 0:
+                        val = float(np.clip(float(cur_s.color_counts[rc]) / float(c_init), 0.0, 1.0))
+                        fam_sig = ("eliminated", int(rc))
+
+            elif k == "role_merge":
+                rc = level_roles.get(str(p["role"]))
+                if rc is not None:
+                    b0_init = int(init_s.comp_counts.get(rc, 0))
+                    if b0_init >= 2:
+                        b0_cur = int(cur_s.comp_counts.get(rc, 0))
+                        val = float(np.clip(float(max(0, b0_cur - 1)) / float(b0_init - 1), 0.0, 1.0))
+                        fam_sig = ("merge", int(rc))
+
+            elif k == "role_contact":
+                c1 = level_roles.get(str(p["role_a"]))
+                c2 = level_roles.get(str(p["role_b"]))
+                if c1 is not None and c2 is not None and c1 != c2:
+                    pair = (min(c1, c2), max(c1, c2))
+                    if pair in init_s.color_min_dist:
+                        d_init = max(1.0, float(init_s.color_min_dist[pair]) - 1.0)
+                        d_cur = max(0.0, float(cur_s.color_min_dist.get(pair, 0.0)) - 1.0)
+                        val = float(np.clip(d_cur / d_init, 0.0, 1.0))
+                        fam_sig = ("contact", int(pair[0]), int(pair[1]))
+
+            elif k == "role_align_bbox":
+                c1 = level_roles.get(str(p["role_a"]))
+                c2 = level_roles.get(str(p["role_b"]))
+                if (
+                    c1 is not None
+                    and c2 is not None
+                    and c1 != c2
+                    and c1 in init_s.color_bboxes
+                    and c2 in init_s.color_bboxes
+                ):
+                    d_init = max(1.0, _bbox_l1_dist(init_s.color_bboxes[c1], init_s.color_bboxes[c2]))
+                    if c1 in cur_s.color_bboxes and c2 in cur_s.color_bboxes:
+                        d_cur = _bbox_l1_dist(cur_s.color_bboxes[c1], cur_s.color_bboxes[c2])
+                        val = float(np.clip(d_cur / d_init, 0.0, 1.0))
+                    else:
+                        val = 0.0
+                    fam_sig = ("align_bbox", int(min(c1, c2)), int(max(c1, c2)))
 
             if val is not None:
                 if p_idx not in self._pred_init_vals:
@@ -794,6 +1377,26 @@ class CrossLevelRelationalGoalDistiller:
                 # constant/uncontrollable predicates that never move so real goals dominate!
                 p_span = self._pred_observed_max[p_idx] - self._pred_observed_min[p_idx]
                 eff_w = pred.weight * (1.0 if (not filter_controllable or p_span > 1e-4) else 0.05)
+
+                if not is_role:
+                    concrete_terms.append((eff_w, val))
+                else:
+                    # Deduplicate multiple role_* predicates resolving to the exact same family & color(s)
+                    r_key = fam_sig if fam_sig is not None else (k, p_idx)
+                    prev_r = role_terms_by_sig.get(r_key)
+                    if prev_r is None or eff_w > prev_r[0]:
+                        role_terms_by_sig[r_key] = (eff_w, val)
+
+        weighted_sum = 0.0
+        total_w = 0.0
+        for eff_w, val in concrete_terms:
+            weighted_sum += eff_w * val
+            total_w += eff_w
+
+        # Strict palette-shift fallback: use exact concrete scoring whenever concrete predicates
+        # apply on this frame; fall back to deduplicated role_* at full 1.0x weight when none do.
+        if total_w <= 0.0:
+            for eff_w, val in role_terms_by_sig.values():
                 weighted_sum += eff_w * val
                 total_w += eff_w
 
@@ -822,18 +1425,69 @@ class CrossLevelRelationalGoalDistiller:
                 for c in w.init_summary.present_colors
                 if int(w.win_summary.color_counts[c]) == 0
             ]
+            decreased = [
+                int(c)
+                for c in w.init_summary.present_colors
+                if 0 < int(w.win_summary.color_counts[c]) < int(w.init_summary.color_counts[c])
+            ]
             contacts = [
                 (int(c1), int(c2))
                 for (c1, c2), d_init in w.init_summary.color_min_dist.items()
                 if d_init > 2.0 and w.win_summary.color_min_dist.get((c1, c2), 99.0) <= 2.0
             ]
+            merged = [
+                int(c)
+                for c in w.init_summary.present_colors
+                if w.init_summary.comp_counts.get(c, 0) >= 2
+                and 1 <= w.win_summary.comp_counts.get(c, 0) < w.init_summary.comp_counts.get(c, 0)
+            ]
+            matched_pairs: List[Tuple[int, int]] = []
+            aligned_pairs: List[Tuple[int, int]] = []
+            pres = list(w.init_summary.present_colors)
+            for i in range(len(pres)):
+                c1 = pres[i]
+                for j in range(i + 1, len(pres)):
+                    c2 = pres[j]
+                    di = abs(int(w.init_summary.color_counts[c1]) - int(w.init_summary.color_counts[c2]))
+                    dw = abs(int(w.win_summary.color_counts[c1]) - int(w.win_summary.color_counts[c2]))
+                    if di >= 4 and dw <= 2 and w.win_summary.color_counts[c1] > 0 and w.win_summary.color_counts[c2] > 0:
+                        matched_pairs.append((int(c1), int(c2)))
+                    bi1 = w.init_summary.color_bboxes.get(c1)
+                    bi2 = w.init_summary.color_bboxes.get(c2)
+                    bw1 = w.win_summary.color_bboxes.get(c1)
+                    bw2 = w.win_summary.color_bboxes.get(c2)
+                    if bi1 and bi2 and bw1 and bw2:
+                        if _bbox_l1_dist(bi1, bi2) >= 4.0 and _bbox_l1_dist(bw1, bw2) <= 1.0:
+                            aligned_pairs.append((int(c1), int(c2)))
+            sequence_pairs: List[Tuple[int, int]] = []
+            early_cleared = [
+                int(c)
+                for c in eliminated
+                if int(w.before_summary.color_counts[c]) == 0
+            ]
+            late_cleared = [
+                int(c)
+                for c in eliminated
+                if int(w.before_summary.color_counts[c]) > 0
+            ]
+            for c_first in early_cleared[:2]:
+                for c_then in late_cleared[:2]:
+                    if c_first != c_then:
+                        sequence_pairs.append((c_first, c_then))
             out.append(
                 {
                     "level": int(w.level_idx),
                     "win_action": w.action_key,
+                    "cleared_colors": eliminated,
                     "eliminated_colors": eliminated,
+                    "decreased_colors": decreased,
                     "color_deltas": deltas,
+                    "contact_pairs": contacts[:4],
                     "new_contacts": contacts[:4],
+                    "merged_colors": merged[:3],
+                    "matched_count_pairs": matched_pairs[:2],
+                    "aligned_pairs": aligned_pairs[:2],
+                    "sequence_pairs": sequence_pairs[:2],
                     "induced_predicates": [pr.description for pr in self.predicates[:4]],
                 }
             )
@@ -874,10 +1528,8 @@ class CrossResetPrefixTabu:
         self.current_bfs_target: Optional[str] = None
         self.reset_blame_counts: Dict[Tuple[str, ActionKey], int] = Counter()
         self.prefix_reset_counts: Dict[Tuple[ActionKey, ...], int] = Counter()
-        self.prefix_visit_counts: Dict[Tuple[ActionKey, ...], int] = Counter()
         self.dead_states: Set[str] = set()
         self.closed_edges: Set[Tuple[str, ActionKey]] = set()
-        self.last_progress_step_in_ep: int = 0
 
     def record_step(
         self,
@@ -891,10 +1543,8 @@ class CrossResetPrefixTabu:
         self.ep_steps_taken += 1
         if len(self.current_action_prefix) < self.max_prefix_len:
             self.current_action_prefix.append(action_key)
-            self.prefix_visit_counts[tuple(self.current_action_prefix)] += 1
         if is_new_state:
             self.ep_new_states += 1
-            self.last_progress_step_in_ep = len(self.current_episode)
 
     def remaining_clock_budget(self) -> Optional[int]:
         if self.observed_timer_limit is None:
@@ -949,7 +1599,6 @@ class CrossResetPrefixTabu:
         self.current_action_prefix.clear()
         self.ep_steps_taken = 0
         self.ep_new_states = 0
-        self.last_progress_step_in_ep = 0
 
         if not ep:
             return
@@ -1240,7 +1889,7 @@ class ActionEquivalencePruner:
             else:
                 deferred.append(item)
 
-        # Keep deferred items at the tail with mild penalty so no valid action is ever permanently lost
+        # Excess equivalent clicks are pruned unless every candidate was deferred (safety fallback)
         if not kept and deferred:
             return list(deferred)
         return kept
@@ -1301,7 +1950,7 @@ class StallGuidedBeamPlanner:
                     else:
                         vh_norm = float(math.tanh(vh / 32.0))
                     vals.append((1.2, vh_norm))
-            except Exception:
+            except (ValueError, TypeError, RuntimeError, ArithmeticError):
                 pass
         if not vals:
             return None
@@ -1330,7 +1979,7 @@ class StallGuidedBeamPlanner:
                 v0 = float(vlm_goal_heuristic(start_frame_nope))
                 if math.isfinite(v0) and v0 > 1e-6:
                     eff_vlm_scale = v0
-            except Exception:
+            except (ValueError, TypeError, RuntimeError, ArithmeticError):
                 eff_vlm_scale = None
 
         base_h = self.evaluate_fused_heuristic(
@@ -1437,14 +2086,17 @@ class StallGuidedBeamPlanner:
                 disp = float(ang[slow_act].mean().item()) if slow_act.any() else float(ang[am].mean().item())
             d_risk = float(jepa_sidecar.drift_pool.estimate_drift_risk(action_key, horizon=horizon))
             return float(np.clip(math.tanh(disp / 0.85) * (1.0 - 0.5 * d_risk), 0.0, 1.0))
-        except Exception:
+        except (ValueError, TypeError, RuntimeError, AttributeError):
             return 0.0
 
 
 __all__ = [
     "ActionKey",
+    "COLOR_ROLE_NAMES",
     "RelationalGridSummary",
     "extract_relational_grid_summary",
+    "extract_color_roles",
+    "format_topological_hud",
     "WinTransitionRecord",
     "InducedGoalPredicate",
     "CrossLevelRelationalGoalDistiller",

@@ -915,7 +915,12 @@ def test_executable_goal_dsl_parse_verify_compile_and_cli_flags():
 
     f_win_align = f_win.copy()
     f_win_align[10:12, 18:20] = 0
-    f_win_align[10:12, 20:22] = 2  # overlaid color 5 -> align_bbox=0
+    f_win_align[10, 20] = 2  # intertwined with color 5 at (10,21),(11,20) -> identical bbox, both present
+    f_win_align[11, 21] = 2
+
+    f_destroyed_align = f_win.copy()
+    f_destroyed_align[10:12, 18:20] = 0
+    f_destroyed_align[10:12, 20:22] = 2  # destroys all pixels of color 5 (nb == 0 -> penalty 128.0)
 
     obs_trs = [
         ObservedTransition("s0", 4, "s1", prev_frame=f_init, next_frame=f_mid),
@@ -940,6 +945,7 @@ def test_executable_goal_dsl_parse_verify_compile_and_cli_flags():
 
     assert eval_goal_predicate_distance(by_kind["goal_align_bbox"], f_init) > eval_goal_predicate_distance(by_kind["goal_align_bbox"], f_win)
     assert eval_goal_predicate_distance(by_kind["goal_align_bbox"], f_win_align) == 0.0
+    assert eval_goal_predicate_distance(by_kind["goal_align_bbox"], f_destroyed_align) == 128.0
 
     assert eval_goal_predicate_distance(by_kind["goal_sequence"], f_init) > 64.0
     assert eval_goal_predicate_distance(by_kind["goal_sequence"], f_mid) == 4.0

@@ -23,7 +23,7 @@ from dataclasses import dataclass, field
 import hashlib
 import math
 import re
-from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, Union
+from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Set, Tuple, Union
 
 import numpy as np
 from PIL import Image
@@ -35,14 +35,17 @@ from .arc3_system2 import (
     GOAL_DSL_KINDS,
     GOAL_DSL_SYSTEM_PROMPT,
     ObservedTransition,
+    abstract_goal_rule_to_roles,
     build_measured_guessed_briefing,
     eval_goal_predicate_distance,
     extract_grid_components,
     parse_dsl_hypotheses,
     render_annotated_blueprint,
+    resolve_goal_rule_colors,
     verify_goal_predicate,
     verify_hypothesis_retrodiction,
 )
+from .goal_distiller_v5 import CrossLevelRelationalGoalDistiller, format_topological_hud
 from .auto_finetune import (
     CandidateCompletion,
     DEFAULT_FORBIDDEN_SPLIT_TOKENS,
@@ -1035,6 +1038,7 @@ def _build_weighted_family_schedule(
     n_episodes: int,
     selected_families: Sequence[str],
     family_weights: Mapping[str, float],
+    allowed_families: Sequence[str] = MECHANIC_FAMILIES,
 ) -> List[str]:
     """
     Computes a deterministic, smoothly interleaved family schedule of length `n_episodes`
@@ -1045,13 +1049,14 @@ def _build_weighted_family_schedule(
     """
     n = int(n_episodes)
     selected = tuple(selected_families)
+    allowed = tuple(allowed_families)
     if n <= 0:
         return []
 
     for fam_key, raw_w in family_weights.items():
-        if fam_key not in MECHANIC_FAMILIES:
+        if fam_key not in allowed:
             raise ValueError(
-                f"Unknown mechanic_family '{fam_key}' in family_weights. Expected one of {MECHANIC_FAMILIES}."
+                f"Unknown mechanic_family '{fam_key}' in family_weights. Expected one of {allowed}."
             )
         w = float(raw_w)
         if not math.isfinite(w) or w <= 0.0:
@@ -2288,6 +2293,30 @@ def generate_fork_curriculum(
 _GOAL_DOMAIN_SALT: int = 0x474F414C  # "GOAL"
 
 
+def _infer_episode_moved_colors(
+    frames: Sequence[np.ndarray],
+    transitions: Sequence[ObservedTransition],
+) -> Set[int]:
+    if not frames:
+        return set()
+    bg_color = int(np.argmax(np.bincount(frames[0].ravel(), minlength=NUM_COLORS)))
+    moved: Set[int] = set()
+    for tr in transitions:
+        if tr.reset_occurred:
+            continue
+        pf, nf = tr.prev_frame, tr.next_frame
+        if pf is not None and nf is not None and pf.shape == nf.shape:
+            diff = pf != nf
+            if np.any(diff):
+                for c in np.unique(pf[diff]):
+                    if int(c) != bg_color:
+                        moved.add(int(c))
+                for c in np.unique(nf[diff]):
+                    if int(c) != bg_color:
+                        moved.add(int(c))
+    return moved
+
+
 def _build_goal_episode_briefing(
     *,
     current_frame: np.ndarray,
@@ -2298,13 +2327,22 @@ def _build_goal_episode_briefing(
     clock_ratio: float = 0.20,
     ontology_error: float = 0.45,
     max_tokens: int = 380,
+    ego_colors: Optional[Iterable[int]] = None,
+    moved_colors: Optional[Iterable[int]] = None,
 ) -> str:
     components = extract_grid_components(current_frame, max_components=8)
+    eff_moved = set(int(c) for c in moved_colors) if moved_colors is not None else _infer_episode_moved_colors(frames, transitions)
+    topo_hud = format_topological_hud(
+        current_frame,
+        ego_colors=ego_colors,
+        moved_colors=eff_moved if eff_moved else None,
+    )
     state_summary = {
         "level": 2,
         "step": len(transitions),
         "state_hash": transitions[-1].next_hash if transitions else _hash_grid(current_frame),
         "components": components,
+        "topo_hud": topo_hud,
         "phi_topo": 0.50,
         "e_target": 0.35,
         "ontology_error": float(ontology_error),
@@ -2320,19 +2358,23 @@ def _build_goal_episode_briefing(
         max_tokens=max_tokens,
         prior_win_summaries=list(prior_win_summaries),
         goal_dsl_mode=True,
+        grid_nope=current_frame,
     )
 
 
 def _goal_ep_clear(
     rng: np.random.Generator,
-) -> Tuple[List[np.ndarray], List[ObservedTransition], List[Tuple[float, Any]], List[str], List[str], List[str]]:
+) -> Tuple[List[np.ndarray], List[ObservedTransition], List[Tuple[float, Any]], List[str], List[str], Tuple[int, ...], Any]:
     colors = [int(c) for c in rng.choice(NUM_COLORS, size=4, replace=False)]
     bg, c_tgt, c_decoy, c_wall = colors[0], colors[1], colors[2], colors[3]
+    use_click = bool(rng.integers(0, 2) == 0)
     a_act = int(rng.integers(1, 5))
 
     base = np.full((GRID_HEIGHT, GRID_WIDTH), bg, dtype=np.int32)
-    _draw_rect(base, int(rng.integers(4, 12)), int(rng.integers(44, 54)), 4, 6, c_wall)
-    _draw_rect(base, int(rng.integers(46, 56)), int(rng.integers(6, 18)), 3, 3, c_decoy)
+    wall_y, wall_x = int(rng.integers(4, 12)), int(rng.integers(44, 54))
+    dec_y, dec_x = int(rng.integers(46, 56)), int(rng.integers(6, 18))
+    _draw_rect(base, wall_y, wall_x, 4, 6, c_wall)
+    _draw_rect(base, dec_y, dec_x, 3, 3, c_decoy)
 
     strip_y = int(rng.integers(18, 38))
     strip_x = int(rng.integers(8, 30))
@@ -2345,32 +2387,43 @@ def _goal_ep_clear(
             _draw_rect(fr, py, px, ph, pw, c_tgt)
         frames.append(fr)
 
+    step_actions: List[Any] = [
+        (6, patches[t][1] + 1, patches[t][0] + 1) if use_click else a_act
+        for t in range(3)
+    ]
     transitions = [
         _make_observed_transition(
             frames[t],
             frames[t + 1],
-            a_act,
+            step_actions[t],
             context_tag="clear_target",
             outcome_tag="level_up" if t == 2 else "delta_neg",
             level_advanced=(t == 2),
         )
         for t in range(3)
     ]
-    alt = [a for a in (1, 2, 3, 4) if a != a_act]
-    cands = [(0.60, a_act), (0.20, alt[0]), (0.12, alt[1]), (0.08, alt[2])]
-    prior_win = [f"L1 won: color {c_tgt} cleared 27->0 px; static colors {c_decoy},{c_wall}"]
+    if use_click:
+        cands: List[Tuple[float, Any]] = [
+            (0.60, step_actions[2]),
+            (0.20, (6, dec_x + 1, dec_y + 1)),
+            (0.12, (6, wall_x + 2, wall_y + 2)),
+            (0.08, a_act),
+        ]
+    else:
+        alt = [a for a in (1, 2, 3, 4) if a != a_act]
+        cands = [(0.60, a_act), (0.20, alt[0]), (0.12, alt[1]), (0.08, alt[2])]
     positives = [f"@goal_clear(color={c_tgt})"]
     hard_negatives = [
         f"@goal_clear(color={c_decoy})",
         f"@goal_clear(color={c_wall})",
         f"@goal_clear(color={bg})",
     ]
-    return frames, transitions, cands, prior_win, positives, hard_negatives
+    return frames, transitions, cands, positives, hard_negatives, (), step_actions[-1]
 
 
 def _goal_ep_contact(
     rng: np.random.Generator,
-) -> Tuple[List[np.ndarray], List[ObservedTransition], List[Tuple[float, Any]], List[str], List[str], List[str]]:
+) -> Tuple[List[np.ndarray], List[ObservedTransition], List[Tuple[float, Any]], List[str], List[str], Tuple[int, ...], Any]:
     colors = [int(c) for c in rng.choice(NUM_COLORS, size=4, replace=False)]
     bg, c_ego, c_beacon, c_decoy = colors[0], colors[1], colors[2], colors[3]
 
@@ -2379,25 +2432,24 @@ def _goal_ep_contact(
     uy, ux, a_move = directions[int(rng.integers(0, 4))]
     stride = 3
 
-    # Place beacon near center; ego starts 3 strides away and docks flush against beacon on step 3
+    # Place 3x3 beacon near center; ego starts 3 strides away and docks flush against beacon on step 3
     by = int(rng.integers(24, 40))
     bx = int(rng.integers(24, 40))
-    # Final ego top-left (3x3) adjacent to 3x3 beacon at [by..by+2, bx..bx+2]
     fy = by - 3 * uy
     fx = bx - 3 * ux
     sy = fy - 3 * stride * uy
     sx = fx - 3 * stride * ux
 
-    # Decoy placed behind ego's starting point so moving toward beacon strictly increases distance to decoy
-    dy_dec = max(2, min(GRID_HEIGHT - 6, sy - 6 * uy))
-    dx_dec = max(2, min(GRID_WIDTH - 6, sx - 6 * ux))
-    if _rects_overlap(dy_dec, dx_dec, 3, 3, sy, sx, 3, 3):
-        dy_dec = 2 if uy >= 0 else GRID_HEIGHT - 5
-        dx_dec = 2 if ux >= 0 else GRID_WIDTH - 5
+    # 4x4 decoy placed behind ego's starting point so beacon (9 px) < decoy (16 px) cleanly
+    dy_dec = max(2, min(GRID_HEIGHT - 7, sy - 6 * uy))
+    dx_dec = max(2, min(GRID_WIDTH - 7, sx - 6 * ux))
+    if _rects_overlap(dy_dec, dx_dec, 4, 4, sy, sx, 3, 3):
+        dy_dec = 2 if uy >= 0 else GRID_HEIGHT - 6
+        dx_dec = 2 if ux >= 0 else GRID_WIDTH - 6
 
     base = np.full((GRID_HEIGHT, GRID_WIDTH), bg, dtype=np.int32)
     _draw_rect(base, by, bx, 3, 3, c_beacon)
-    _draw_rect(base, dy_dec, dx_dec, 3, 3, c_decoy)
+    _draw_rect(base, dy_dec, dx_dec, 4, 4, c_decoy)
 
     frames: List[np.ndarray] = []
     for t in range(4):
@@ -2418,32 +2470,31 @@ def _goal_ep_contact(
     ]
     alt = [a for a in (1, 2, 3, 4) if a != a_move]
     cands = [(0.62, a_move), (0.16, alt[0]), (0.12, alt[1]), (0.10, alt[2])]
-    prior_win = [f"L1 won: color {c_ego} reached contact with {c_beacon} (dist 9->0); moved away from {c_decoy}"]
     positives = [f"@goal_contact(color_a={c_ego}, color_b={c_beacon})"]
     hard_negatives = [
         f"@goal_contact(color_a={c_ego}, color_b={c_decoy})",
         f"@goal_contact(color_a={c_beacon}, color_b={c_decoy})",
         f"@goal_clear(color={c_ego})",
     ]
-    return frames, transitions, cands, prior_win, positives, hard_negatives
+    return frames, transitions, cands, positives, hard_negatives, (c_ego,), a_move
 
 
 def _goal_ep_match_color_count(
     rng: np.random.Generator,
-) -> Tuple[List[np.ndarray], List[ObservedTransition], List[Tuple[float, Any]], List[str], List[str], List[str]]:
+) -> Tuple[List[np.ndarray], List[ObservedTransition], List[Tuple[float, Any]], List[str], List[str], Tuple[int, ...], Any]:
     colors = [int(c) for c in rng.choice(NUM_COLORS, size=4, replace=False)]
     bg, c_paint, c_ref, c_decoy = colors[0], colors[1], colors[2], colors[3]
+    use_click = bool(rng.integers(0, 2) == 0)
     a_act = int(rng.integers(1, 5))
 
     base = np.full((GRID_HEIGHT, GRID_WIDTH), bg, dtype=np.int32)
-    # Static c_ref has 4 blocks (36 px); static c_decoy has 1 block (9 px)
     ref_y = int(rng.integers(6, 16))
     ref_x0 = int(rng.integers(6, 26))
     for k in range(4):
         _draw_rect(base, ref_y, ref_x0 + k * 6, 3, 3, c_ref)
-    _draw_rect(base, int(rng.integers(48, 56)), int(rng.integers(44, 56)), 3, 3, c_decoy)
+    dec_y, dec_x = int(rng.integers(48, 56)), int(rng.integers(44, 56))
+    _draw_rect(base, dec_y, dec_x, 3, 3, c_decoy)
 
-    # Active c_paint grows 1 -> 2 -> 3 -> 4 blocks (9 -> 18 -> 27 -> 36 px) to match c_ref (diverging from c_decoy!)
     act_y = int(rng.integers(26, 38))
     act_x0 = int(rng.integers(6, 26))
     slots = [(act_y, act_x0 + k * 6, 3, 3) for k in range(4)]
@@ -2455,66 +2506,104 @@ def _goal_ep_match_color_count(
             _draw_rect(fr, py, px, ph, pw, c_paint)
         frames.append(fr)
 
+    step_actions: List[Any] = [
+        (6, slots[t + 1][1] + 1, slots[t + 1][0] + 1) if use_click else a_act
+        for t in range(3)
+    ]
     transitions = [
         _make_observed_transition(
             frames[t],
             frames[t + 1],
-            a_act,
+            step_actions[t],
             context_tag="match_count_spawn",
             outcome_tag="level_up" if t == 2 else "delta_pos",
             level_advanced=(t == 2),
         )
         for t in range(3)
     ]
-    alt = [a for a in (1, 2, 3, 4) if a != a_act]
-    cands = [(0.58, a_act), (0.18, alt[0]), (0.14, alt[1]), (0.10, alt[2])]
-    prior_win = [f"L1 won: color {c_paint} matched {c_ref} count (9->36 == 36 px); diverged from {c_decoy} (9 px)"]
+    if use_click:
+        cands: List[Tuple[float, Any]] = [
+            (0.58, step_actions[2]),
+            (0.18, (6, ref_x0 + 1, ref_y + 1)),
+            (0.14, (6, dec_x + 1, dec_y + 1)),
+            (0.10, a_act),
+        ]
+    else:
+        alt = [a for a in (1, 2, 3, 4) if a != a_act]
+        cands = [(0.58, a_act), (0.18, alt[0]), (0.14, alt[1]), (0.10, alt[2])]
     positives = [f"@goal_match_color_count(color_a={c_paint}, color_b={c_ref})"]
     hard_negatives = [
         f"@goal_match_color_count(color_a={c_paint}, color_b={c_decoy})",
         f"@goal_match_color_count(color_a={c_ref}, color_b={c_decoy})",
         f"@goal_clear(color={c_paint})",
     ]
-    return frames, transitions, cands, prior_win, positives, hard_negatives
+    return frames, transitions, cands, positives, hard_negatives, (), step_actions[-1]
 
 
 def _goal_ep_merge(
     rng: np.random.Generator,
-) -> Tuple[List[np.ndarray], List[ObservedTransition], List[Tuple[float, Any]], List[str], List[str], List[str]]:
-    colors = [int(c) for c in rng.choice(NUM_COLORS, size=4, replace=False)]
-    bg, c_frag, c_decoy, c_wall = colors[0], colors[1], colors[2], colors[3]
+) -> Tuple[List[np.ndarray], List[ObservedTransition], List[Tuple[float, Any]], List[str], List[str], Tuple[int, ...], Any]:
+    colors = [int(c) for c in rng.choice(NUM_COLORS, size=5, replace=False)]
+    bg, c_frag, c_decoy_2cc, c_decoy_3cc, c_wall = colors[0], colors[1], colors[2], colors[3], colors[4]
 
     horiz = bool(rng.integers(0, 2) == 0)
+    three_frag_bridge = bool(rng.integers(0, 2) == 0)
     a_move = 4 if horiz else 2
     stride = 3
 
     base = np.full((GRID_HEIGHT, GRID_WIDTH), bg, dtype=np.int32)
-    # Static 2-component c_decoy and static 1-component c_wall
-    _draw_rect(base, 4, 4, 3, 3, c_decoy)
-    _draw_rect(base, 4, 16, 3, 3, c_decoy)
+    # Multi-fragment static distractors: 2-component decoy + 3-component decoy + 1-component wall
+    _draw_rect(base, 4, 4, 3, 3, c_decoy_2cc)
+    _draw_rect(base, 4, 14, 3, 3, c_decoy_2cc)
+    _draw_rect(base, 52, 4, 2, 2, c_decoy_3cc)
+    _draw_rect(base, 52, 12, 2, 2, c_decoy_3cc)
+    _draw_rect(base, 52, 20, 2, 2, c_decoy_3cc)
     _draw_rect(base, 54, 46, 4, 8, c_wall)
 
-    if horiz:
-        y0 = int(rng.integers(20, 42))
-        anchor_x = int(rng.integers(32, 48))
-        # Moving 3x3 fragment starts 3 strides left of touching anchor_x (final x = anchor_x - 3)
-        start_x = anchor_x - 3 - 3 * stride
-        _draw_rect(base, y0, anchor_x, 3, 3, c_frag)
-        frames = []
-        for t in range(4):
-            fr = base.copy()
-            _draw_rect(fr, y0, start_x + t * stride, 3, 3, c_frag)
-            frames.append(fr)
+    if three_frag_bridge:
+        if horiz:
+            y0 = int(rng.integers(24, 39))
+            gap_x = int(rng.integers(32, 49))
+            start_x = gap_x - 3 * stride
+            _draw_rect(base, y0 - 3, gap_x, 3, 3, c_frag)
+            _draw_rect(base, y0 + 3, gap_x, 3, 3, c_frag)
+            frames = []
+            for t in range(4):
+                fr = base.copy()
+                _draw_rect(fr, y0, start_x + t * stride, 3, 3, c_frag)
+                frames.append(fr)
+        else:
+            x0 = int(rng.integers(24, 41))
+            gap_y = int(rng.integers(32, 45))
+            start_y = gap_y - 3 * stride
+            _draw_rect(base, gap_y, x0 - 3, 3, 3, c_frag)
+            _draw_rect(base, gap_y, x0 + 3, 3, 3, c_frag)
+            frames = []
+            for t in range(4):
+                fr = base.copy()
+                _draw_rect(fr, start_y + t * stride, x0, 3, 3, c_frag)
+                frames.append(fr)
     else:
-        x0 = int(rng.integers(20, 42))
-        anchor_y = int(rng.integers(32, 46))
-        start_y = anchor_y - 3 - 3 * stride
-        _draw_rect(base, anchor_y, x0, 3, 3, c_frag)
-        frames = []
-        for t in range(4):
-            fr = base.copy()
-            _draw_rect(fr, start_y + t * stride, x0, 3, 3, c_frag)
-            frames.append(fr)
+        if horiz:
+            y0 = int(rng.integers(20, 42))
+            anchor_x = int(rng.integers(32, 48))
+            start_x = anchor_x - 3 - 3 * stride
+            _draw_rect(base, y0, anchor_x, 3, 3, c_frag)
+            frames = []
+            for t in range(4):
+                fr = base.copy()
+                _draw_rect(fr, y0, start_x + t * stride, 3, 3, c_frag)
+                frames.append(fr)
+        else:
+            x0 = int(rng.integers(20, 42))
+            anchor_y = int(rng.integers(32, 46))
+            start_y = anchor_y - 3 - 3 * stride
+            _draw_rect(base, anchor_y, x0, 3, 3, c_frag)
+            frames = []
+            for t in range(4):
+                fr = base.copy()
+                _draw_rect(fr, start_y + t * stride, x0, 3, 3, c_frag)
+                frames.append(fr)
 
     transitions = [
         _make_observed_transition(
@@ -2529,21 +2618,27 @@ def _goal_ep_merge(
     ]
     alt = [a for a in (1, 2, 3, 4) if a != a_move]
     cands = [(0.60, a_move), (0.18, alt[0]), (0.12, alt[1]), (0.10, alt[2])]
-    prior_win = [f"L1 won: color {c_frag} merged 2->1 connected components; static {c_decoy} kept 2 components"]
     positives = [f"@goal_merge(color={c_frag})"]
     hard_negatives = [
-        f"@goal_merge(color={c_decoy})",
+        f"@goal_merge(color={c_decoy_2cc})",
+        f"@goal_merge(color={c_decoy_3cc})",
         f"@goal_clear(color={c_frag})",
         f"@goal_merge(color={bg})",
     ]
-    return frames, transitions, cands, prior_win, positives, hard_negatives
+    return frames, transitions, cands, positives, hard_negatives, (), a_move
 
 
 def _goal_ep_align_bbox(
     rng: np.random.Generator,
-) -> Tuple[List[np.ndarray], List[ObservedTransition], List[Tuple[float, Any]], List[str], List[str], List[str]]:
-    colors = [int(c) for c in rng.choice(NUM_COLORS, size=4, replace=False)]
-    bg, c_piece, c_frame, c_decoy = colors[0], colors[1], colors[2], colors[3]
+) -> Tuple[List[np.ndarray], List[ObservedTransition], List[Tuple[float, Any]], List[str], List[str], Tuple[int, ...], Any]:
+    colors = [int(c) for c in rng.choice(NUM_COLORS, size=5, replace=False)]
+    bg, c_piece, c_frame, c_decoy_frame, c_decoy_block = (
+        colors[0],
+        colors[1],
+        colors[2],
+        colors[3],
+        colors[4],
+    )
 
     directions = [(-1, 0, 1), (1, 0, 2), (0, -1, 3), (0, 1, 4)]
     uy, ux, a_move = directions[int(rng.integers(0, 4))]
@@ -2554,19 +2649,27 @@ def _goal_ep_align_bbox(
     sy = gy - 3 * stride * uy
     sx = gx - 3 * stride * ux
 
-    # Decoy placed behind starting point so piece moves strictly AWAY from decoy
-    dy_dec = max(3, min(GRID_HEIGHT - 4, sy - 6 * uy))
-    dx_dec = max(3, min(GRID_WIDTH - 4, sx - 6 * ux))
-    if abs(dy_dec - sy) <= 4 and abs(dx_dec - sx) <= 4:
+    # Decoy 4-corner frame placed strictly behind starting point so piece moves AWAY from decoy frame
+    dy_dec = max(4, min(GRID_HEIGHT - 5, sy - 7 * uy))
+    dx_dec = max(4, min(GRID_WIDTH - 5, sx - 7 * ux))
+    if abs(dy_dec - sy) < 6 and abs(dx_dec - sx) < 6:
         dy_dec = 4 if uy >= 0 else GRID_HEIGHT - 5
         dx_dec = 4 if ux >= 0 else GRID_WIDTH - 5
 
+    # Additional static 3x3 decoy block placed in a guaranteed disjoint far corner
+    blk_y = 3 if (gy > 20 and dy_dec > 10 and sy > 10) else 57
+    blk_x = 3 if (gx > 20 and dx_dec > 10 and sx > 10) else 57
+
     base = np.full((GRID_HEIGHT, GRID_WIDTH), bg, dtype=np.int32)
-    # 4 corner pins of 5x5 bbox [gy-2..gy+2, gx-2..gx+2] (disjoint from the plus-cross piece!)
+    # Target 4-corner 1x1 pins forming 5x5 bbox [gy-2..gy+2, gx-2..gx+2] (disjoint from plus-cross piece)
     for oy in (-2, 2):
         for ox in (-2, 2):
             base[gy + oy, gx + ox] = c_frame
-    _draw_rect(base, dy_dec - 1, dx_dec - 1, 3, 3, c_decoy)
+    # Decoy 4-corner 1x1 pin frame forming a competing 5x5 bbox behind start
+    for oy in (-2, 2):
+        for ox in (-2, 2):
+            base[dy_dec + oy, dx_dec + ox] = c_decoy_frame
+    _draw_rect(base, blk_y, blk_x, 3, 3, c_decoy_block)
 
     def _draw_cross(fr: np.ndarray, cy: int, cx: int) -> None:
         fr[cy - 2 : cy + 3, cx] = c_piece
@@ -2591,28 +2694,26 @@ def _goal_ep_align_bbox(
     ]
     alt = [a for a in (1, 2, 3, 4) if a != a_move]
     cands = [(0.62, a_move), (0.16, alt[0]), (0.12, alt[1]), (0.10, alt[2])]
-    prior_win = [f"L1 won: color {c_piece} bbox aligned exactly with {c_frame} (L1 18->0); moved away from {c_decoy}"]
     positives = [f"@goal_align_bbox(color_a={c_piece}, color_b={c_frame})"]
     hard_negatives = [
-        f"@goal_align_bbox(color_a={c_piece}, color_b={c_decoy})",
-        f"@goal_align_bbox(color_a={c_frame}, color_b={c_decoy})",
+        f"@goal_align_bbox(color_a={c_piece}, color_b={c_decoy_frame})",
+        f"@goal_align_bbox(color_a={c_frame}, color_b={c_decoy_frame})",
         f"@goal_clear(color={c_piece})",
     ]
-    return frames, transitions, cands, prior_win, positives, hard_negatives
+    return frames, transitions, cands, positives, hard_negatives, (c_piece,), a_move
 
 
 def _goal_ep_sequence(
     rng: np.random.Generator,
-) -> Tuple[List[np.ndarray], List[ObservedTransition], List[Tuple[float, Any]], List[str], List[str], List[str]]:
+) -> Tuple[List[np.ndarray], List[ObservedTransition], List[Tuple[float, Any]], List[str], List[str], Tuple[int, ...], Any]:
     colors = [int(c) for c in rng.choice(NUM_COLORS, size=5, replace=False)]
     bg, c_first, c_second, c_grow, c_wall = colors[0], colors[1], colors[2], colors[3], colors[4]
+    use_click = bool(rng.integers(0, 2) == 0)
     a_act = int(rng.integers(1, 5))
 
     base = np.full((GRID_HEIGHT, GRID_WIDTH), bg, dtype=np.int32)
     _draw_rect(base, 4, 48, 4, 6, c_wall)
 
-    # Two 3x3 patches of c_first cleared on steps 0..1, then two 3x3 patches of c_second cleared on steps 2..3;
-    # meanwhile an auxiliary progress bar c_grow spawns +1 block per step (strictly fails @goal_clear/@goal_sequence)
     y1 = int(rng.integers(12, 22))
     y2 = int(rng.integers(28, 38))
     yg = int(rng.integers(46, 56))
@@ -2621,7 +2722,6 @@ def _goal_ep_sequence(
     second_slots = [(y2, x0, 3, 3), (y2, x0 + 8, 3, 3)]
     grow_slots = [(yg, x0 + k * 6, 3, 3) for k in range(5)]
 
-    # (n_first_rem, n_second_rem, n_grow)
     schedule = [(2, 2, 1), (1, 2, 2), (0, 2, 3), (0, 1, 4), (0, 0, 5)]
     frames: List[np.ndarray] = []
     for n1, n2, ng in schedule:
@@ -2634,29 +2734,41 @@ def _goal_ep_sequence(
             _draw_rect(fr, py, px, ph, pw, c_grow)
         frames.append(fr)
 
+    click_targets = [
+        (6, first_slots[1][1] + 1, first_slots[1][0] + 1),
+        (6, first_slots[0][1] + 1, first_slots[0][0] + 1),
+        (6, second_slots[1][1] + 1, second_slots[1][0] + 1),
+        (6, second_slots[0][1] + 1, second_slots[0][0] + 1),
+    ]
+    step_actions: List[Any] = [click_targets[t] if use_click else a_act for t in range(4)]
     transitions = [
         _make_observed_transition(
             frames[t],
             frames[t + 1],
-            a_act,
+            step_actions[t],
             context_tag="clear_first" if t < 2 else "clear_second",
             outcome_tag="level_up" if t == 3 else "delta_neg",
             level_advanced=(t == 3),
         )
         for t in range(4)
     ]
-    alt = [a for a in (1, 2, 3, 4) if a != a_act]
-    cands = [(0.60, a_act), (0.16, alt[0]), (0.14, alt[1]), (0.10, alt[2])]
-    prior_win = [
-        f"L1 won: cleared color {c_first} (18->0) first, then cleared color {c_second} (18->0); {c_grow} grew 9->45"
-    ]
+    if use_click:
+        cands: List[Tuple[float, Any]] = [
+            (0.60, step_actions[3]),
+            (0.16, (6, grow_slots[0][1] + 1, grow_slots[0][0] + 1)),
+            (0.14, (6, 50, 6)),
+            (0.10, a_act),
+        ]
+    else:
+        alt = [a for a in (1, 2, 3, 4) if a != a_act]
+        cands = [(0.60, a_act), (0.16, alt[0]), (0.14, alt[1]), (0.10, alt[2])]
     positives = [f"@goal_sequence(first_color={c_first}, then_color={c_second})"]
     hard_negatives = [
         f"@goal_sequence(first_color={c_grow}, then_color={c_wall})",
         f"@goal_clear(color={c_grow})",
         f"@goal_clear(color={c_wall})",
     ]
-    return frames, transitions, cands, prior_win, positives, hard_negatives
+    return frames, transitions, cands, positives, hard_negatives, (), step_actions[-1]
 
 
 _GOAL_FAMILY_DISPATCH = {
@@ -2669,6 +2781,24 @@ _GOAL_FAMILY_DISPATCH = {
 }
 
 
+def _permute_non_bg_palette(
+    frames: Sequence[np.ndarray],
+    rng: np.random.Generator,
+) -> Tuple[List[np.ndarray], Dict[int, int]]:
+    """Applies a random non-identity S16 permutation over non-background colors."""
+    bg = int(np.argmax(np.bincount(frames[0].ravel(), minlength=NUM_COLORS)))
+    non_bg = [c for c in range(NUM_COLORS) if c != bg]
+    perm_vals = [int(c) for c in rng.permutation(non_bg)]
+    if perm_vals == non_bg and len(perm_vals) >= 2:
+        perm_vals[0], perm_vals[1] = perm_vals[1], perm_vals[0]
+    lut = np.arange(NUM_COLORS, dtype=np.int32)
+    cmap: Dict[int, int] = {bg: bg}
+    for src, dst in zip(non_bg, perm_vals):
+        lut[src] = dst
+        cmap[src] = dst
+    return [lut[fr] for fr in frames], cmap
+
+
 def generate_goal_dsl_curriculum(
     n_episodes: int = 600,
     seed: int = 2026,
@@ -2677,17 +2807,19 @@ def generate_goal_dsl_curriculum(
     render_blueprints: bool = False,
     blueprint_size: int = 256,
     families: Optional[Sequence[str]] = None,
+    family_weights: Optional[Mapping[str, float]] = None,
+    include_role_variants: bool = True,
 ) -> List[SyntheticCurriculumEpisode]:
     """
     Generates `n_episodes` zero-leakage synthetic 64x64 16-color grid-POMDP episodes across all
-    6 DarkSnail v0.5 executable `@goal_*` primitives (`goal_clear`, `goal_contact`,
+    6 DarkSnail v0.5/v0.6 executable `@goal_*` primitives (`goal_clear`, `goal_contact`,
     `goal_match_color_count`, `goal_merge`, `goal_align_bbox`, `goal_sequence`).
 
-    Strictly enforces `_validate_split_and_source_tag(split)` (zero ARC-AGI-3 leakage),
-    pre-verifies 100% of positive `@goal_*` completions (`ok=True, acc==1.0`, `h(F_win) == 0 < h(F_init)`)
-    and 100% rejection of hard-negative completions via `verify_hypothesis_retrodiction(..., strict_retrodiction=True)`
-    (which dispatches `@goal_*` to `verify_goal_predicate`), and returns `SyntheticCurriculumEpisode`
-    records directly compatible with `episodes_to_candidates` / `VerifierGatedAutoTuner` / `Stiefel-LoRA`.
+    - Supports optional `family_weights` (e.g. `{"goal_merge": 2.0, "goal_align_bbox": 2.0}`)
+      on `"train"` splits while keeping `"val"` strictly uniform across `selected` families.
+    - Injects `format_topological_hud` into every episode briefing to match live ARC-AGI-3 prompts.
+    - When `include_role_variants=True`, appends 100%-verified palette-shifted S16 role-transfer
+      positives (`verify_goal_predicate` + `h(F_win) == 0 < h(F_init)`).
     """
     norm_split = str(split).strip().lower()
     source_tag = _validate_split_and_source_tag(norm_split)
@@ -2706,21 +2838,93 @@ def generate_goal_dsl_curriculum(
     if n == 0:
         return []
 
+    if norm_split == "train" and family_weights is not None:
+        family_schedule = _build_weighted_family_schedule(
+            n_episodes=n,
+            selected_families=selected,
+            family_weights=family_weights,
+            allowed_families=GOAL_MECHANIC_FAMILIES,
+        )
+    else:
+        family_schedule = [selected[idx % len(selected)] for idx in range(n)]
+
     split_salt = 0 if norm_split == "train" else VAL_SEED_OFFSET
     bp_size = max(64, int(blueprint_size))
     episodes: List[SyntheticCurriculumEpisode] = []
 
-    for idx in range(n):
-        fam = selected[idx % len(selected)]
+    for idx, fam in enumerate(family_schedule):
         ss = np.random.SeedSequence([int(seed), split_salt, _GOAL_DOMAIN_SALT, int(idx)])
         rng = np.random.default_rng(ss)
 
-        frames, transitions, cands, prior_win_summaries, positives, hard_negatives = (
+        frames, transitions, cands, positives, hard_negatives, ego_c, win_act = (
             _GOAL_FAMILY_DISPATCH[fam](rng)
         )
+        moved_c = _infer_episode_moved_colors(frames, transitions)
+        ego_arg = ego_c if ego_c else None
+
+        # Build coded PRIOR_LEVEL_WINS from a distinct synthetic Level-1 palette (zero English target leakage!)
+        l1_frames, l1_cmap = _permute_non_bg_palette([frames[0], frames[-2], frames[-1]], rng)
+        l1_ego = tuple(l1_cmap[c] for c in ego_c) if ego_c else None
+        l1_distiller = CrossLevelRelationalGoalDistiller(enable_role_predicates=False)
+        l1_distiller.record_level_win(
+            l1_frames[0],
+            l1_frames[1],
+            win_act,
+            l1_frames[2],
+            level_idx=1,
+            ego_colors=l1_ego,
+        )
+        prior_win_summaries: List[Any] = l1_distiller.get_prior_win_summaries(max_wins=1)
+        prior_l1_win_pair = [(l1_frames[0], l1_frames[2])]
+
+        # Role-transfer positive (strictly S16-equivariant via color_first_yx; verified directly)
+        if include_role_variants and positives:
+            base_parsed = parse_dsl_hypotheses(positives[0])
+            if base_parsed:
+                role_rule = abstract_goal_rule_to_roles(
+                    base_parsed[0],
+                    frames[0],
+                    ego_colors=ego_arg,
+                    moved_colors=moved_c if moved_c else None,
+                )
+                if role_rule is not None and role_rule.raw not in positives:
+                    positives.append(role_rule.raw)
 
         # Strictly verify 100% of positives and 100% rejection of hard negatives
         for pos_txt in positives:
+            parsed_pos = parse_dsl_hypotheses(pos_txt)
+            if not parsed_pos:
+                raise RuntimeError(f"[{fam} #{idx}] Unparseable positive goal DSL: {pos_txt!r}")
+            for r in parsed_pos:
+                is_role_r = any(k in r.params for k in ("role", "role_a", "role_b", "first_role", "then_role"))
+                ok_g, acc_g, _ = verify_goal_predicate(
+                    r,
+                    transitions,
+                    prior_win_transitions=prior_l1_win_pair if is_role_r else None,
+                    ego_colors=ego_arg,
+                    moved_colors=moved_c if moved_c else None,
+                    reference_frame=frames[0],
+                )
+                if not ok_g or abs(acc_g - 1.0) >= 1e-9:
+                    raise RuntimeError(
+                        f"[{fam} #{idx}] Positive goal DSL failed verify_goal_predicate: {pos_txt!r}"
+                    )
+                resolved_r = resolve_goal_rule_colors(
+                    r,
+                    frames[0],
+                    ego_colors=ego_arg,
+                    moved_colors=moved_c if moved_c else None,
+                )
+                if resolved_r is None:
+                    raise RuntimeError(
+                        f"[{fam} #{idx}] Positive goal DSL failed color resolution: {pos_txt!r}"
+                    )
+                h_init = eval_goal_predicate_distance(resolved_r, frames[0])
+                h_win = eval_goal_predicate_distance(resolved_r, frames[-1])
+                if not (h_win == 0.0 and h_win < h_init):
+                    raise RuntimeError(
+                        f"[{fam} #{idx}] Goal heuristic invariant violated: h_init={h_init}, h_win={h_win}"
+                    )
             ok, verified, rejected, _ = _verify_completion_strict(
                 pos_txt, transitions, strict_retrodiction=True
             )
@@ -2728,13 +2932,6 @@ def generate_goal_dsl_curriculum(
                 raise RuntimeError(
                     f"[{fam} #{idx}] Positive goal DSL failed strict verification: {pos_txt!r}"
                 )
-            for r in verified:
-                h_init = eval_goal_predicate_distance(r, frames[0])
-                h_win = eval_goal_predicate_distance(r, frames[-1])
-                if not (h_win == 0.0 and h_win < h_init):
-                    raise RuntimeError(
-                        f"[{fam} #{idx}] Goal heuristic invariant violated: h_init={h_init}, h_win={h_win}"
-                    )
 
         for neg_txt in hard_negatives:
             parsed = parse_dsl_hypotheses(neg_txt)
@@ -2748,19 +2945,25 @@ def generate_goal_dsl_curriculum(
                     f"[{fam} #{idx}] Hard-negative goal DSL unexpectedly passed verification: {neg_txt!r}"
                 )
 
-        # Represent the state right before winning (frames[-2]) or final win state for blueprint/briefing
+        # Mid-level briefing state (`frames[-2]`) with ONLY mid-level transitions (`transitions[:-1]`,
+        # all `level_advanced=False` so ZERO future `WIN` tag leaks into `TRANS`!).
         rep_frame = frames[-2] if len(frames) >= 2 else frames[-1]
+        mid_frames = frames[:-1] if len(frames) >= 2 else frames
+        mid_transitions = transitions[:-1] if len(transitions) >= 2 else transitions
+        mid_moved = _infer_episode_moved_colors(mid_frames, mid_transitions)
         blueprint = (
             render_annotated_blueprint(rep_frame, size=bp_size) if render_blueprints else None
         )
         briefing_text = _build_goal_episode_briefing(
             current_frame=rep_frame,
-            frames=frames,
-            transitions=transitions,
+            frames=mid_frames,
+            transitions=mid_transitions,
             candidate_actions=cands,
             prior_win_summaries=prior_win_summaries,
             clock_ratio=float(rng.uniform(0.15, 0.45)),
             ontology_error=float(rng.uniform(0.30, 0.70)),
+            ego_colors=ego_arg,
+            moved_colors=mid_moved if mid_moved else moved_c,
         )
 
         ep_id = f"syn_goal_{norm_split}_{fam}_{idx:05d}"
