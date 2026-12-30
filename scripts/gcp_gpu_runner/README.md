@@ -1,6 +1,6 @@
 # DarkSnail GCP GPU Runner (`Cloud Run Jobs` & `Spot GCE VMs`)
 
-Headless GPU execution harness for DarkSnail Jupyter notebooks (including [`notebooks/darksnail_v07_falsification_click_colab.ipynb`](../../notebooks/darksnail_v07_falsification_click_colab.ipynb) and [`notebooks/darksnail_v06_macro_causal_colab.ipynb`](../../notebooks/darksnail_v06_macro_causal_colab.ipynb)) on Google Cloud Platform (GCP), engineered to run `google/gemma-4-31B-it` (`bfloat16`, ~62 GiB weights) cleanly on **Cloud Run `1x NVIDIA RTX PRO 6000 (96 GiB)`** with zero `tmpfs` overflow.
+Headless GPU execution harness for DarkSnail Jupyter notebooks (including [`notebooks/darksnail_v08_best_of_k_click_colab.ipynb`](../../notebooks/darksnail_v08_best_of_k_click_colab.ipynb) and archived [`v0.7.0`](../../notebooks/darksnail_v07_falsification_click_colab.ipynb) / [`v0.6.0`](../../notebooks/darksnail_v06_macro_causal_colab.ipynb) suites) on Google Cloud Platform (GCP), engineered to run `google/gemma-4-31B-it` (`bfloat16`, ~62 GiB weights) cleanly on **Cloud Run `1x NVIDIA RTX PRO 6000 (96 GiB)`** with zero `tmpfs` overflow.
 
 > [!IMPORTANT]
 > **Pre-Flight Checks Before Running Any Command Below**
@@ -57,8 +57,9 @@ gcloud builds submit \
 
 1. **Zero `tmpfs` Overflow (`tmpfs_delta < 64 MiB`):** Cloud Run's writable container filesystem is an in-memory `tmpfs` shared with RAM. Downloading `google/gemma-4-31B-it` (`~62 GiB` in `bfloat16`) into `/tmp` or `~/.cache/huggingface` will immediately OOM-kill the job. Mounting a regional GCS bucket read-only at `/mnt/models` via `gcsfuse.run.googleapis.com` streams shards straight into the RTX PRO 6000's 96 GiB VRAM with `< 64 MiB` `tmpfs` delta.
 2. **Two-Phase Checkpoint Reuse & Output Isolation:**
-   - **Phase 1 (`job_v07_phase1.template.yaml`):** Runs **only** 8-family `v0.7.0` Goal-DSL `Stiefel-LoRA` training (`RUN_GOAL_LORA_TRAIN=true`, `RUN_EVAL_ARMS=false`, `ALLOW_GATE3_OVERRIDE=0`), enforces strict Gate 3 (`clean_pass >= 0.88`, `per_family_min >= 0.80`, `total_parsed_rules <= 84`, `val_loss_after <= 0.15`, `0` rollbacks), and archives `gemma4_arc3_v07_goal_dsl_stiefel_lora.safetensors` + `SHA256SUMS.txt` + receipts to `gs://<BUCKET>/darksnail-runs/v07-phase1`.
-   - **Phase 2 (`job_v07_phase2.template.yaml`):** Reuses the verified Phase-1 checkpoint directly from read-only GCS FUSE (`PRETRAINED_V07_LORA_PATH=/mnt/models/darksnail-runs/<PHASE1_RUN>/gemma4_arc3_v07_goal_dsl_stiefel_lora.safetensors`, `RUN_GOAL_LORA_TRAIN=false`, `RUN_EVAL_ARMS=true`) and writes the 4-arm 25-game / 183-level ablation receipts to a **dedicated** prefix (`gs://<BUCKET>/darksnail-runs/v07-phase2`) so Phase-1 artifacts are never overwritten.
+   - **Phase 1 (`job_v08_phase1.template.yaml`, or `job_v07_phase1.template.yaml`):** Runs **only** 8-family Goal-DSL `Stiefel-LoRA` training (`RUN_GOAL_LORA_TRAIN=true`, `RUN_EVAL_ARMS=false`, `ALLOW_GATE3_OVERRIDE=0`), enforces convergence checks, and archives the `.safetensors` adapter + `SHA256SUMS.txt` + sanitized receipts to `gs://<BUCKET>/darksnail-runs/v08-phase1`.
+   - **Phase 2 (`job_v08_phase2.template.yaml`, or `job_v07_phase2.template.yaml`):** Reuses the verified Phase-1 checkpoint directly from read-only GCS FUSE (`/mnt/models/darksnail-runs/<PHASE1_RUN>/...safetensors`, `RUN_GOAL_LORA_TRAIN=false`, `RUN_EVAL_ARMS=true`) and writes the 4-arm 25-game / 183-level ablation receipts to a **dedicated** prefix (`gs://<BUCKET>/darksnail-runs/v08-phase2`) so Phase-1 artifacts are never overwritten.
+   - `run_headless_notebook.py` automatically scrubs concrete GCS bucket URIs to `gs://<BUCKET>/...` inside written `runner_receipt_*.json` artifacts while uploading to the real `--gcs-upload` destination at runtime.
 
 ### 2.1 Stage `google/gemma-4-31B-it` Once into a Regional GCS Bucket
 
@@ -94,28 +95,28 @@ sed -e "s|<PROJECT_ID>|${PROJECT_ID}|g" \
     -e "s|<PROJECT_NUMBER>|${PROJECT_NUMBER}|g" \
     -e "s|<REGION>|${REGION}|g" \
     -e "s|<BUCKET>|${BUCKET}|g" \
-    scripts/gcp_gpu_runner/job_v07_phase1.template.yaml > /tmp/job_v07_phase1.local.yaml
+    scripts/gcp_gpu_runner/job_v08_phase1.template.yaml > /tmp/job_v08_phase1.local.yaml
 
-gcloud run jobs replace /tmp/job_v07_phase1.local.yaml --region="${REGION}"
-gcloud run jobs execute darksnail-v07-phase1-lora --region="${REGION}" --async
+gcloud run jobs replace /tmp/job_v08_phase1.local.yaml --region="${REGION}"
+gcloud run jobs execute darksnail-v08-phase1-lora --region="${REGION}" --async
 ```
 
 ### 2.3 Deploy & Launch Phase 2 (4-Arm Paired 25-Game Evaluation Reusing Phase-1 Adapter)
 
-After inspecting Phase-1 Gate 3 metrics in `gs://<BUCKET>/darksnail-runs/<PHASE1_RUN>/v07_goal_lora_train_receipt.json`, launch Phase 2:
+After verifying Phase-1 metrics in `gs://<BUCKET>/darksnail-runs/<PHASE1_RUN>/v08_goal_lora_train_receipt.json`, launch Phase 2:
 
 ```bash
-export PHASE1_RUN="v07-phase1"   # exact GCS subfolder containing gemma4_arc3_v07_goal_dsl_stiefel_lora.safetensors
+export PHASE1_RUN="v08-phase1"   # exact GCS subfolder containing gemma4_arc3_v08_goal_dsl_stiefel_lora.safetensors
 
 sed -e "s|<PROJECT_ID>|${PROJECT_ID}|g" \
     -e "s|<PROJECT_NUMBER>|${PROJECT_NUMBER}|g" \
     -e "s|<REGION>|${REGION}|g" \
     -e "s|<BUCKET>|${BUCKET}|g" \
     -e "s|<PHASE1_RUN>|${PHASE1_RUN}|g" \
-    scripts/gcp_gpu_runner/job_v07_phase2.template.yaml > /tmp/job_v07_phase2.local.yaml
+    scripts/gcp_gpu_runner/job_v08_phase2.template.yaml > /tmp/job_v08_phase2.local.yaml
 
-gcloud run jobs replace /tmp/job_v07_phase2.local.yaml --region="${REGION}"
-gcloud run jobs execute darksnail-v07-phase2-eval --region="${REGION}" --async
+gcloud run jobs replace /tmp/job_v08_phase2.local.yaml --region="${REGION}"
+gcloud run jobs execute darksnail-v08-phase2-eval --region="${REGION}" --async
 ```
 
 > [!TIP]
@@ -129,10 +130,10 @@ Before submitting a Cloud Build or launching Cloud Run, verify the runner, `--pa
 
 ```bash
 python3 scripts/gcp_gpu_runner/run_headless_notebook.py \
-  --notebook notebooks/darksnail_v07_falsification_click_colab.ipynb \
+  --notebook notebooks/darksnail_v08_best_of_k_click_colab.ipynb \
   --model-dir /mnt/models/gemma-4-31B-it \
-  --output-dir results/gcp_dry_run_v07 \
-  --gcs-upload "gs://<BUCKET>/darksnail-runs/v07-dry-run" \
+  --output-dir results/gcp_dry_run_v08 \
+  --gcs-upload "gs://<BUCKET>/darksnail-runs/v08-dry-run" \
   --params-json '{"SMOKE_TEST":false,"ARC3_SEED":0,"MAX_ACTIONS":1000,"RUN_GOAL_LORA_TRAIN":true,"RUN_EVAL_ARMS":false}' \
   --dry-run
 ```

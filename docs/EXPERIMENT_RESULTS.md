@@ -1,14 +1,14 @@
-# Project DarkSnail (`v0.5.0`) — Comprehensive Experimental & Formal Results
+# Project DarkSnail (`v0.8.1`) — Comprehensive Experimental & Formal Results
 
 **Target Backbones:**
-1. Frozen **`google/gemma-4-31B-it`** ($L=60$ heterogeneous `5:1` Local/Global layers, $d=5376$, `global_head_dim=512`, `H_kv_global=4`, `attention_k_eq_v=True`, 25% `p-RoPE` on Global layers `[5, 11, 17, 23, 29, 35, 41, 47, 53, 59]`, `30 MB` `v0.3.0` KV-grouped binary `D-LSA` `gemma4_31b_router_v5_dec2026.safetensors` sidecar & `85.38 MB` `v0.2.0` `gemma4_31b_router_v4.safetensors` sidecar).
+1. Frozen **`google/gemma-4-31B-it`** ($L=60$ heterogeneous `5:1` Local/Global layers, $d=5376$, `global_head_dim=512`, `H_kv_global=4`, `attention_k_eq_v=True`, 25% `p-RoPE` on Global layers `[5, 11, 17, 23, 29, 35, 41, 47, 53, 59]`, current `30.53 MB` KV-grouped binary `D-LSA` `gemma4_31b_router_v5_dec2026.safetensors` sidecar & archived `85.38 MB` `gemma4_31b_router_v4.safetensors` sidecar).
 2. Frozen **`Meta-Llama-3.1-8B-Instruct`** ($L=32, d=4096$, `bfloat16`) + `Llama Surgery` V4 `TriadTopologyRouter` (`11.56 MB` `.safetensors` sidecar) + `brain-ai` `BiHemisphericBrain` ($10.51\text{M}$ trainable RH + Callosum parameters: $6.83\text{M}$ TRM + $3.68\text{M}$ `CallosalConditioning`).
 
 ---
 
-## 1. Machine-Checked Lean 4 Formal Verification & PyTorch `float32` Validation (`174` Theorems, Lean `v4.36.0`, `0 sorry`)
+## 1. Machine-Checked Lean 4 Formal Verification & PyTorch `float32` Validation (`193` Public Theorems, Lean `v4.36.0`, `0 sorry`)
 
-All core mathematical invariants of the DarkSnail synthesis, its Multi-Step Continuous Dynamical System (CDS) Extension, $\mathrm{SO}(6)$ Kelvin-Mandel stiffness rotors / caliper Morse shielding, 3D Ideal MHD / Stellarator symmetry-breaking isomorphism, Relaxed-Flow MRxMHD Bernoulli jump conservation, Kuramoto-Sakaguchi `K = V` frustration shifts, Petri-net P/T-invariant orthogonality, `FPRM` Banach contraction Cauchy halting, `Drift-JEPA` spherical tangent recovery & Fork-JEPA confound cancellation (Theorem 14), `CVSA`/`CertKV`/needle-dilution/`LARK` block-sparse attention bounds, Tiered Cold-KV / `EXPAND=12` / Bit-Plane `Q8_0` exact pruning bounds, and Weight-Space `5-bit (4+1)` / Reversible `p-RoPE` Surgery / `Stiefel-LoRA` invariants are machine-checked in **Lean 4 (`v4.36.0`)** with **0 `sorry` and 0 compiler warnings** across **`174` `theorem` declarations** (`3,263` LOC, plus `23` `lemma` declarations) in [`formalization/OcclusionTriad.lean`](../formalization/OcclusionTriad.lean) (`1,447` LOC, `35` `theorem` + `23` `lemma` declarations), [`formalization/BlockBridge.lean`](../formalization/BlockBridge.lean) (`864` LOC, `59` `theorem` declarations), [`formalization/ColdKVBitPlane.lean`](../formalization/ColdKVBitPlane.lean) (`558` LOC, `45` `theorem` declarations), and [`formalization/WeightSpaceSurgery.lean`](../formalization/WeightSpaceSurgery.lean) (`394` LOC, `35` `theorem` declarations):
+All core mathematical invariants of the DarkSnail synthesis, its Multi-Step Continuous Dynamical System (CDS) Extension, $\mathrm{SO}(6)$ Kelvin-Mandel stiffness rotors / caliper Morse shielding, 3D Ideal MHD / Stellarator symmetry-breaking isomorphism, Relaxed-Flow MRxMHD Bernoulli jump conservation, Kuramoto-Sakaguchi `K = V` frustration shifts, Petri-net P/T-invariant orthogonality, `FPRM` Banach contraction Cauchy halting, `Drift-JEPA` spherical tangent recovery & Fork-JEPA confound cancellation (Theorem 14), `S_16` role equivariance & TTL-gated subgoal termination (Theorem 15), finite mirage elimination (Theorem 16), greedy-anchored best-of-K soundness & playfield click-law invariance (Theorem 17), `CVSA`/`CertKV`/needle-dilution/`LARK` block-sparse attention bounds, Tiered Cold-KV / `EXPAND=12` / Bit-Plane `Q8_0` exact pruning bounds, and Weight-Space `5-bit (4+1)` / Reversible `p-RoPE` Surgery / `Stiefel-LoRA` invariants are machine-checked in **Lean 4 (`v4.36.0`)** with **0 `sorry` and 0 compiler warnings** across **`193` public `theorem` declarations** (`195` total incl. `2` private helpers, **`3,929` LOC**, plus `25` `lemma` declarations) in [`formalization/OcclusionTriad.lean`](../formalization/OcclusionTriad.lean) (`2,113` LOC, `54` public `theorem` + `25` `lemma` declarations), [`formalization/BlockBridge.lean`](../formalization/BlockBridge.lean) (`864` LOC, `59` `theorem` declarations), [`formalization/ColdKVBitPlane.lean`](../formalization/ColdKVBitPlane.lean) (`558` LOC, `45` `theorem` declarations), and [`formalization/WeightSpaceSurgery.lean`](../formalization/WeightSpaceSurgery.lean) (`394` LOC, `35` public `theorem` declarations):
 
 | Invariant / Theorem | Lean 4 Declaration | Empirical PyTorch `float32` Residual ($N = 3,600$ Spatial Cells) |
 | :--- | :--- | :---: |
@@ -24,6 +24,7 @@ All core mathematical invariants of the DarkSnail synthesis, its Multi-Step Cont
 | 10. Cold-KV, `EXPAND=12` & Bit-Plane `Q8_0` Bounds (`45` Theorems)<br>Bit-plane upper-bound exact pruning, Gemma 4 `softcap * tanh(z / softcap)` strict monotonicity, contiguous DMA run coalescing & read-only `mmap` zero-write gather parity. | `bitplane_upper_bound_sound`, `softcap_strict_mono_on_real`, `expand_run_dma_savings`, `cold_kv_gather_exact_parity` ([`ColdKVBitPlane.lean:L1-L558`](../formalization/ColdKVBitPlane.lean#L1-L558)) | `0.000e+00` (`100/100` argmax,<br>`0.0` RAM/`mmap` gather err) |
 | 11. Weight-Space `5-Bit (4+1)`, Reversible `p-RoPE` Surgery & `Stiefel-LoRA` (`35` Theorems)<br>Orthogonal Block-Hadamard inner-product invariance, `5-bit (4+1)` exact reconstruction & residual halving, `p-RoPE` `q_nope` isolation, bit-exact surgery revert, `k_eq_v` guard, and `Stiefel-LoRA` Step-0 homotopy. | `hadamard_preserves_inner_product`, `five_bit_split_exact_reconstruction`, `surgery_apply_revert_exact`, `stiefel_lora_step0_homotopy` ([`WeightSpaceSurgery.lean:L1-L394`](../formalization/WeightSpaceSurgery.lean#L1-L394)) | `0.000e+00` (`0.0` revert & Step-0 err,<br>`<= 2.0e-5` Stiefel defect) |
 | 12. Theorem 14 (`v0.4.0` `Drift-JEPA` Tangent Recovery & Fork-JEPA Confound Cancellation)<br>Spherical tangent orthogonality $\langle v, \Pi_{T_v S^{M-1}} d \rangle = 0$, exact $\eta = 0$ retraction homotopy, and cloned-state fork cancellation of shared additive background confounds $b(s)$. | `spherical_tangent_recovery_orthogonal`, `drift_recovery_step0_homotopy`, `fork_difference_cancels_shared_background` ([`OcclusionTriad.lean:L1395-L1445`](../formalization/OcclusionTriad.lean#L1395-L1445)) | `1.192e-07` (`19,484` live forks)<br>`0.000e+00` (Step-0 & confound) |
+| 13. Theorems 15–17 (`v0.6.0–v0.8.0` Role Equivariance, Mirage Elimination & Best-of-K / Playfield Soundness)<br>`S_16`-equivariant color-role extraction, TTL-gated subgoal overhead bound, finite mirage detour bound, greedy-anchored `pass@K` sound dominance, and playfield-scoped exogenous perturbation invariance. | `role_extracted_goal_distance_perm_invariant`, `causal_subgoal_stack_bounded_overhead`, `mirage_falsification_bounded_detours`, `mirage_falsification_eventual_valid_goal`, `greedy_anchored_best_of_k_sound_dominance`, `playfield_subgrid_retrodiction_invariance` ([`OcclusionTriad.lean:L1483-L2113`](../formalization/OcclusionTriad.lean#L1483-L2113)) | `0` regressions across 25 games<br>`0` false positives |
 
 ---
 
@@ -362,3 +363,70 @@ Full architecture, Option 3 / Option 4 breakdown, and SHA-256 provenance in [`do
 Zero regressions across all 25/25 games and all 4 arms (all 5 canonical wins bit-identical with `0` VLM calls): Option 3 cracks **`sc25` L3 (`2/6 -> 3/6`, L2 accelerated `517 -> 400`, L3@787)** on CPU, and Option 4 cracks **`ar25` L2 (`1/8 -> 2/8`, L2@933 Arm C / L2@953 Arm D with `25%` fewer VLM calls `9` vs. `12`)** — DarkSnail's first live Gemma-4-31B solve — while Arm D holds `tu93` L3 at `494` actions (`22.7494%` RHAE, `3` RHAE wins / `0` losses vs. Arm A).
 
 ![DarkSnail v0.5 Stall-Activated Goal Solver 4-Arm Diagnostics](../results/v05_goal_solver_rtx6000_20261228/v05_goal_solver_diagnostics.png)
+
+---
+
+## 10. Macro-Causal Planning & `S_16` Role Abstraction (`v0.6.1b`, `71 / 183`)
+
+Full specification in [`docs/DARKSNAIL_V06_MACRO_CAUSAL.md`](DARKSNAIL_V06_MACRO_CAUSAL.md); receipts in [`results/v061b_macro_causal_rtx6000_20261229/`](../results/v061b_macro_causal_rtx6000_20261229/). Introducing `OptionLevelBeamPlanner`, `CausalSubgoalStack`, `S_16` color-role abstraction, Topological HUD briefings, and strict stall-gated VLM orthogonality achieved exact **`71 / 183` (`38.80%`, `5 / 25` wins, `22.7604%` RHAE)** with `0` regressions across all 4 arms (`tu93 = 4/9`, `sc25 = 3/6`, `ka59 = 5/7`), while the balanced 6-family `Stiefel-LoRA` reached **`93.33%`** held-out clean pass (`+41.67 pp`, `60/60` exact EOS stopping).
+
+| Arm (`ARC3_SEED = 0`, `25` Games, `183` Levels) | Levels Solved | Wins | Official RHAE | VLM Calls | Verified / Rej. `@goal_*` | Reval. | Wall (`s`) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | ---: |
+| `arm_a_v05_option3_cpu` | `71 / 183` (`38.80%`) | `5 / 25` | `22.7604%` | `0` | `—` | `0` | `408.7` |
+| `arm_b_v06_macro_causal_cpu` | `71 / 183` (`38.80%`) | `5 / 25` | `22.7603%` | `0` | `—` | `0` | `610.0` |
+| `arm_c_v06_zeroshot_vlm` | `71 / 183` (`38.80%`) | `5 / 25` | `22.7604%` | `149` | `10 / 85` | `7` | `898.9` |
+| `arm_d_v06_full_goal_lora` | `71 / 183` (`38.80%`) | `5 / 25` | `22.7604%` | `149` | `13 / 78` | `11` | `898.2` |
+
+---
+
+## 11. Empirical Mirage Falsification, Click Laws & 8-Schema Goal-DSL (`v0.7.0`, `72 / 183`)
+
+Full specification in [`docs/DARKSNAIL_V07_FALSIFICATION_CLICK.md`](DARKSNAIL_V07_FALSIFICATION_CLICK.md); receipts in [`results/v07_falsification_click_rtx6000_20261229/`](../results/v07_falsification_click_rtx6000_20261229/). Adding latch-scoped mirage falsification, `ComponentClickDreamer` (100% exact pixel retrodiction), and 8-schema `@goal_*` synthesis (`+goal_match_pattern`, `+goal_uniform_color`) lifted both VLM arms to **`72 / 183` (`39.34%`, `0` regressions)** with complementary unlocks (`ar25` L2 in Zero-Shot, `lf52` L2 in LoRA -> `73 / 183` disjoint union). The 52-step balanced 8-family LoRA reached **`92.5%`** held-out clean pass (`74/80`, `79/80` parsed rules, `0` rollbacks).
+
+| Arm (`ARC3_SEED = 0`, `25` Games, `183` Levels) | Levels Solved | Wins | Official RHAE | VLM Calls | Active / Cumul. `@goal_*` | Click Preds | Wall (`s`) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | ---: |
+| `arm_a_v061b_cpu_control` | `71 / 183` (`38.80%`) | `5 / 25` | `22.7603%` | `0` | `0 / 0` | `—` | `606.4` |
+| `arm_b_v07_falsification_click_cpu` | `71 / 183` (`38.80%`) | `5 / 25` | `22.7589%` | `0` | `0 / 0` | `5,768` | `1,062.1` |
+| `arm_c_v07_zeroshot_vlm` | `72 / 183` (`39.34%`) | `5 / 25` | `22.7599%` | `158` | `2 / 11` | `5,768` | `1,342.4` |
+| `arm_d_v07_full_goal_lora` | `72 / 183` (`39.34%`) | `5 / 25` | `22.7602%` | `153` | `3 / 10` | `5,768` | `1,290.8` |
+
+---
+
+## 12. Current Benchmark: Modular `arc3`, Playfield Click Laws & Greedy-Anchored `pass@4` (`v0.8.1`, `72 / 183`)
+
+Full specification and forensic history (including the intermediate `v0.8.0` wake-gate / `top_p` collapse analysis) reside in [`docs/DARKSNAIL_V08_BEST_OF_K_CLICK.md`](DARKSNAIL_V08_BEST_OF_K_CLICK.md); sanitized receipts reside in [`results/v081_best_of_k_click_rtx6000_20261230/`](../results/v081_best_of_k_click_rtx6000_20261230/).
+
+- **Canonical 8-Family Goal-DSL `Stiefel-LoRA` (`checkpoints/goal_dsl_v08/`):** `56`-step training (`640` train / `80` uniform val, `0` rollbacks, `14/14` global modules `L23..L59`) lifted held-out clean pass **`10.0% -> 93.75%`** (`75/80`, Wilson 95% CI `[86.19%, 97.30%]`) and cut validation NLL `3.26x` to **`0.08945`** (`81/80` parsed rules).
+
+| Arm (`ARC3_SEED = 0`, `25` Games, `183` Levels, `max_actions = 1000`) | Levels Solved | Wins | Official RHAE | VLM Calls | Cumul. / Active `@goal_*` | Rej. DSL | Click Preds | Wall (`s`) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | ---: |
+| `arm_a_v07_cpu_wide_jepa` | `71 / 183` (`38.80%`) | `5 / 25` | `22.7587%` | `0` | `0 / 0` | `0` | `5,768` | `1,090.4` |
+| `arm_b_v08_click_laws_cpu` | `71 / 183` (`38.80%`) | `5 / 25` | `22.7587%` | `0` | `0 / 0` | `0` | `17,541` | `1,109.3` |
+| `arm_c_v08_zeroshot_pass4` | `72 / 183` (`39.34%`) | `5 / 25` | `22.7598%` | `162` | `12 / 3` | `116` | `17,543` | `1,566.9` |
+| **`arm_d_v08_full_canonical_lora_pass4`** | **`72 / 183` (`39.34%`)** | **`5 / 25`** | **`22.7601%`** | **`157`** | **`13 / 5`** | **`106`** | **`17,543`** | **`1,533.1`** |
+
+Zero regressions across all 25 games (`5/5` canonical wins bit-exact: `cn04` `186`, `re86` `611`, `sb26` `124`, `sk48` `498`, `tr87` `216`), `tu93` restored to `4/9`, `ar25` L2 unlocked in Zero-Shot, `lf52` L2 unlocked in Canonical LoRA (disjoint union **`73 / 183`**, `39.89%`), and **`13` cumulative / `5` end-active** verified `@goal_*` rules (`81` unique backup candidates, `0` fallbacks / `0` errors across `137` batched multimodal backup calls).
+
+![DarkSnail v0.8.1 Best-of-K and Click-Law Diagnostics](../results/v081_best_of_k_click_rtx6000_20261230/v08_best_of_k_click_diagnostics.png)
+
+---
+
+## 13. Checkpoint Index (Active vs. Archived)
+
+All committed `.safetensors` files under `checkpoints/` are verified via `SHA256SUMS.txt` in their respective directories.
+
+| Status | Path | Size | Role |
+| :---: | :--- | :---: | :--- |
+| **Active** | `checkpoints/router_sidecars/gemma4_31b_router_v5_dec2026.safetensors` | `29.11 MiB` | Current KV-grouped binary `D-LSA` Gemma 4 31B router (`100%` NIAH at `r=2..5`). |
+| **Active** | `checkpoints/router_sidecars/llama31_8b_router_v3.safetensors` | `11.56 MiB` | Cross-backbone `Meta-Llama-3.1-8B-Instruct` router. |
+| **Active** | `checkpoints/jepa_v04/spherical_fork_jepa_v04_wide.safetensors` | `19.84 MiB` | Unified `5.10M` wide `SphericalForkJEPASidecar` + calibrated `VLJEPACallosalGate`. |
+| **Active** | `checkpoints/jepa_v04/vljepa_callosal_gate_v04.safetensors` | `388.0 KiB` | Standalone `99K` `VLJEPACallosalGate` (`AUROC = 1.0000`). |
+| **Active** | `checkpoints/weight_space_surgery/gemma4_lmhead_transform_5bit.safetensors` | `8.21 MiB` | Block-Hadamard + `PCA-8` rotation sidecar for `5-bit (4+1)` LM head. |
+| **Active** | `checkpoints/weight_space_surgery/gemma4_neuron_surgery_patch.safetensors` | `24.66 KiB` | Reversible `L29/L35/L41` `q_nope` + MLP surgery patch (`0.0` revert error). |
+| **Active** | `checkpoints/goal_dsl_v08/gemma4_arc3_v08_goal_dsl_stiefel_lora.safetensors` | `18.60 MiB` | Current canonical 8-family `@goal_*` `Stiefel-LoRA` (`93.75%` val pass). |
+| Archived | `checkpoints/router_sidecars/gemma4_31b_router_v4.safetensors` | `81.43 MiB` | Superseded `v0.2.0` Gemma 4 router (retained for baseline reproduction). |
+| Archived | `checkpoints/weight_space_surgery/gemma4_arc3_dsl_stageB1_offline_stiefel_lora.safetensors` | `18.60 MiB` | 5-family POMDP DSL offline APEX peak (`91.0%` val pass). |
+| Archived | `checkpoints/weight_space_surgery/gemma4_arc3_dsl_overnight_stiefel_lora.safetensors` | `18.60 MiB` | 5-family POMDP DSL + RLVR final (`90.0%` val pass). |
+| Archived | `checkpoints/goal_dsl_v05/gemma4_arc3_v05_goal_dsl_stiefel_lora.safetensors` | `18.60 MiB` | `v0.5.0` 6-family `@goal_*` adapter (`80.0%` val pass). |
+| Archived | `checkpoints/goal_dsl_v061/gemma4_arc3_v061_goal_dsl_stiefel_lora.safetensors` | `18.60 MiB` | `v0.6.1` balanced 6-family adapter (`93.33%` val pass). |
+| Archived | `checkpoints/goal_dsl_v07/gemma4_arc3_v07_goal_dsl_stiefel_lora.safetensors` | `18.60 MiB` | `v0.7.0` non-canonical 8-family adapter (`92.5%` val pass). |

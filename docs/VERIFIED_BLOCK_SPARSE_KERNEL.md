@@ -1,9 +1,9 @@
-# Verified Physical Block-Sparse Attention Kernel & Hardware Cache Architecture (`v0.3.0`)
+# Verified Physical Block-Sparse Attention Kernel & Hardware Cache Architecture
 
 Project DarkSnail: Bi-Hemispheric $\times$ Ultrametric Triad Synthesis for ARC-AGI & Gemma 4  
-**Specification & Verification Report (Requirement R4 + `v0.3.0` Upgrades)**  
-*Hardware & Cache Target: Broadcom BCM2712 Cortex-A76 Cache Simulation (Raspberry Pi 5 Geometry) & NVIDIA Hopper/Ampere/Ada GPU*  
-*Formal Verification: Lean 4 (`formalization/BlockBridge.lean`, `864` LOC, `59` `theorem` declarations, `0 sorry`; `formalization/OcclusionTriad.lean`, `1,384` LOC, `32` `theorem` + `23` `lemma` declarations, `0 sorry`)*  
+**Specification & Verification Report**  
+*Hardware & Cache Target: Broadcom BCM2712 Cortex-A76 Cache Simulation (Raspberry Pi 5 Geometry) & NVIDIA Hopper/Ampere/Ada/Blackwell GPU*  
+*Formal Verification: Lean 4 `v4.36.0` (`formalization/BlockBridge.lean`, `864` LOC, `59` `theorem` declarations, `0 sorry`; `formalization/OcclusionTriad.lean`, `2,113` LOC, `54` public `theorem` + `25` `lemma` declarations, `0 sorry`)*  
 *Router Engine: `#![no_std]` Rust SIMD (`rust/darksnail_sparse_rs`, `MAX_S = 16,384`, `796,096 B < 1.0 MB` Arena, `0` Heap Allocs, 3-pt Morse+MAD Gate)*  
 *Physical Kernel: `ultrametric/block_sparse_kernel.py` (Native GQA `@triton.jit` + Vectorized `HiLS` Landmarks + `O(1)`-Cached `JSSA`/`CVSA`/`CertKV`/`KVFetch` Decode)*
 
@@ -14,8 +14,8 @@ Project DarkSnail: Bi-Hemispheric $\times$ Ultrametric Triad Synthesis for ARC-A
 This document specifies and machine-audits the formal and physical execution loop closure for **Reverse Synthesis** on `google/gemma-4-31B-it` and `llama_surgery/surgery.py`:
 
 ```
-                       [ Lean 4 Formalization: 0 sorry (91 Theorems Total) ]
-          Theorems 3.1–3.7 (59 thms) in BlockBridge.lean + 32 thms in OcclusionTriad.lean
+                       [ Lean 4 Formalization: 0 sorry (113 Public Theorems in Core Pair) ]
+          Theorems 3.1–3.7 (59 thms) in BlockBridge.lean + 54 public thms in OcclusionTriad.lean
                                       │
                                       ▼
              [ #![no_std] Rust SIMD Compiler: SparseRouteArena (v0.3.0) ]
@@ -42,7 +42,7 @@ The **Verified Block-Sparse Kernel** closes this loop physically:
 
 ## 2. Lean 4 Theorem-to-Kernel Mapping (`59` Theorems in `BlockBridge.lean`, `0 sorry`)
 
-All eight mathematical pillars of Reverse Synthesis (`32` domain/bridge `theorem` declarations + `27` self-contained `Rat`/`Nat` order, summation & Cauchy-Schwarz support `theorem` declarations = **`59` `theorem` declarations** in `formalization/BlockBridge.lean`, paired with **`32` `theorem` + `23` `lemma` declarations** in `formalization/OcclusionTriad.lean`, **`91` `theorem` declarations total**, `0 sorry`) are formally machine-checked in Lean 4:
+All eight mathematical pillars of Reverse Synthesis (`32` domain/bridge `theorem` declarations + `27` self-contained `Rat`/`Nat` order, summation & Cauchy-Schwarz support `theorem` declarations = **`59` `theorem` declarations** in `formalization/BlockBridge.lean`, paired with **`54` public `theorem` + `25` `lemma` declarations** in `formalization/OcclusionTriad.lean`, **`113` public `theorem` declarations** across these two files and `193` across all four Lean 4 files, `0 sorry`) are formally machine-checked in Lean 4:
 
 | Lean 4 Theorem | Formal Declaration | Physical Kernel / Rust Router Routine | Physical Invariant & Execution Effect |
 | :--- | :--- | :--- | :--- |

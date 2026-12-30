@@ -149,7 +149,7 @@ python scripts/gcp_gpu_runner/run_headless_notebook.py \
   --model-dir /mnt/models/gemma-4-31B-it \
   --output-dir results/darksnail_v05_goal_repro \
   --param ARC3_SEED=0 \
-  --param GCS_MODEL_URI=gs://darksnail-gpu-gen-lang-client-0071781906/gemma-4-31B-it
+  --param GCS_MODEL_URI=gs://<BUCKET>/gemma-4-31B-it
 
 # 3. Standalone CLI evaluation for Arm B (CPU Option 3, 70/183) and Arm D (Full v0.5.0, 71/183)
 python scripts/evaluate_darksnail_arc3.py --condition darksnail_v2_arc3 \

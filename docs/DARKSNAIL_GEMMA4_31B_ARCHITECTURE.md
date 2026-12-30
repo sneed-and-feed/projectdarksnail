@@ -1,4 +1,7 @@
-# Project DarkSnail (`v0.3.0`) -> Google Gemma 4 31B & Embodied ARC-AGI-3 Architecture Specification
+# Project DarkSnail -> Google Gemma 4 31B & Embodied ARC-AGI-3 Architecture Specification
+
+> [!NOTE]
+> **Historical baseline spec (`v0.3.0`):** This document captures the foundational `google/gemma-4-31B-it` mapping and initial ARC-AGI-3 world-model design. The former monolithic `darksnail/arc3.py` has since been decomposed into 7 acyclic submodules (`arc3_primitives.py`, `arc3_perception.py`, `arc3_sheaf.py`, `arc3_dreamer.py`, `arc3_neural.py`, `arc3_world_model.py`, `arc3_agent.py`) behind the flat `darksnail/arc3.py` facade. For current `v0.8.1` extensions (JEPA sidecar, macro-options, mirage falsification, playfield click laws, and greedy-anchored `pass@4`), see [`docs/README.md`](README.md) and [`DARKSNAIL_V08_BEST_OF_K_CLICK.md`](DARKSNAIL_V08_BEST_OF_K_CLICK.md).
 
 **Target Backbone:** `google/gemma-4-31B` / `google/gemma-4-31B-it` ([arXiv:2607.02770](https://arxiv.org/abs/2607.02770), [HuggingFace `config.json`](https://huggingface.co/google/gemma-4-31B/blob/main/config.json))  
 **Source Architecture:** `sneed-and-feed/projectdarksnail` (`v0.3.0`, `CC0-1.0` Public Domain)  
