@@ -5,8 +5,10 @@ darksnail.arc3_agent: Bi-Hemispheric DarkSnail V2 + Gemma 4 31B Interactive Agen
 from __future__ import annotations
 
 from collections import deque
+from enum import Enum
 import math
-from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
+from types import SimpleNamespace
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
 import numpy as np
 import torch
@@ -19,6 +21,95 @@ from .arc3_perception import extract_arc3_beltrami_medoids
 from .arc3_primitives import ActionKey, _extract_subframes_2d, _frame_to_2d_numpy, _r4_flag
 from .arc3_world_model import DarkSnailArc3WorldModel
 from .gemma4 import Gemma4BeltramiCallosalShell
+
+
+class _FallbackGameState(Enum):
+    """Lightweight CI fallback for `arcengine.GameState` when `arcengine` is not installed."""
+
+    NOT_PLAYED = "NOT_PLAYED"
+    NOT_FINISHED = "NOT_FINISHED"
+    WIN = "WIN"
+    GAME_OVER = "GAME_OVER"
+
+    def __str__(self) -> str:
+        return f"GameState.{self.name}"
+
+
+class _FallbackActionDescriptor:
+    """Returns a fresh `_FallbackGameAction` on every class-attribute read to prevent shared mutation."""
+
+    def __init__(self, act_id: int) -> None:
+        self._act_id = int(act_id)
+
+    def __get__(self, obj: Any, objtype: Optional[type] = None) -> "_FallbackGameAction":
+        cls = objtype if objtype is not None else _FallbackGameAction
+        return cls(self._act_id)
+
+
+class _FallbackGameAction:
+    """Lightweight CI fallback for `arcengine.GameAction` when `arcengine` is not installed."""
+
+    RESET: Any = _FallbackActionDescriptor(0)
+    ACTION1: Any = _FallbackActionDescriptor(1)
+    ACTION2: Any = _FallbackActionDescriptor(2)
+    ACTION3: Any = _FallbackActionDescriptor(3)
+    ACTION4: Any = _FallbackActionDescriptor(4)
+    ACTION5: Any = _FallbackActionDescriptor(5)
+    ACTION6: Any = _FallbackActionDescriptor(6)
+    ACTION7: Any = _FallbackActionDescriptor(7)
+
+    def __init__(self, act_id: int) -> None:
+        aid = int(act_id)
+        self.value: int = aid
+        self.id: int = aid
+        self.name: str = "RESET" if aid == 0 else f"ACTION{aid}"
+        self.action_data: SimpleNamespace = SimpleNamespace(game_id="")
+        self.data: Dict[str, Any] = {}
+        self.reasoning: Dict[str, Any] = {}
+
+    @classmethod
+    def from_id(cls, act_id: Any) -> "_FallbackGameAction":
+        if isinstance(act_id, cls):
+            return cls(act_id.value)
+        val = getattr(act_id, "value", act_id)
+        return cls(int(val))
+
+    def set_data(self, data: Optional[Dict[str, Any]] = None) -> "_FallbackGameAction":
+        if data:
+            self.data.update(data)
+            for k, v in data.items():
+                setattr(self.action_data, str(k), v)
+        return self
+
+    def is_complex(self) -> bool:
+        return int(self.value) == 6
+
+    def is_simple(self) -> bool:
+        return int(self.value) != 6
+
+    def __eq__(self, other: object) -> bool:
+        if isinstance(other, _FallbackGameAction):
+            return self.value == other.value
+        other_val = getattr(other, "value", None)
+        if other_val is not None and type(other).__name__ == "GameAction":
+            return int(other_val) == self.value
+        return False
+
+    def __hash__(self) -> int:
+        return hash(("_FallbackGameAction", self.value))
+
+    def __repr__(self) -> str:
+        return f"<GameAction.{self.name}: {self.value}>"
+
+
+def _resolve_arcengine_types() -> Tuple[Any, Any]:
+    """Resolves `(GameAction, GameState)` from `arcengine`, falling back cleanly in CPU/CI envs."""
+    try:
+        from arcengine import GameAction, GameState
+
+        return GameAction, GameState
+    except ImportError:
+        return _FallbackGameAction, _FallbackGameState
 
 
 class DarkSnailArc3Agent:
@@ -52,6 +143,8 @@ class DarkSnailArc3Agent:
         v06_saturation_window: int = 48,
         v06_saturation_max_unique: int = 12,
         enable_v07_falsification_click: bool = False,
+        enable_v08_best_of_k_click: bool = False,
+        v08_best_of_k: int = 4,
     ):
         self.max_actions = int(max_actions)
         self.initial_medoid_budget = int(initial_medoid_budget)
@@ -70,6 +163,8 @@ class DarkSnailArc3Agent:
         self.v06_saturation_window: int = max(2, int(v06_saturation_window))
         self.v06_saturation_max_unique: int = max(1, int(v06_saturation_max_unique))
         self.enable_v07_falsification_click: bool = bool(enable_v07_falsification_click)
+        self.enable_v08_best_of_k_click: bool = bool(enable_v08_best_of_k_click)
+        self.v08_best_of_k: int = max(1, int(v08_best_of_k))
         self._explicit_system2_policy: Optional[str] = (
             str(system2_policy) if system2_policy is not None else None
         )
@@ -148,10 +243,15 @@ class DarkSnailArc3Agent:
                 max_primitive_len=64,
                 time_budget_ms=500.0,
             )
-        if self.enable_v07_falsification_click:
+        if self.enable_v07_falsification_click or self.enable_v08_best_of_k_click:
             from .click_laws_v7 import ComponentClickDreamer
 
-            self.v07_click_dreamer = ComponentClickDreamer()
+            try:
+                self.v07_click_dreamer = ComponentClickDreamer(
+                    enable_v08_playfield_laws=self.enable_v08_best_of_k_click
+                )
+            except TypeError:
+                self.v07_click_dreamer = ComponentClickDreamer()
 
         self.lh_model: Optional[nn.Module] = None
         self.lh_tokenizer: Optional[Any] = None
@@ -219,6 +319,67 @@ class DarkSnailArc3Agent:
             "mirage_vlm_requeries": int(getattr(self, "v07_mirage_vlm_requeries", 0)),
         }
 
+    def get_v08_diagnostics(self) -> Dict[str, Any]:
+        if not self.enable_v08_best_of_k_click:
+            return {}
+        bridge = self.system2_bridge
+        cd = self.v07_click_dreamer
+        clk_diag = cd.get_diagnostics() if (cd is not None and hasattr(cd, "get_diagnostics")) else {}
+        if bridge is not None and hasattr(bridge, "cumulative_verified_goal_rules_count"):
+            cum_verified_goals = int(getattr(bridge, "cumulative_verified_goal_rules_count", 0))
+        else:
+            cum_verified_goals = int(getattr(self, "v05_verified_goal_rules_count", 0))
+        return {
+            "enable_v08_best_of_k_click": True,
+            "v08_best_of_k": int(self.v08_best_of_k),
+            "zero_stall_vlm_calls": int(getattr(self, "v08_zero_stall_vlm_calls", 0)),
+            "zero_stall_vlm_calls_suppressed": int(
+                getattr(self, "v08_zero_stall_vlm_calls_suppressed", 0)
+            ),
+            "best_of_k_backup_calls": (
+                int(getattr(bridge, "best_of_k_backup_calls", 0)) if bridge is not None else 0
+            ),
+            "best_of_k_backup_hits": (
+                int(getattr(bridge, "best_of_k_backup_hits", 0)) if bridge is not None else 0
+            ),
+            "best_of_k_candidates_evaluated": (
+                int(getattr(bridge, "best_of_k_candidates_evaluated", 0))
+                if bridge is not None
+                else 0
+            ),
+            "best_of_k_candidates_rejected_total": (
+                int(getattr(bridge, "best_of_k_candidates_rejected_total", 0))
+                if bridge is not None
+                else 0
+            ),
+            "best_of_k_backup_fallbacks": (
+                int(getattr(bridge, "best_of_k_backup_fallbacks", 0))
+                if bridge is not None
+                else 0
+            ),
+            "best_of_k_generation_errors": (
+                int(getattr(bridge, "best_of_k_generation_errors", 0))
+                if bridge is not None
+                else 0
+            ),
+            "clock_mask_resyncs": (
+                int(clk_diag.get("clock_mask_resyncs", getattr(cd, "clock_mask_resyncs", 0)))
+                if cd is not None
+                else 0
+            ),
+            "playfield_scoped_laws_induced": (
+                int(
+                    clk_diag.get(
+                        "playfield_scoped_laws_induced",
+                        getattr(cd, "playfield_scoped_laws_induced", 0),
+                    )
+                )
+                if cd is not None
+                else 0
+            ),
+            "verified_goal_rules_cumulative_count": cum_verified_goals,
+        }
+
     def get_v05_diagnostics(self) -> Dict[str, Any]:
         if not (
             self.enable_v05_stall_solver
@@ -253,6 +414,8 @@ class DarkSnailArc3Agent:
             diag["v06_diagnostics"] = self.get_v06_diagnostics()
         if self.enable_v07_falsification_click:
             diag["v07_diagnostics"] = self.get_v07_diagnostics()
+        if self.enable_v08_best_of_k_click:
+            diag["v08_diagnostics"] = self.get_v08_diagnostics()
         return diag
 
     def _get_current_latch_sig(self) -> str:
@@ -894,16 +1057,31 @@ class DarkSnailArc3Agent:
                 if self._explicit_system2_policy is not None
                 else "prior_injection"
             )
-            self.system2_bridge = Arc3System2Bridge(
-                lh_model=lh_model,
-                tokenizer=tokenizer,
-                processor=processor,
-                hook_layer=hook_layer,
-                d_callosal=self.episodic_shell.d_model,
-                system2_mode=system2_mode,
-                system2_policy=bridge_policy,
-                seed=1729 + self.seed,
-            )
+            eff_best_of_k = int(self.v08_best_of_k) if self.enable_v08_best_of_k_click else 1
+            try:
+                self.system2_bridge = Arc3System2Bridge(
+                    lh_model=lh_model,
+                    tokenizer=tokenizer,
+                    processor=processor,
+                    hook_layer=hook_layer,
+                    d_callosal=self.episodic_shell.d_model,
+                    system2_mode=system2_mode,
+                    system2_policy=bridge_policy,
+                    seed=1729 + self.seed,
+                    goal_dsl_best_of_k=eff_best_of_k,
+                )
+            except TypeError:
+                self.system2_bridge = Arc3System2Bridge(
+                    lh_model=lh_model,
+                    tokenizer=tokenizer,
+                    processor=processor,
+                    hook_layer=hook_layer,
+                    d_callosal=self.episodic_shell.d_model,
+                    system2_mode=system2_mode,
+                    system2_policy=bridge_policy,
+                    seed=1729 + self.seed,
+                )
+                setattr(self.system2_bridge, "goal_dsl_best_of_k", eff_best_of_k)
         except Exception as exc:
             self.system2_bridge = None
             self._last_s2_error = f"Arc3System2Bridge init failed: {type(exc).__name__}: {exc}"
@@ -1014,6 +1192,11 @@ class DarkSnailArc3Agent:
         self.gemma4_deliberated_states.add(cur_hash)
         self.gemma4_calls_made += 1
         self.gemma4_calls_this_level += 1
+        if not bool(getattr(self, "v05_stall_active", False)):
+            self.v08_zero_stall_vlm_calls += 1
+        if self.enable_v08_best_of_k_click and self.system2_bridge is not None:
+            if int(getattr(self.system2_bridge, "goal_dsl_best_of_k", 1)) <= 1:
+                setattr(self.system2_bridge, "goal_dsl_best_of_k", int(self.v08_best_of_k))
         pathway_a_injected = False
         gram_resonance_computed = False
         pathway_b_count = 0
@@ -1137,6 +1320,11 @@ class DarkSnailArc3Agent:
                 ):
                     s2_extra_kwargs["falsified_goal_rules"] = list(self._v07_falsified_vlm_rules)
                     state_summary["falsified_goal_rules"] = list(self._v07_falsified_vlm_rules)
+                if self.enable_v08_best_of_k_click:
+                    cur_latch_s2 = self._get_current_latch_sig()
+                    s2_extra_kwargs["active_latch_id"] = cur_latch_s2
+                    s2_extra_kwargs["goal_dsl_best_of_k"] = int(self.v08_best_of_k)
+                    state_summary["active_latch_id"] = cur_latch_s2
                 try:
                     s2_res = self.system2_bridge.deliberate(
                         grid_64x64=frame_2d,
@@ -1604,6 +1792,8 @@ class DarkSnailArc3Agent:
         self.v07_flat_h_reset_safety_disarms: int = 0
         self.v07_pure_click_vlm_wakes: int = 0
         self.v07_mirage_vlm_requeries: int = 0
+        self.v08_zero_stall_vlm_calls: int = 0
+        self.v08_zero_stall_vlm_calls_suppressed: int = 0
         if getattr(self, "v05_goal_distiller", None) is not None:
             self.v05_goal_distiller.reset_game()
         if getattr(self, "v05_prefix_tabu", None) is not None:
@@ -1739,7 +1929,7 @@ class DarkSnailArc3Agent:
                 self.system2_bridge.reset_level_state()
 
     def is_done(self, frames: Sequence[Any], latest_frame: Any) -> bool:
-        from arcengine import GameState
+        _, GameState = _resolve_arcengine_types()
 
         state = getattr(latest_frame, "state", None)
         if state == GameState.WIN or str(state) in ("GameState.WIN", "WIN"):
@@ -2188,7 +2378,7 @@ class DarkSnailArc3Agent:
         schedule: DarkSnailSchedule,
         mode_desc: str,
     ) -> Any:
-        from arcengine import GameAction
+        GameAction, _ = _resolve_arcengine_types()
 
         if isinstance(action_key, tuple) and len(action_key) == 3 and action_key[0] == 6:
             act = GameAction.from_id(6)
@@ -2237,7 +2427,7 @@ class DarkSnailArc3Agent:
         Selects the next `GameAction` given the trajectory `frames` and current `latest_frame`.
         Strictly zero-leakage and 100% game-agnostic.
         """
-        from arcengine import GameAction, GameState
+        GameAction, GameState = _resolve_arcengine_types()
 
         game_id = getattr(latest_frame, "game_id", None)
         if game_id is not None and game_id != self.current_game_id:
@@ -2420,23 +2610,49 @@ class DarkSnailArc3Agent:
                 or self.enable_vlm_goal_dsl
                 or self.enable_v06_macro_causal
                 or self.enable_v07_falsification_click
+                or self.enable_v08_best_of_k_click
             ) and not rec.is_phase_reset:
                 if self.enable_v07_falsification_click:
                     _real_nonreset_nonwin_step_v07 = True
                     self._v07_novelty_window.append(int(is_new_discovered))
-                    if (
-                        self.v07_click_dreamer is not None
-                        and isinstance(self.prev_action_key, tuple)
-                        and len(self.prev_action_key) == 3
-                        and int(self.prev_action_key[0]) == 6
+                if (
+                    (self.enable_v07_falsification_click or self.enable_v08_best_of_k_click)
+                    and self.v07_click_dreamer is not None
+                    and isinstance(self.prev_action_key, tuple)
+                    and len(self.prev_action_key) == 3
+                    and int(self.prev_action_key[0]) == 6
+                ):
+                    clk_mask_v08 = self.world_model.splitter.clock_mask
+                    if self.enable_v08_best_of_k_click and hasattr(
+                        self.v07_click_dreamer, "sync_clock_mask"
                     ):
-                        np_p_clk = (
-                            self.world_model.get_nope_frame(self.prev_state_hash)
-                            if self.prev_state_hash is not None
-                            else self.world_model.splitter.project_nope(self.prev_frame_2d)
-                        )
-                        np_n_clk = self.world_model.splitter.project_nope(frame_2d)
-                        if np_p_clk is not None and np_n_clk is not None:
+                        self.v07_click_dreamer.sync_clock_mask(clk_mask_v08)
+                    np_p_clk = (
+                        self.world_model.get_nope_frame(self.prev_state_hash)
+                        if self.prev_state_hash is not None
+                        else self.world_model.splitter.project_nope(self.prev_frame_2d)
+                    )
+                    np_n_clk = self.world_model.splitter.project_nope(frame_2d)
+                    if np_p_clk is not None and np_n_clk is not None:
+                        if self.enable_v08_best_of_k_click:
+                            try:
+                                self.v07_click_dreamer.observe_click(
+                                    np_p_clk,
+                                    int(self.prev_action_key[1]),
+                                    int(self.prev_action_key[2]),
+                                    np_n_clk,
+                                    raw_before=self.prev_frame_2d,
+                                    raw_after=frame_2d,
+                                    clock_mask=clk_mask_v08,
+                                )
+                            except TypeError:
+                                self.v07_click_dreamer.observe_click(
+                                    np_p_clk,
+                                    int(self.prev_action_key[1]),
+                                    int(self.prev_action_key[2]),
+                                    np_n_clk,
+                                )
+                        else:
                             self.v07_click_dreamer.observe_click(
                                 np_p_clk,
                                 int(self.prev_action_key[1]),
@@ -3154,6 +3370,28 @@ class DarkSnailArc3Agent:
             )
             and wake_gate_ok
         )
+        active_policy_gate = (
+            str(self._explicit_system2_policy)
+            if getattr(self, "_explicit_system2_policy", None) is not None
+            else str(getattr(self, "system2_policy", "retrodiction_compiler"))
+        )
+        if (
+            should_deliberate_gemma4
+            and self.enable_v08_best_of_k_click
+            and self.enable_vlm_goal_dsl
+            and active_policy_gate == "retrodiction_compiler"
+        ):
+            if not bool(
+                getattr(self, "v05_stall_active", False)
+                or v07_mirage_requery_forced
+                or v07_pure_click_forced
+            ):
+                should_deliberate_gemma4 = False
+                if (
+                    cur_hash not in self.gemma4_deliberated_states
+                    and self.gemma4_calls_this_level < self.max_gemma4_calls_per_level
+                ):
+                    self.v08_zero_stall_vlm_calls_suppressed += 1
         if should_deliberate_gemma4:
             if v07_mirage_requery_forced:
                 self.gemma4_deliberated_states.discard(cur_hash)
@@ -4516,7 +4754,7 @@ class DarkSnailArc3Agent:
         Executes a full episode on an `arc_agi` environment wrapper (`env = arcade.make(...)`)
         up to `max_actions` steps or until `GameState.WIN`.
         """
-        from arcengine import GameAction, GameState
+        GameAction, GameState = _resolve_arcengine_types()
 
         budget = int(max_actions) if max_actions is not None else self.max_actions
         obs = getattr(env, "observation_space", None)

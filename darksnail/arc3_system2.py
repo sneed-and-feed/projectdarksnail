@@ -1909,6 +1909,7 @@ def abstract_goal_rule_to_roles(
     frame_nope: np.ndarray,
     ego_colors: Optional[Iterable[int]] = None,
     moved_colors: Optional[Iterable[int]] = None,
+    canonicalize_symmetric: bool = False,
 ) -> Optional[DSLRule]:
     """
     Lifts a concrete `@goal_*` `DSLRule` to a palette-invariant role-parameterized `DSLRule`
@@ -2010,8 +2011,11 @@ def abstract_goal_rule_to_roles(
         )
         if not ra or not rb or ra == rb or ra not in VALID_GOAL_ROLES or rb not in VALID_GOAL_ROLES:
             return None
-        new_params["role_a"] = str(ra)
-        new_params["role_b"] = str(rb)
+        ra_s, rb_s = str(ra), str(rb)
+        if canonicalize_symmetric and VALID_GOAL_ROLES.index(ra_s) > VALID_GOAL_ROLES.index(rb_s):
+            ra_s, rb_s = rb_s, ra_s
+        new_params["role_a"] = ra_s
+        new_params["role_b"] = rb_s
 
     elif rule.kind == "goal_sequence":
         r1 = p.get("first_role") if "first_role" in p else _find_role(_parse_color_id(p.get("first_color")))
@@ -2243,25 +2247,33 @@ def eval_goal_predicate_distance(
             return 64.0
         ma_crop = grid[int(ya.min()) : int(ya.max()) + 1, int(xa.min()) : int(xa.max()) + 1] == ca
         mb_crop = grid[int(yb.min()) : int(yb.max()) + 1, int(xb.min()) : int(xb.max()) + 1] == cb
-        ha, wa = ma_crop.shape
-        best_dist = float("inf")
-        for t_mb in _d4_binary_transforms(mb_crop):
-            hb, wb = t_mb.shape
-            mh = max(ha, hb)
-            mw = max(wa, wb)
-            pa = np.zeros((mh, mw), dtype=bool)
-            pb = np.zeros((mh, mw), dtype=bool)
-            pa[:ha, :wa] = ma_crop
-            pb[:hb, :wb] = t_mb
-            inter = int(np.count_nonzero(pa & pb))
-            union = int(np.count_nonzero(pa | pb))
-            if inter == union:
-                return 0.0
-            iou = float(inter) / float(max(1, union))
-            d_val = (1.0 - iou) * float(max(1, union))
-            if d_val < best_dist:
-                best_dist = d_val
-        return float(best_dist) if math.isfinite(best_dist) else 64.0
+
+        def _asym_d4_dist(m1: np.ndarray, m2: np.ndarray) -> float:
+            h1, w1 = m1.shape
+            best_d = float("inf")
+            for t_m2 in _d4_binary_transforms(m2):
+                h2, w2 = t_m2.shape
+                mh = max(h1, h2)
+                mw = max(w1, w2)
+                p1 = np.zeros((mh, mw), dtype=bool)
+                p2 = np.zeros((mh, mw), dtype=bool)
+                p1[:h1, :w1] = m1
+                p2[:h2, :w2] = t_m2
+                inter = int(np.count_nonzero(p1 & p2))
+                union = int(np.count_nonzero(p1 | p2))
+                if inter == union:
+                    return 0.0
+                iou = float(inter) / float(max(1, union))
+                d_val = (1.0 - iou) * float(max(1, union))
+                if d_val < best_d:
+                    best_d = d_val
+            return float(best_d) if math.isfinite(best_d) else 64.0
+
+        d_ab = _asym_d4_dist(ma_crop, mb_crop)
+        if d_ab == 0.0:
+            return 0.0
+        d_ba = _asym_d4_dist(mb_crop, ma_crop)
+        return float(min(d_ab, d_ba))
 
     if kind == "goal_uniform_color":
         c = int(p["color"])
@@ -3686,36 +3698,94 @@ def _truncate_after_dsl_block(raw_text: str) -> str:
     return "\n".join(kept)
 
 
-def _build_dsl_stopping_criteria(tokenizer: Any, prompt_len: int) -> Optional[Any]:
+class _FallbackStoppingCriteriaList(list):
+    """Lightweight callable list matching HuggingFace `StoppingCriteriaList` when transformers is absent."""
+
+    def __call__(self, input_ids: torch.LongTensor, scores: torch.FloatTensor, **kwargs: Any) -> bool:
+        return any(bool(crit(input_ids, scores, **kwargs)) for crit in self)
+
+
+class _HFDSLBlockStopper:
+    """Multi-row post-DSL early stopper compatible with HuggingFace `StoppingCriteria`."""
+
+    def __init__(self, tok: Any, p_len: int, extra_stops: Optional[Iterable[int]] = None):
+        super().__init__()
+        self.tok = tok
+        self.p_len = max(0, int(p_len))
+        self.triggered = False
+        self._stop_token_ids: Set[int] = set()
+        for attr in ("eos_token_id", "pad_token_id"):
+            val = getattr(tok, attr, None)
+            if isinstance(val, (list, tuple, set)):
+                for item in val:
+                    if item is not None:
+                        try:
+                            self._stop_token_ids.add(int(item))
+                        except (TypeError, ValueError):
+                            pass
+            elif val is not None:
+                try:
+                    self._stop_token_ids.add(int(val))
+                except (TypeError, ValueError):
+                    pass
+        if extra_stops is not None:
+            for item in extra_stops:
+                if item is not None:
+                    try:
+                        self._stop_token_ids.add(int(item))
+                    except (TypeError, ValueError):
+                        pass
+
+    def _row_done(self, seq: torch.Tensor) -> bool:
+        if len(seq) <= self.p_len:
+            return False
+        suffix = seq[self.p_len :]
+        if self._stop_token_ids:
+            try:
+                suf_list = suffix.tolist() if hasattr(suffix, "tolist") else list(suffix)
+                if any(int(tid) in self._stop_token_ids for tid in suf_list):
+                    return True
+            except Exception:
+                pass
+        try:
+            txt = str(self.tok.decode(suffix, skip_special_tokens=True))
+        except Exception:
+            return False
+        return _has_closed_dsl_block_for_early_stop(txt)
+
+    def __call__(self, input_ids: torch.LongTensor, scores: torch.FloatTensor, **kwargs: Any) -> bool:
+        if input_ids.ndim >= 2:
+            n_rows = int(input_ids.shape[0])
+            if n_rows <= 0:
+                return False
+            for row_idx in range(n_rows):
+                if not self._row_done(input_ids[row_idx]):
+                    return False
+            self.triggered = True
+            return True
+        if self._row_done(input_ids):
+            self.triggered = True
+            return True
+        return False
+
+
+def _build_dsl_stopping_criteria(
+    tokenizer: Any,
+    prompt_len: int,
+    extra_stop_token_ids: Optional[Iterable[int]] = None,
+) -> Optional[Any]:
     """Builds a HuggingFace-compatible `StoppingCriteriaList` for early post-DSL halting."""
     if tokenizer is None or not hasattr(tokenizer, "decode"):
         return None
     try:
         from transformers import StoppingCriteria, StoppingCriteriaList  # type: ignore
 
-        class _HFDSLBlockStopper(StoppingCriteria):
-            def __init__(self, tok: Any, p_len: int):
-                super().__init__()
-                self.tok = tok
-                self.p_len = max(0, int(p_len))
-                self.triggered = False
+        class _HFBoundDSLBlockStopper(_HFDSLBlockStopper, StoppingCriteria):
+            pass
 
-            def __call__(self, input_ids: torch.LongTensor, scores: torch.FloatTensor, **kwargs: Any) -> bool:
-                seq = input_ids[0] if input_ids.ndim >= 2 else input_ids
-                if len(seq) <= self.p_len:
-                    return False
-                try:
-                    txt = str(self.tok.decode(seq[self.p_len :], skip_special_tokens=True))
-                except Exception:
-                    return False
-                if _has_closed_dsl_block_for_early_stop(txt):
-                    self.triggered = True
-                    return True
-                return False
-
-        return StoppingCriteriaList([_HFDSLBlockStopper(tokenizer, prompt_len)])
+        return StoppingCriteriaList([_HFBoundDSLBlockStopper(tokenizer, prompt_len, extra_stop_token_ids)])
     except Exception:
-        return None
+        return _FallbackStoppingCriteriaList([_HFDSLBlockStopper(tokenizer, prompt_len, extra_stop_token_ids)])
 
 
 def compile_retrodiction_guidance(
@@ -4104,6 +4174,7 @@ class Arc3System2Bridge:
         system2_policy: str = "prior_injection",
         enable_prior_injection: Optional[bool] = None,
         goal_dsl_mode: bool = False,
+        goal_dsl_best_of_k: int = 1,
         seed: int = 1729,
     ):
         if enable_prior_injection is not None:
@@ -4136,6 +4207,7 @@ class Arc3System2Bridge:
         self.stall_steps_threshold = int(stall_steps_threshold)
         self.system2_mode = str(system2_mode)
         self.goal_dsl_mode = bool(goal_dsl_mode)
+        self.goal_dsl_best_of_k = max(1, int(goal_dsl_best_of_k))
         self.seed = int(seed)
 
         self.ontology_tracker = OpineOntologyTracker()
@@ -4147,8 +4219,17 @@ class Arc3System2Bridge:
         self.verified_rules: List[DSLRule] = []
         self.verified_goal_rules: List[DSLRule] = []
         self.carried_goal_rules: List[DSLRule] = []
+        self.cumulative_verified_goal_sigs: Set[str] = set()
+        self.cumulative_verified_goal_rules_count: int = 0
         self._falsified_rule_latches: Set[Tuple[str, str]] = set()
         self.rejected_rules_count: int = 0
+        self.best_of_k_backup_calls: int = 0
+        self.best_of_k_backup_hits: int = 0
+        self.best_of_k_backup_fallbacks: int = 0
+        self.best_of_k_generation_errors: int = 0
+        self.best_of_k_candidates_evaluated: int = 0
+        self.best_of_k_candidates_rejected_total: int = 0
+        self.last_best_of_k_selected_rank: Optional[int] = None
         self.failure_buffer: deque = deque(maxlen=64)
         self.calls_made: int = 0
         self.calls_this_level: int = 0
@@ -4179,10 +4260,19 @@ class Arc3System2Bridge:
         self.calls_made = 0
         self.calls_this_level = 0
         self.rejected_rules_count = 0
+        self.best_of_k_backup_calls = 0
+        self.best_of_k_backup_hits = 0
+        self.best_of_k_backup_fallbacks = 0
+        self.best_of_k_generation_errors = 0
+        self.best_of_k_candidates_evaluated = 0
+        self.best_of_k_candidates_rejected_total = 0
+        self.last_best_of_k_selected_rank = None
         self.ontology_tracker.reset()
         self.verified_rules.clear()
         self.verified_goal_rules.clear()
         self.carried_goal_rules.clear()
+        self.cumulative_verified_goal_sigs.clear()
+        self.cumulative_verified_goal_rules_count = 0
         self._falsified_rule_latches.clear()
         self.failure_buffer.clear()
         self.last_result = None
@@ -4191,6 +4281,11 @@ class Arc3System2Bridge:
         self._last_deliberate_ego_colors = None
         self._last_deliberate_moved_colors = None
         self._last_generation_error = None
+
+    def _record_cumulative_verified_goal(self, rule: DSLRule) -> None:
+        if rule.kind in GOAL_DSL_KINDS:
+            self.cumulative_verified_goal_sigs.add(str(rule.signature()))
+            self.cumulative_verified_goal_rules_count = len(self.cumulative_verified_goal_sigs)
 
     def reset(self) -> None:
         """Alias for `reset_game_state()`."""
@@ -4370,6 +4465,7 @@ class Arc3System2Bridge:
             if sig not in existing_goal_sigs:
                 self.verified_goal_rules.append(candidate)
                 existing_goal_sigs.add(sig)
+                self._record_cumulative_verified_goal(candidate)
             if sig not in existing_rule_sigs:
                 self.verified_rules.append(candidate)
                 existing_rule_sigs.add(sig)
@@ -4678,6 +4774,145 @@ class Arc3System2Bridge:
             hc = hc - (hc @ v1) @ v1.t()
         return F.normalize(hc, p=2, dim=-1)
 
+    @staticmethod
+    def _goal_rule_match_keys(
+        rule: DSLRule,
+        reference_frame: Optional[np.ndarray] = None,
+        ego_colors: Optional[Iterable[int]] = None,
+        moved_colors: Optional[Iterable[int]] = None,
+    ) -> Set[str]:
+        keys: Set[str] = {
+            str(rule.signature()),
+            str(rule.raw).strip(),
+            re.sub(r"\s+", "", str(rule.raw).strip()),
+        }
+        sym_kinds = (
+            "goal_contact",
+            "goal_match_color_count",
+            "goal_align_bbox",
+            "goal_match_pattern",
+        )
+        if rule.kind in sym_kinds:
+            p = rule.params
+            if "color_a" in p and "color_b" in p:
+                ca = _parse_color_id(p.get("color_a"))
+                cb = _parse_color_id(p.get("color_b"))
+                if ca is not None and cb is not None:
+                    keys.add(f"sym_color:{rule.kind}:{min(ca, cb)}:{max(ca, cb)}")
+                    swapped_p = dict(p)
+                    swapped_p["color_a"] = cb
+                    swapped_p["color_b"] = ca
+                    swapped_rule = DSLRule(
+                        kind=rule.kind,
+                        raw=_format_goal_rule_raw(rule.kind, swapped_p),
+                        params=swapped_p,
+                    )
+                    keys.add(str(swapped_rule.signature()))
+                    keys.add(re.sub(r"\s+", "", swapped_rule.raw.strip()))
+            if "role_a" in p and "role_b" in p:
+                ra, rb = str(p["role_a"]), str(p["role_b"])
+                s_ra, s_rb = sorted((ra, rb))
+                keys.add(f"sym_role:{rule.kind}:{s_ra}:{s_rb}")
+                swapped_p = dict(p)
+                swapped_p["role_a"] = rb
+                swapped_p["role_b"] = ra
+                swapped_rule = DSLRule(
+                    kind=rule.kind,
+                    raw=_format_goal_rule_raw(rule.kind, swapped_p),
+                    params=swapped_p,
+                )
+                keys.add(str(swapped_rule.signature()))
+                keys.add(re.sub(r"\s+", "", swapped_rule.raw.strip()))
+        if _rule_uses_roles(rule) and reference_frame is not None:
+            resolved = resolve_goal_rule_colors(
+                rule,
+                reference_frame,
+                ego_colors=ego_colors,
+                moved_colors=moved_colors,
+            )
+            if resolved is not None:
+                keys.update(
+                    Arc3System2Bridge._goal_rule_match_keys(
+                        resolved,
+                        reference_frame=None,
+                        ego_colors=None,
+                        moved_colors=None,
+                    )
+                )
+        return keys
+
+    def _build_falsified_goal_keyset(
+        self,
+        falsified_goal_rules: Optional[Sequence[str]],
+        active_latch_id: Optional[Union[str, int]],
+        reference_frame: Optional[np.ndarray],
+        ego_colors: Optional[Iterable[int]],
+        moved_colors: Optional[Iterable[int]],
+    ) -> Set[str]:
+        f_keys: Set[str] = set()
+        for raw_item in (falsified_goal_rules or ()):
+            s_item = str(raw_item or "").strip()
+            if not s_item:
+                continue
+            f_keys.add(s_item)
+            f_keys.add(re.sub(r"\s+", "", s_item))
+            for fr in parse_dsl_hypotheses(s_item):
+                if fr.kind in GOAL_DSL_KINDS:
+                    f_keys.update(
+                        self._goal_rule_match_keys(
+                            fr,
+                            reference_frame=reference_frame,
+                            ego_colors=ego_colors,
+                            moved_colors=moved_colors,
+                        )
+                    )
+        latch_filter = None if active_latch_id is None else str(active_latch_id)
+        for sig_k, latch_k in self._falsified_rule_latches:
+            if latch_filter is not None and str(latch_k) != latch_filter:
+                continue
+            s_k = str(sig_k or "").strip()
+            if not s_k:
+                continue
+            f_keys.add(s_k)
+            f_keys.add(re.sub(r"\s+", "", s_k))
+            if "@" in s_k:
+                for fr in parse_dsl_hypotheses(s_k):
+                    if fr.kind in GOAL_DSL_KINDS:
+                        f_keys.update(
+                            self._goal_rule_match_keys(
+                                fr,
+                                reference_frame=reference_frame,
+                                ego_colors=ego_colors,
+                                moved_colors=moved_colors,
+                            )
+                        )
+        return f_keys
+
+    def _decode_generated_sequences(
+        self,
+        gen_ids: Any,
+        tokenizer: Any,
+        prompt_len: int,
+        truncate_dsl: bool,
+    ) -> List[str]:
+        texts: List[str] = []
+        if isinstance(gen_ids, str):
+            texts.append(gen_ids)
+        elif isinstance(gen_ids, (list, tuple)) and all(isinstance(x, str) for x in gen_ids):
+            texts.extend(str(x) for x in gen_ids)
+        elif tokenizer is not None and hasattr(tokenizer, "decode"):
+            if hasattr(gen_ids, "ndim") and int(gen_ids.ndim) >= 2:
+                rows = [gen_ids[i] for i in range(int(gen_ids.shape[0]))]
+            else:
+                rows = [gen_ids]
+            for seq_row in rows:
+                if hasattr(seq_row, "__len__") and len(seq_row) > prompt_len:
+                    seq_row = seq_row[prompt_len:]
+                texts.append(str(tokenizer.decode(seq_row, skip_special_tokens=True)))
+        if truncate_dsl:
+            return [_truncate_after_dsl_block(t) if t else "" for t in texts]
+        return texts
+
     def deliberate(
         self,
         grid_64x64: np.ndarray,
@@ -4699,6 +4934,8 @@ class Arc3System2Bridge:
         moved_colors: Optional[Iterable[int]] = None,
         level_init_frame: Optional[np.ndarray] = None,
         falsified_goal_rules: Optional[Sequence[str]] = None,
+        goal_dsl_best_of_k: Optional[int] = None,
+        active_latch_id: Optional[Union[str, int]] = None,
     ) -> System2DeliberationResult:
         """
         Executes a full grounded multimodal System-2 deliberation pass and returns a calibrated
@@ -4825,6 +5062,7 @@ class Arc3System2Bridge:
                         "system2_policy": active_policy,
                         "goal_dsl_mode": active_goal_dsl,
                         "verified_goal_rules_count": len(self.verified_goal_rules),
+                        "verified_goal_rules_cumulative_count": int(self.cumulative_verified_goal_rules_count),
                     },
                     system2_policy=active_policy,
                     verified_action_vetoes=compiled_off["verified_action_vetoes"],
@@ -4860,6 +5098,7 @@ class Arc3System2Bridge:
                     "system2_policy": active_policy,
                     "goal_dsl_mode": active_goal_dsl,
                     "verified_goal_rules_count": len(self.verified_goal_rules),
+                    "verified_goal_rules_cumulative_count": int(self.cumulative_verified_goal_rules_count),
                 },
                 system2_policy=active_policy,
                 verified_goal_rules=list(self.verified_goal_rules),
@@ -4905,6 +5144,17 @@ class Arc3System2Bridge:
             if self._explicit_max_new_tokens
             else (48 if is_retro_compiler else self.max_new_tokens)
         )
+        eff_best_of_k = max(
+            1,
+            int(self.goal_dsl_best_of_k if goal_dsl_best_of_k is None else goal_dsl_best_of_k),
+        )
+        use_best_of_k = bool(
+            eff_best_of_k > 1
+            and is_retro_compiler
+            and active_goal_dsl
+            and self.enable_dsl_generation
+            and hasattr(self.lh_model, "generate")
+        )
         skipped_blank_ablation = False
         skip_unused_prefill = bool(
             is_retro_compiler
@@ -4913,6 +5163,9 @@ class Arc3System2Bridge:
             and not bool(return_callosal_embedding)
         )
         callosal_embedding: Optional[torch.Tensor] = None
+        gen_pad_id: Optional[int] = None
+        gen_extra_stop_ids: Set[int] = set()
+        gen_prompt_len: int = int(enc_img["input_ids"].shape[-1]) if "input_ids" in enc_img else 0
 
         with torch.no_grad():
             logits_img = None
@@ -5061,25 +5314,37 @@ class Arc3System2Bridge:
             if self.enable_dsl_generation and hasattr(self.lh_model, "generate"):
                 try:
                     pad_id = getattr(tok_for_spans, "pad_token_id", None)
+                    eos_cfg = getattr(
+                        getattr(self.lh_model, "config", None), "eos_token_id", None
+                    )
+                    if isinstance(eos_cfg, (list, tuple)):
+                        for _eid in eos_cfg:
+                            if _eid is not None:
+                                gen_extra_stop_ids.add(int(_eid))
+                    elif eos_cfg is not None:
+                        gen_extra_stop_ids.add(int(eos_cfg))
                     if pad_id is None:
                         eos_raw = getattr(tok_for_spans, "eos_token_id", None)
                         if eos_raw is None:
-                            eos_raw = getattr(
-                                getattr(self.lh_model, "config", None), "eos_token_id", None
-                            )
+                            eos_raw = eos_cfg
                         if isinstance(eos_raw, (list, tuple)):
                             pad_id = int(eos_raw[0]) if eos_raw else None
                         elif eos_raw is not None:
                             pad_id = int(eos_raw)
-                    prompt_len = int(enc_img["input_ids"].shape[-1]) if "input_ids" in enc_img else 0
+                    gen_pad_id = int(pad_id) if pad_id is not None else None
+                    prompt_len = gen_prompt_len
                     gen_kwargs: Dict[str, Any] = {
                         "max_new_tokens": int(eff_max_new_tokens),
                         "do_sample": False,
                     }
-                    if pad_id is not None:
-                        gen_kwargs["pad_token_id"] = int(pad_id)
+                    if gen_pad_id is not None:
+                        gen_kwargs["pad_token_id"] = gen_pad_id
                     if is_retro_compiler:
-                        stop_crit = _build_dsl_stopping_criteria(tok_for_spans, prompt_len)
+                        stop_crit = _build_dsl_stopping_criteria(
+                            tok_for_spans,
+                            prompt_len,
+                            extra_stop_token_ids=gen_extra_stop_ids if gen_extra_stop_ids else None,
+                        )
                         if stop_crit is not None:
                             gen_kwargs["stopping_criteria"] = stop_crit
                     try:
@@ -5091,22 +5356,217 @@ class Arc3System2Bridge:
                         except TypeError:
                             gen_kwargs.pop("pad_token_id", None)
                             gen_ids = self.lh_model.generate(**enc_img, **gen_kwargs)
-                    if isinstance(gen_ids, str):
-                        raw_generation = gen_ids
-                    elif tok_for_spans is not None and hasattr(tok_for_spans, "decode"):
-                        seq_out = gen_ids[0] if (hasattr(gen_ids, "ndim") and gen_ids.ndim >= 2) else gen_ids
-                        if hasattr(seq_out, "__len__") and len(seq_out) > prompt_len:
-                            seq_out = seq_out[prompt_len:]
-                        raw_generation = str(tok_for_spans.decode(seq_out, skip_special_tokens=True))
-                    if is_retro_compiler and raw_generation:
-                        raw_generation = _truncate_after_dsl_block(raw_generation)
+                    decoded_rank0 = self._decode_generated_sequences(
+                        gen_ids,
+                        tok_for_spans,
+                        prompt_len,
+                        truncate_dsl=is_retro_compiler,
+                    )
+                    raw_generation = decoded_rank0[0] if decoded_rank0 else ""
                 except Exception as exc:
                     self._last_generation_error = f"{type(exc).__name__}: {exc}"
                     raw_generation = ""
 
         # Parse & strictly verify any emitted DSL rules against empirical transition buffer
         eff_goal_ref = eff_init_frame if eff_init_frame is not None else grid
-        if raw_generation:
+        if use_best_of_k:
+            eff_latch_id = (
+                active_latch_id
+                if active_latch_id is not None
+                else state_info.get("active_latch_id", state_info.get("latch_id"))
+            )
+            eff_falsified_list = (
+                falsified_goal_rules
+                if falsified_goal_rules is not None
+                else state_info.get("falsified_goal_rules")
+            )
+            falsified_goal_keys = self._build_falsified_goal_keyset(
+                eff_falsified_list,
+                active_latch_id=eff_latch_id,
+                reference_frame=eff_goal_ref,
+                ego_colors=eff_ego,
+                moved_colors=eff_moved,
+            )
+
+            def _eval_goal_candidate_text(cand_txt: str) -> Tuple[List[DSLRule], List[DSLRule], List[DSLRule]]:
+                if not cand_txt:
+                    return [], [], []
+                parsed_c = parse_dsl_hypotheses(cand_txt)
+                if not parsed_c:
+                    return [], [], []
+                non_falsified_c: List[DSLRule] = []
+                rejected_c: List[DSLRule] = []
+                for rule_c in parsed_c:
+                    if rule_c.kind in GOAL_DSL_KINDS and falsified_goal_keys:
+                        r_keys = self._goal_rule_match_keys(
+                            rule_c,
+                            reference_frame=eff_goal_ref,
+                            ego_colors=eff_ego,
+                            moved_colors=eff_moved,
+                        )
+                        if r_keys & falsified_goal_keys:
+                            rule_c.verified = False
+                            rule_c.retrodiction_accuracy = 0.0
+                            rule_c.support_count = 0
+                            rejected_c.append(rule_c)
+                            continue
+                    non_falsified_c.append(rule_c)
+                ver_c, rej_ver_c = verify_rules_batch(
+                    non_falsified_c,
+                    trans_list,
+                    strict_retrodiction=True,
+                    prior_win_transitions=prior_win_transitions,
+                    ego_colors=eff_ego,
+                    moved_colors=eff_moved,
+                    reference_frame=eff_goal_ref,
+                )
+                rejected_c.extend(rej_ver_c)
+                ver_goals_c = [vr for vr in ver_c if vr.kind in GOAL_DSL_KINDS]
+                return ver_c, rejected_c, ver_goals_c
+
+            # Step 1 (Rank-0 Greedy Anchor): early-exit if >= 1 verified non-falsified @goal_* rule
+            self.best_of_k_candidates_evaluated += 1
+            rank0_verified, rank0_rejected, rank0_verified_goals = _eval_goal_candidate_text(
+                raw_generation
+            )
+            if rank0_verified_goals:
+                self.last_best_of_k_selected_rank = 0
+                new_verified = rank0_verified
+                new_rejected = rank0_rejected
+                self.rejected_rules_count += len(rank0_rejected)
+            else:
+                self.best_of_k_candidates_rejected_total += 1
+                self.last_best_of_k_selected_rank = None
+                self.best_of_k_backup_calls += 1
+                backup_texts: List[str] = []
+                n_backup = int(eff_best_of_k - 1)
+                fork_devices = (
+                    [dev]
+                    if (isinstance(dev, torch.device) and dev.type == "cuda" and torch.cuda.is_available())
+                    else []
+                )
+                try:
+                    with torch.no_grad():
+                        with torch.random.fork_rng(devices=fork_devices):
+                            torch.manual_seed(int(self.seed) + 7919 * int(self.calls_made))
+                            need_seq_fallback = False
+                            try:
+                                backup_kwargs: Dict[str, Any] = {
+                                    "max_new_tokens": int(eff_max_new_tokens),
+                                    "do_sample": True,
+                                    "temperature": 0.55,
+                                    "top_p": 0.92,
+                                    "num_return_sequences": n_backup,
+                                }
+                                if gen_pad_id is not None:
+                                    backup_kwargs["pad_token_id"] = gen_pad_id
+                                stop_crit_backup = _build_dsl_stopping_criteria(
+                                    tok_for_spans,
+                                    gen_prompt_len,
+                                    extra_stop_token_ids=gen_extra_stop_ids if gen_extra_stop_ids else None,
+                                )
+                                if stop_crit_backup is not None:
+                                    backup_kwargs["stopping_criteria"] = stop_crit_backup
+                                try:
+                                    backup_ids = self.lh_model.generate(**enc_img, **backup_kwargs)
+                                except TypeError:
+                                    backup_kwargs.pop("stopping_criteria", None)
+                                    try:
+                                        backup_ids = self.lh_model.generate(**enc_img, **backup_kwargs)
+                                    except TypeError:
+                                        backup_kwargs.pop("pad_token_id", None)
+                                        backup_ids = self.lh_model.generate(**enc_img, **backup_kwargs)
+                                backup_texts = self._decode_generated_sequences(
+                                    backup_ids,
+                                    tok_for_spans,
+                                    gen_prompt_len,
+                                    truncate_dsl=True,
+                                )
+                                if len(backup_texts) < n_backup:
+                                    need_seq_fallback = True
+                            except (ValueError, RuntimeError, IndexError):
+                                need_seq_fallback = True
+
+                            if need_seq_fallback:
+                                self.best_of_k_backup_fallbacks += 1
+                                seq_texts: List[str] = []
+                                for _ in range(n_backup):
+                                    seq_kwargs: Dict[str, Any] = {
+                                        "max_new_tokens": int(eff_max_new_tokens),
+                                        "do_sample": True,
+                                        "temperature": 0.55,
+                                        "top_p": 0.92,
+                                    }
+                                    if gen_pad_id is not None:
+                                        seq_kwargs["pad_token_id"] = gen_pad_id
+                                    stop_crit_seq = _build_dsl_stopping_criteria(
+                                        tok_for_spans,
+                                        gen_prompt_len,
+                                        extra_stop_token_ids=gen_extra_stop_ids if gen_extra_stop_ids else None,
+                                    )
+                                    if stop_crit_seq is not None:
+                                        seq_kwargs["stopping_criteria"] = stop_crit_seq
+                                    try:
+                                        try:
+                                            seq_ids = self.lh_model.generate(**enc_img, **seq_kwargs)
+                                        except TypeError:
+                                            seq_kwargs.pop("stopping_criteria", None)
+                                            try:
+                                                seq_ids = self.lh_model.generate(**enc_img, **seq_kwargs)
+                                            except TypeError:
+                                                seq_kwargs.pop("pad_token_id", None)
+                                                seq_ids = self.lh_model.generate(**enc_img, **seq_kwargs)
+                                        decoded_one = self._decode_generated_sequences(
+                                            seq_ids,
+                                            tok_for_spans,
+                                            gen_prompt_len,
+                                            truncate_dsl=True,
+                                        )
+                                        seq_texts.append(decoded_one[0] if decoded_one else "")
+                                    except Exception as seq_exc:
+                                        self.best_of_k_generation_errors += 1
+                                        self._last_generation_error = f"{type(seq_exc).__name__}: {seq_exc}"
+                                        seq_texts.append("")
+                                backup_texts = seq_texts
+                except Exception as exc:
+                    self.best_of_k_generation_errors += 1
+                    self._last_generation_error = f"{type(exc).__name__}: {exc}"
+                    backup_texts = []
+
+                # Step 2 (First-Verified Non-Falsified Selection — ZERO multi-rule union dilution)
+                backup_hit = False
+                for row_offset, cand_txt in enumerate(backup_texts[:n_backup]):
+                    rank_j = row_offset + 1
+                    self.best_of_k_candidates_evaluated += 1
+                    cand_ver, cand_rej, cand_ver_goals = _eval_goal_candidate_text(cand_txt)
+                    if cand_ver_goals:
+                        self.last_best_of_k_selected_rank = int(rank_j)
+                        self.best_of_k_backup_hits += 1
+                        raw_generation = cand_txt
+                        new_verified = cand_ver
+                        new_rejected = cand_rej
+                        backup_hit = True
+                        break
+                    self.best_of_k_candidates_rejected_total += 1
+
+                if not backup_hit:
+                    # Apples-to-apples rejection accounting with v0.7.0 when all K rows fail
+                    new_verified = rank0_verified
+                    new_rejected = rank0_rejected
+                    self.rejected_rules_count += len(rank0_rejected)
+
+            existing_sigs = {r.signature() for r in self.verified_rules}
+            existing_goal_sigs = {r.signature() for r in self.verified_goal_rules}
+            for vr in new_verified:
+                sig_vr = vr.signature()
+                if sig_vr not in existing_sigs:
+                    self.verified_rules.append(vr)
+                    existing_sigs.add(sig_vr)
+                if vr.kind in GOAL_DSL_KINDS and sig_vr not in existing_goal_sigs:
+                    self.verified_goal_rules.append(vr)
+                    existing_goal_sigs.add(sig_vr)
+                    self._record_cumulative_verified_goal(vr)
+        elif raw_generation:
             parsed_rules = parse_dsl_hypotheses(raw_generation)
             new_verified, new_rejected = verify_rules_batch(
                 parsed_rules,
@@ -5128,6 +5588,7 @@ class Arc3System2Bridge:
                 if vr.kind in GOAL_DSL_KINDS and sig_vr not in existing_goal_sigs:
                     self.verified_goal_rules.append(vr)
                     existing_goal_sigs.add(sig_vr)
+                    self._record_cumulative_verified_goal(vr)
 
         exec_goal_h = compile_executable_goal_heuristic(
             self.verified_goal_rules,
@@ -5175,6 +5636,15 @@ class Arc3System2Bridge:
                     "new_verified_count": len(new_verified),
                     "new_rejected_count": len(new_rejected),
                     "verified_goal_rules_count": len(self.verified_goal_rules),
+                    "verified_goal_rules_cumulative_count": int(self.cumulative_verified_goal_rules_count),
+                    "goal_dsl_best_of_k": int(eff_best_of_k),
+                    "best_of_k_backup_calls": int(self.best_of_k_backup_calls),
+                    "best_of_k_backup_hits": int(self.best_of_k_backup_hits),
+                    "best_of_k_backup_fallbacks": int(self.best_of_k_backup_fallbacks),
+                    "best_of_k_generation_errors": int(self.best_of_k_generation_errors),
+                    "best_of_k_candidates_evaluated": int(self.best_of_k_candidates_evaluated),
+                    "best_of_k_candidates_rejected_total": int(self.best_of_k_candidates_rejected_total),
+                    "last_best_of_k_selected_rank": self.last_best_of_k_selected_rank,
                     "verified_veto_count": len(compiled["verified_action_vetoes"]),
                     "verified_bonus_count": len(compiled["verified_action_bonuses"]),
                     "calls_made": self.calls_made,
@@ -5280,6 +5750,7 @@ class Arc3System2Bridge:
                 "new_verified_count": len(new_verified),
                 "new_rejected_count": len(new_rejected),
                 "verified_goal_rules_count": len(self.verified_goal_rules),
+                "verified_goal_rules_cumulative_count": int(self.cumulative_verified_goal_rules_count),
                 "calls_made": self.calls_made,
                 "calls_this_level": self.calls_this_level,
             },

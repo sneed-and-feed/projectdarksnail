@@ -1,0 +1,70 @@
+# Declarative Cloud Run Job template — DarkSnail v0.8.0 Phase 2 (4-Arm Paired 25-Game / 183-Level Eval).
+# Reuses the verified Phase-1 Canonical 8-Family Goal-DSL Stiefel-LoRA adapter from read-only GCS FUSE /mnt/models
+# and uploads Phase-2 receipts to a dedicated GCS prefix so Phase-1 artifacts are never overwritten:
+#   Arm A: v0.7.0 CPU + Pinned v0.4 Wide-JEPA (71/183 anchor)
+#   Arm B: v0.8.0 CPU + Clock-Synced Playfield Click Laws
+#   Arm C: v0.8.0 + Zero-Shot Gemma-4-31B (pass@4 + 0-Stall Wake Gate)
+#   Arm D: v0.8.0 Full + Canonical 8-Family Goal-LoRA (pass@4 + 0-Stall Wake Gate)
+# Copy locally and replace <PROJECT_ID>, <PROJECT_NUMBER>, <REGION>, <BUCKET>, and <PHASE1_RUN> before running:
+#   gcloud run jobs replace job_v08_phase2.local.yaml --region=<REGION>
+#   gcloud run jobs execute darksnail-v08-phase2-eval --region=<REGION> --async
+#
+# NEVER commit real GCP project IDs, project numbers, bucket names, service account emails, or tokens.
+
+apiVersion: run.googleapis.com/v1
+kind: Job
+metadata:
+  name: darksnail-v08-phase2-eval
+  namespace: '<PROJECT_NUMBER>'
+  annotations:
+    run.googleapis.com/launch-stage: BETA
+spec:
+  template:
+    metadata:
+      annotations:
+        run.googleapis.com/execution-environment: gen2
+        run.googleapis.com/gpu-zonal-redundancy-disabled: 'true'
+    spec:
+      taskCount: 1
+      template:
+        spec:
+          maxRetries: 0
+          timeoutSeconds: '10800'
+          nodeSelector:
+            run.googleapis.com/accelerator: nvidia-rtx-pro-6000
+          containers:
+            - image: <REGION>-docker.pkg.dev/<PROJECT_ID>/darksnail-gpu/darksnail-runner:latest
+              args:
+                - --notebook
+                - notebooks/darksnail_v08_best_of_k_click_colab.ipynb
+                - --model-dir
+                - /mnt/models/gemma-4-31B-it
+                - --output-dir
+                - /tmp/darksnail_v08_phase2
+                - --gcs-upload
+                - gs://<BUCKET>/darksnail-runs/v08-phase2
+                - --params-json
+                - '{"SMOKE_TEST":false,"ARC3_SEED":0,"MAX_ACTIONS":1000,"RUN_GOAL_LORA_TRAIN":false,"RUN_EVAL_ARMS":true,"V08_BEST_OF_K":4,"PRETRAINED_V08_LORA_PATH":"/mnt/models/darksnail-runs/<PHASE1_RUN>/gemma4_arc3_v08_goal_dsl_stiefel_lora.safetensors","MODEL_SOURCE":"gcs","MOUNT_GOOGLE_DRIVE":false}'
+                - --export-html
+              env:
+                - name: HF_HUB_OFFLINE
+                  value: '1'
+                - name: PYTORCH_CUDA_ALLOC_CONF
+                  value: expandable_segments:True
+                - name: ALLOW_GATE3_OVERRIDE
+                  value: '0'
+              resources:
+                limits:
+                  cpu: '20'
+                  memory: 80Gi
+                  nvidia.com/gpu: '1'
+              volumeMounts:
+                - name: models-vol
+                  mountPath: /mnt/models
+          volumes:
+            - name: models-vol
+              csi:
+                driver: gcsfuse.run.googleapis.com
+                readOnly: true
+                volumeAttributes:
+                  bucketName: <BUCKET>

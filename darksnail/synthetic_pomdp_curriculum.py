@@ -2528,7 +2528,8 @@ def _goal_ep_contact(
     ]
     alt = [a for a in (1, 2, 3, 4) if a != a_move]
     cands = [(0.62, a_move), (0.16, alt[0]), (0.12, alt[1]), (0.10, alt[2])]
-    positives = [f"@goal_contact(color_a={c_ego}, color_b={c_beacon})"]
+    ca, cb = min(c_ego, c_beacon), max(c_ego, c_beacon)
+    positives = [f"@goal_contact(color_a={ca}, color_b={cb})"]
     hard_negatives = [
         f"@goal_contact(color_a={c_ego}, color_b={c_decoy})",
         f"@goal_contact(color_a={c_beacon}, color_b={c_decoy})",
@@ -2592,7 +2593,8 @@ def _goal_ep_match_color_count(
     else:
         alt = [a for a in (1, 2, 3, 4) if a != a_act]
         cands = [(0.58, a_act), (0.18, alt[0]), (0.14, alt[1]), (0.10, alt[2])]
-    positives = [f"@goal_match_color_count(color_a={c_paint}, color_b={c_ref})"]
+    ca, cb = min(c_paint, c_ref), max(c_paint, c_ref)
+    positives = [f"@goal_match_color_count(color_a={ca}, color_b={cb})"]
     hard_negatives = [
         f"@goal_match_color_count(color_a={c_paint}, color_b={c_decoy})",
         f"@goal_match_color_count(color_a={c_ref}, color_b={c_decoy})",
@@ -2760,7 +2762,8 @@ def _goal_ep_align_bbox(
     ]
     alt = [a for a in (1, 2, 3, 4) if a != a_move]
     cands = [(0.62, a_move), (0.16, alt[0]), (0.12, alt[1]), (0.10, alt[2])]
-    positives = [f"@goal_align_bbox(color_a={c_piece}, color_b={c_frame})"]
+    ca, cb = min(c_piece, c_frame), max(c_piece, c_frame)
+    positives = [f"@goal_align_bbox(color_a={ca}, color_b={cb})"]
     hard_negatives = [
         f"@goal_align_bbox(color_a={c_piece}, color_b={c_decoy_frame})",
         f"@goal_align_bbox(color_a={c_frame}, color_b={c_decoy_frame})",
@@ -3029,7 +3032,8 @@ def _goal_ep_match_pattern(
         alt = [a for a in (1, 2, 3, 4) if a != a_act]
         cands = [(0.60, a_act), (0.16, alt[0]), (0.14, alt[1]), (0.10, alt[2])]
 
-    positives = [f"@goal_match_pattern(color_a={c_ref}, color_b={c_work})"]
+    ca, cb = min(c_ref, c_work), max(c_ref, c_work)
+    positives = [f"@goal_match_pattern(color_a={ca}, color_b={cb})"]
     hard_negatives = [
         f"@goal_match_color_count(color_a={c_ref}, color_b={c_work})",
         f"@goal_match_pattern(color_a={c_ref}, color_b={c_decoy1})",
@@ -3260,6 +3264,7 @@ def generate_goal_dsl_curriculum(
                     frames[0],
                     ego_colors=ego_arg,
                     moved_colors=moved_c if moved_c else None,
+                    canonicalize_symmetric=True,
                 )
 
         if role_rule is not None:

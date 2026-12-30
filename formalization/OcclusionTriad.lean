@@ -137,6 +137,18 @@ This module formalizes the core mathematical synthesis of **Project DarkSnail**
     and incurs at most $|P \setminus P^\ast| \cdot |Q|$ terminal mirage detours; every infinite
     valid trace stabilizes in finite time while keeping every sufficient predicate $p \in P^\ast$
     strictly unfalsified across all latch states.
+
+17. **DarkSnail v0.8.0 Greedy-Anchored Best-of-$K$ Sound Dominance & Playfield Subgrid
+    Retrodiction Invariance (`greedy_anchored_best_of_k_sound_dominance`,
+    `playfield_subgrid_retrodiction_invariance`)**:
+    First, for first-verified non-falsified candidate selection `selectFirstVerified` over a
+    greedy-anchored candidate list `h₀ :: rest` under any sound verifier (`ver h = true → h ∈ V_star`),
+    proves zero false-positive inflation for all $K \ge 1$, exact preservation of every Rank-0
+    greedy hit (zero dilution), exact `pass@K` coverage characterization, and monotonic `pass@K`
+    coverage dominance. Second, for any playfield-scoped click operator `liftPlayfieldLaw P localRule`
+    acting on coordinates inside $P$ and leaving $P^c$ untouched, proves exact pixel-for-pixel
+    agreement on $P$ under any exogenous $P^c$ HUD/clock perturbation $\delta$, plus guaranteed
+    `none` predictions outside the verified playfield $P$.
 -/
 
 @[expose] public section
@@ -1916,5 +1928,186 @@ theorem mirage_falsification_eventual_valid_goal {P Q : Type*}
   · rintro ⟨p, hp⟩ n
     refine ⟨p, hp, fun q hmem => ?_⟩
     exact (Finset.mem_sdiff.mp (Finset.mem_product.mp (hsub n hmem)).1).2 hp
+
+/-! ### Theorem 17: DarkSnail v0.8.0 Greedy-Anchored Best-of-K Sound Dominance & Playfield Subgrid Retrodiction Invariance -/
+
+/-- First-verified non-falsified candidate selector for Greedy-Anchored Conditional Best-of-$K$
+Goal-DSL decoding: scans `cands` in rank order and commits only the first candidate `h` accepted
+by `ver` and not present in `falsified` (zero multi-rule union dilution). -/
+def selectFirstVerified {H : Type*} [DecidableEq H]
+    (ver : H → Bool) (falsified : Finset H) : List H → Option H
+  | [] => none
+  | h :: rest =>
+      if ver h = true ∧ h ∉ falsified then some h
+      else selectFirstVerified ver falsified rest
+
+/-- Soundness membership lemma for `selectFirstVerified`: any committed candidate belongs to
+`cands`, passes `ver`, and is not in `falsified`. -/
+lemma selectFirstVerified_eq_some_props {H : Type*} [DecidableEq H]
+    (ver : H → Bool) (falsified : Finset H) :
+    ∀ (cands : List H) (h : H),
+      selectFirstVerified ver falsified cands = some h →
+      h ∈ cands ∧ ver h = true ∧ h ∉ falsified
+  | [], _, h_eq => by simp [selectFirstVerified] at h_eq
+  | a :: rest, h, h_eq => by
+      unfold selectFirstVerified at h_eq
+      split_ifs at h_eq with ha
+      · simp only [Option.some.injEq] at h_eq
+        subst h_eq
+        exact ⟨List.mem_cons_self, ha.1, ha.2⟩
+      · rcases selectFirstVerified_eq_some_props ver falsified rest h h_eq with ⟨hmem, hver, hnf⟩
+        exact ⟨List.mem_cons_of_mem a hmem, hver, hnf⟩
+
+/-- Exact coverage characterization of `selectFirstVerified`: selection succeeds if and only if
+some candidate in `cands` is both verified and non-falsified. -/
+lemma selectFirstVerified_isSome_iff {H : Type*} [DecidableEq H]
+    (ver : H → Bool) (falsified : Finset H) :
+    ∀ (cands : List H),
+      (selectFirstVerified ver falsified cands).isSome = true ↔
+        ∃ h ∈ cands, ver h = true ∧ h ∉ falsified
+  | [] => by simp [selectFirstVerified]
+  | a :: rest => by
+      unfold selectFirstVerified
+      split_ifs with ha
+      · constructor
+        · intro _
+          exact ⟨a, List.mem_cons_self, ha.1, ha.2⟩
+        · intro _
+          rfl
+      · rw [selectFirstVerified_isSome_iff ver falsified rest]
+        constructor
+        · rintro ⟨h, hmem, hver, hnf⟩
+          exact ⟨h, List.mem_cons_of_mem a hmem, hver, hnf⟩
+        · rintro ⟨h, hmem, hver, hnf⟩
+          rcases List.mem_cons.mp hmem with rfl | hrest
+          · exact (ha ⟨hver, hnf⟩).elim
+          · exact ⟨h, hrest, hver, hnf⟩
+
+/-- **Theorem 17a (`greedy_anchored_best_of_k_sound_dominance`)**:
+For any sound retrodiction verifier `ver : H → Bool` (`∀ h, ver h = true → h ∈ V_star`),
+falsified set `falsified : Finset H`, and greedy-anchored candidate list `h₀ :: rest`:
+1. *Zero False-Positive Inflation:* for every candidate list `cands` (all $K \ge 1$),
+   `selectFirstVerified ver falsified cands = some h → h ∈ V_star ∧ h ∉ falsified`.
+2. *Exact Greedy-Anchor Preservation:* if the Rank-0 greedy anchor succeeds alone
+   (`selectFirstVerified ver falsified [h₀] = some h₀`), then `h₀ :: rest` commits `some h₀`
+   identically (zero dilution of `K = 1` greedy hits).
+3. *Exact `pass@K` Coverage Equivalence:* `(selectFirstVerified ver falsified cands).isSome = true`
+   if and only if `∃ h ∈ cands, ver h = true ∧ h ∉ falsified`.
+4. *Monotonic `pass@K` Coverage Dominance:* any Rank-0 hit guarantees a `pass@K` hit on
+   `h₀ :: rest`. -/
+theorem greedy_anchored_best_of_k_sound_dominance {H : Type*} [DecidableEq H]
+    (ver : H → Bool) (V_star : Set H) (falsified : Finset H)
+    (h_sound : ∀ h : H, ver h = true → h ∈ V_star)
+    (h₀ : H) (rest : List H) :
+    (∀ cands : List H, ∀ h : H,
+      selectFirstVerified ver falsified cands = some h → h ∈ V_star ∧ h ∉ falsified) ∧
+    (selectFirstVerified ver falsified [h₀] = some h₀ →
+      selectFirstVerified ver falsified (h₀ :: rest) = some h₀) ∧
+    (∀ cands : List H,
+      (selectFirstVerified ver falsified cands).isSome = true ↔
+        ∃ h ∈ cands, ver h = true ∧ h ∉ falsified) ∧
+    ((selectFirstVerified ver falsified [h₀]).isSome = true →
+      (selectFirstVerified ver falsified (h₀ :: rest)).isSome = true) := by
+  refine ⟨?_, ?_, selectFirstVerified_isSome_iff ver falsified, ?_⟩
+  · intro cands h h_eq
+    rcases selectFirstVerified_eq_some_props ver falsified cands h h_eq with ⟨_, hver, hnf⟩
+    exact ⟨h_sound h hver, hnf⟩
+  · intro h0_hit
+    unfold selectFirstVerified at h0_hit ⊢
+    split_ifs at h0_hit ⊢ with ha
+    · rfl
+    · simp [selectFirstVerified] at h0_hit
+  · intro h0_some
+    rw [selectFirstVerified_isSome_iff] at h0_some ⊢
+    rcases h0_some with ⟨h, hmem, hver, hnf⟩
+    rw [List.mem_singleton] at hmem
+    exact ⟨h, hmem ▸ List.mem_cons_self, hver, hnf⟩
+
+/-- Pixel-for-pixel agreement of two optional grid predictions restricted to a playfield
+`P : Finset Coord`. -/
+def agreeOnPlayfield {Coord Color : Type*} (P : Finset Coord) :
+    Option (Coord → Color) → Option (Coord → Color) → Prop
+  | none, none => True
+  | some g₁, some g₂ => ∀ z ∈ P, g₁ z = g₂ z
+  | _, _ => False
+
+/-- Lifts a playfield-local click rule `localRule` (depending strictly on the grid restriction
+`{z // z ∈ P} → Color`) into a full-canvas click operator that:
+- returns `none` for every click coordinate `c ∉ P`, and
+- when `c ∈ P` and `localRule` produces `some nextP`, updates only pixels `z ∈ P` while leaving
+  all exogenous coordinates `z ∉ P` untouched (`g z`). -/
+def liftPlayfieldLaw {Coord Color : Type*} [DecidableEq Coord]
+    (P : Finset Coord)
+    (localRule : ({z : Coord // z ∈ P} → Color) → Coord → Option (Coord → Color))
+    (g : Coord → Color) (c : Coord) : Option (Coord → Color) :=
+  if c ∈ P then
+    match localRule (fun z => g z.1) c with
+    | none => none
+    | some nextP => some (fun z => if z ∈ P then nextP z else g z)
+  else
+    none
+
+/-- **Theorem 17b (`playfield_subgrid_retrodiction_invariance`)**:
+For any playfield `P : Finset Coord`, playfield-local click rule `localRule`, grid
+`g : Coord → Color`, and exogenous HUD/clock perturbation `δ : (Coord → Color) → (Coord → Color)`
+supported strictly on `Pᶜ` (`∀ h, ∀ z ∈ P, δ h z = h z`), the lifted playfield-scoped click
+operator `law := liftPlayfieldLaw P localRule` satisfies:
+1. *Playfield Support & Frame Preservation:* every predicted transition `law g c = some g'`
+   requires `c ∈ P` and leaves every coordinate `z ∉ P` identical to `g z`.
+2. *Playfield Pixel Invariance Under Exogenous $P^c$ Perturbations:* `law (δ g) c` and `law g c`
+   agree pixel-for-pixel on every `z ∈ P` (`agreeOnPlayfield P (law (δ g) c) (law g c)`), and
+   whenever `law g c = some g'` there exists `g''` with `law (δ g) c = some g''`,
+   `∀ z ∈ P, g'' z = g' z`, and `∀ z ∉ P, g'' z = δ g z`.
+3. *Zero False Predictions Outside $P$:* for every click coordinate `c ∉ P`,
+   `law g c = none` and `law (δ g) c = none`. -/
+theorem playfield_subgrid_retrodiction_invariance {Coord Color : Type*} [DecidableEq Coord]
+    (P : Finset Coord)
+    (localRule : ({z : Coord // z ∈ P} → Color) → Coord → Option (Coord → Color))
+    (δ : (Coord → Color) → (Coord → Color))
+    (hδ : ∀ h : Coord → Color, ∀ z ∈ P, δ h z = h z)
+    (g : Coord → Color) :
+    let law := liftPlayfieldLaw P localRule
+    (∀ c g', law g c = some g' → c ∈ P ∧ ∀ z ∉ P, g' z = g z) ∧
+    (∀ c, agreeOnPlayfield P (law (δ g) c) (law g c)) ∧
+    (∀ c g', law g c = some g' →
+      ∃ g'', law (δ g) c = some g'' ∧ (∀ z ∈ P, g'' z = g' z) ∧ (∀ z ∉ P, g'' z = δ g z)) ∧
+    (∀ c, c ∉ P → law g c = none ∧ law (δ g) c = none) := by
+  dsimp only
+  have h_res : (fun z : {z : Coord // z ∈ P} => δ g z.1) = (fun z : {z : Coord // z ∈ P} => g z.1) := by
+    funext z
+    exact hδ g z.1 z.2
+  refine ⟨?_, ?_, ?_, ?_⟩
+  · intro c g' h_eq
+    unfold liftPlayfieldLaw at h_eq
+    split_ifs at h_eq with hc
+    cases h_lr : localRule (fun z => g z.1) c with
+    | none => simp [h_lr] at h_eq
+    | some nextP =>
+      simp only [h_lr, Option.some.injEq] at h_eq
+      subst h_eq
+      exact ⟨hc, fun z hz => by simp [hz]⟩
+  · intro c
+    unfold liftPlayfieldLaw
+    split_ifs with hc
+    · rw [h_res]
+      cases localRule (fun z => g z.1) c with
+      | none => trivial
+      | some nextP =>
+        intro z hz
+        simp [hz]
+    · trivial
+  · intro c g' h_eq
+    unfold liftPlayfieldLaw at h_eq ⊢
+    split_ifs at h_eq ⊢ with hc
+    rw [h_res]
+    cases h_lr : localRule (fun z => g z.1) c with
+    | none => simp [h_lr] at h_eq
+    | some nextP =>
+      simp only [h_lr, Option.some.injEq] at h_eq
+      subst h_eq
+      exact ⟨fun z => if z ∈ P then nextP z else δ g z, rfl,
+        fun z hz => by simp [hz], fun z hz => by simp [hz]⟩
+  · intro c hc
+    simp [liftPlayfieldLaw, hc]
 
 end Ultrametric.Analysis.OcclusionTriad

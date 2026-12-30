@@ -344,8 +344,10 @@ def _instantiate_darksnail_agent(
     enable_vlm_goal_dsl: bool = False,
     enable_v06_macro_causal: bool = False,
     enable_v07_falsification_click: bool = False,
+    enable_v08_best_of_k_click: bool = False,
+    v08_best_of_k: int = 4,
 ) -> Any:
-    """Instantiates `DarkSnailArc3Agent`, forwarding optional JEPA/System-2/v0.5/v0.6/v0.7 kwargs safely."""
+    """Instantiates `DarkSnailArc3Agent`, forwarding optional JEPA/System-2/v0.5/v0.6/v0.7/v0.8 kwargs safely."""
     desired_kwargs: Dict[str, Any] = {
         "max_actions": max_actions,
         "seed": seed,
@@ -357,6 +359,8 @@ def _instantiate_darksnail_agent(
         "enable_vlm_goal_dsl": bool(enable_vlm_goal_dsl),
         "enable_v06_macro_causal": bool(enable_v06_macro_causal),
         "enable_v07_falsification_click": bool(enable_v07_falsification_click),
+        "enable_v08_best_of_k_click": bool(enable_v08_best_of_k_click),
+        "v08_best_of_k": max(1, int(v08_best_of_k)),
     }
     try:
         sig = inspect.signature(DarkSnailArc3Agent.__init__)
@@ -380,6 +384,8 @@ def _instantiate_darksnail_agent(
         "enable_vlm_goal_dsl",
         "enable_v06_macro_causal",
         "enable_v07_falsification_click",
+        "enable_v08_best_of_k_click",
+        "v08_best_of_k",
     ):
         if attr_name not in filtered and not hasattr(agent, attr_name):
             setattr(agent, attr_name, desired_kwargs[attr_name])
@@ -508,6 +514,38 @@ def _extract_per_game_telemetry(agent: Any, res: Dict[str, Any]) -> None:
     else:
         res["v07_diagnostics"] = _json_safe(res["v07_diagnostics"])
 
+    if "verified_goal_rules_cumulative_count" not in res:
+        if bridge is not None and hasattr(bridge, "cumulative_verified_goal_rules_count"):
+            res["verified_goal_rules_cumulative_count"] = int(
+                getattr(bridge, "cumulative_verified_goal_rules_count", 0)
+            )
+        else:
+            v05_d = res.get("v05_diagnostics")
+            fallback_v05_cnt = (
+                int(v05_d.get("verified_goal_rules_count", 0))
+                if isinstance(v05_d, dict)
+                else 0
+            )
+            res["verified_goal_rules_cumulative_count"] = max(
+                fallback_v05_cnt, int(res.get("verified_goal_rules_count", 0))
+            )
+
+    if "zero_stall_vlm_calls" not in res:
+        res["zero_stall_vlm_calls"] = int(getattr(agent, "v08_zero_stall_vlm_calls", 0))
+
+    if "v08_diagnostics" not in res or res["v08_diagnostics"] is None:
+        raw_v08: Any = None
+        if hasattr(agent, "get_v08_diagnostics") and callable(agent.get_v08_diagnostics):
+            try:
+                raw_v08 = agent.get_v08_diagnostics()
+            except Exception:
+                raw_v08 = None
+        if raw_v08 is None and isinstance(res.get("v05_diagnostics"), dict):
+            raw_v08 = res["v05_diagnostics"].get("v08_diagnostics")
+        res["v08_diagnostics"] = _json_safe(raw_v08) if isinstance(raw_v08, dict) else {}
+    else:
+        res["v08_diagnostics"] = _json_safe(res["v08_diagnostics"])
+
 
 def _aggregate_v06_diagnostics(per_game: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
     """Aggregates per-game `v06_diagnostics` into a condition-level summary dict."""
@@ -599,6 +637,62 @@ def _aggregate_v07_diagnostics(per_game: Sequence[Dict[str, Any]]) -> Dict[str, 
         "flat_h_reset_safety_disarms": flat_h_reset_safety_disarms,
         "pure_click_vlm_wakes": pure_click_vlm_wakes,
         "mirage_vlm_requeries": mirage_vlm_requeries,
+    }
+
+
+def _aggregate_v08_diagnostics(per_game: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
+    """Aggregates per-game `v08_diagnostics` into a condition-level summary dict."""
+    any_enabled = False
+    v08_best_of_k = 0
+    zero_stall_vlm_calls = 0
+    zero_stall_vlm_calls_suppressed = 0
+    best_of_k_backup_calls = 0
+    best_of_k_backup_hits = 0
+    best_of_k_candidates_evaluated = 0
+    best_of_k_candidates_rejected_total = 0
+    best_of_k_backup_fallbacks = 0
+    best_of_k_generation_errors = 0
+    clock_mask_resyncs = 0
+    playfield_scoped_laws_induced = 0
+    verified_goal_rules_cumulative_count = 0
+    for g in per_game:
+        d = g.get("v08_diagnostics")
+        if not isinstance(d, dict) or not d:
+            continue
+        any_enabled = True
+        if v08_best_of_k <= 0 and "v08_best_of_k" in d:
+            v08_best_of_k = int(d.get("v08_best_of_k", 4))
+        zero_stall_vlm_calls += int(d.get("zero_stall_vlm_calls", 0))
+        zero_stall_vlm_calls_suppressed += int(d.get("zero_stall_vlm_calls_suppressed", 0))
+        best_of_k_backup_calls += int(d.get("best_of_k_backup_calls", 0))
+        best_of_k_backup_hits += int(d.get("best_of_k_backup_hits", 0))
+        best_of_k_candidates_evaluated += int(d.get("best_of_k_candidates_evaluated", 0))
+        best_of_k_candidates_rejected_total += int(
+            d.get("best_of_k_candidates_rejected_total", 0)
+        )
+        best_of_k_backup_fallbacks += int(d.get("best_of_k_backup_fallbacks", 0))
+        best_of_k_generation_errors += int(d.get("best_of_k_generation_errors", 0))
+        clock_mask_resyncs += int(d.get("clock_mask_resyncs", 0))
+        playfield_scoped_laws_induced += int(d.get("playfield_scoped_laws_induced", 0))
+        verified_goal_rules_cumulative_count += int(
+            d.get("verified_goal_rules_cumulative_count", 0)
+        )
+    if not any_enabled:
+        return {}
+    return {
+        "enable_v08_best_of_k_click": True,
+        "v08_best_of_k": v08_best_of_k if v08_best_of_k > 0 else 4,
+        "zero_stall_vlm_calls": zero_stall_vlm_calls,
+        "zero_stall_vlm_calls_suppressed": zero_stall_vlm_calls_suppressed,
+        "best_of_k_backup_calls": best_of_k_backup_calls,
+        "best_of_k_backup_hits": best_of_k_backup_hits,
+        "best_of_k_candidates_evaluated": best_of_k_candidates_evaluated,
+        "best_of_k_candidates_rejected_total": best_of_k_candidates_rejected_total,
+        "best_of_k_backup_fallbacks": best_of_k_backup_fallbacks,
+        "best_of_k_generation_errors": best_of_k_generation_errors,
+        "clock_mask_resyncs": clock_mask_resyncs,
+        "playfield_scoped_laws_induced": playfield_scoped_laws_induced,
+        "verified_goal_rules_cumulative_count": verified_goal_rules_cumulative_count,
     }
 
 
@@ -766,6 +860,8 @@ def evaluate_condition(
     enable_vlm_goal_dsl: bool = False,
     enable_v06_macro_causal: bool = False,
     enable_v07_falsification_click: bool = False,
+    enable_v08_best_of_k_click: bool = False,
+    v08_best_of_k: int = 4,
 ) -> Dict[str, Any]:
     _require_arc_runtime()
     arc = Arcade(operation_mode=OperationMode.OFFLINE, environments_dir=str(env_dir))
@@ -780,20 +876,26 @@ def evaluate_condition(
             res = run_random_legal_episode(env, max_actions=max_actions, seed=seed + idx)
             res.setdefault("verified_dsl_rules_count", 0)
             res.setdefault("verified_goal_rules_count", 0)
+            res.setdefault("verified_goal_rules_cumulative_count", 0)
             res.setdefault("rejected_dsl_rules_count", 0)
+            res.setdefault("zero_stall_vlm_calls", 0)
             res.setdefault("jepa_diagnostics", {})
             res.setdefault("v05_diagnostics", {})
             res.setdefault("v06_diagnostics", {})
             res.setdefault("v07_diagnostics", {})
+            res.setdefault("v08_diagnostics", {})
         elif condition_name == "unshielded_greedy":
             res = run_unshielded_greedy_episode(env, max_actions=max_actions, seed=seed + idx)
             res.setdefault("verified_dsl_rules_count", 0)
             res.setdefault("verified_goal_rules_count", 0)
+            res.setdefault("verified_goal_rules_cumulative_count", 0)
             res.setdefault("rejected_dsl_rules_count", 0)
+            res.setdefault("zero_stall_vlm_calls", 0)
             res.setdefault("jepa_diagnostics", {})
             res.setdefault("v05_diagnostics", {})
             res.setdefault("v06_diagnostics", {})
             res.setdefault("v07_diagnostics", {})
+            res.setdefault("v08_diagnostics", {})
         elif condition_name == "darksnail_v2_arc3":
             agent = _instantiate_darksnail_agent(
                 max_actions=max_actions,
@@ -806,6 +908,8 @@ def evaluate_condition(
                 enable_vlm_goal_dsl=enable_vlm_goal_dsl,
                 enable_v06_macro_causal=enable_v06_macro_causal,
                 enable_v07_falsification_click=enable_v07_falsification_click,
+                enable_v08_best_of_k_click=enable_v08_best_of_k_click,
+                v08_best_of_k=v08_best_of_k,
             )
             if lh_model is not None and system2_mode != "symbolic_offline":
                 try:
@@ -828,21 +932,38 @@ def evaluate_condition(
                         )
                     except TypeError:
                         agent.attach_gemma4_system2(lh_model, tokenizer=tokenizer, hook_layer=hook_layer)
+                eff_best_of_k = max(1, int(v08_best_of_k)) if enable_v08_best_of_k_click else 1
                 if getattr(agent, "system2_bridge", None) is None:
-                    agent.system2_bridge = Arc3System2Bridge(
-                        lh_model=lh_model,
-                        tokenizer=tokenizer,
-                        processor=processor,
-                        hook_layer=hook_layer,
-                        system2_mode=system2_mode,
-                        system2_policy=system2_policy,
-                        goal_dsl_mode=bool(enable_vlm_goal_dsl),
-                        seed=seed,
-                    )
+                    try:
+                        agent.system2_bridge = Arc3System2Bridge(
+                            lh_model=lh_model,
+                            tokenizer=tokenizer,
+                            processor=processor,
+                            hook_layer=hook_layer,
+                            system2_mode=system2_mode,
+                            system2_policy=system2_policy,
+                            goal_dsl_mode=bool(enable_vlm_goal_dsl),
+                            seed=seed,
+                            goal_dsl_best_of_k=eff_best_of_k,
+                        )
+                    except TypeError:
+                        agent.system2_bridge = Arc3System2Bridge(
+                            lh_model=lh_model,
+                            tokenizer=tokenizer,
+                            processor=processor,
+                            hook_layer=hook_layer,
+                            system2_mode=system2_mode,
+                            system2_policy=system2_policy,
+                            goal_dsl_mode=bool(enable_vlm_goal_dsl),
+                            seed=seed,
+                        )
+                        setattr(agent.system2_bridge, "goal_dsl_best_of_k", eff_best_of_k)
                 else:
                     agent.system2_bridge.system2_policy = system2_policy
                     if enable_vlm_goal_dsl:
                         agent.system2_bridge.goal_dsl_mode = True
+                    if enable_v08_best_of_k_click:
+                        setattr(agent.system2_bridge, "goal_dsl_best_of_k", eff_best_of_k)
                     if not getattr(agent.system2_bridge, "_explicit_max_new_tokens", False):
                         agent.system2_bridge.max_new_tokens = (
                             48 if system2_policy == "retrodiction_compiler" else 96
@@ -882,11 +1003,17 @@ def evaluate_condition(
     total_latch_states = sum(int(g.get("fsa_latch_states_discovered", 0)) for g in per_game)
     total_verified_dsl_rules = sum(int(g.get("verified_dsl_rules_count", 0)) for g in per_game)
     total_verified_goal_rules = sum(int(g.get("verified_goal_rules_count", 0)) for g in per_game)
+    total_verified_goal_rules_cumulative = sum(
+        int(g.get("verified_goal_rules_cumulative_count", 0)) for g in per_game
+    )
     total_rejected_dsl_rules = sum(int(g.get("rejected_dsl_rules_count", 0)) for g in per_game)
+    total_zero_stall_vlm_calls = sum(int(g.get("zero_stall_vlm_calls", 0)) for g in per_game)
 
     return {
         "condition": condition_name,
         "max_actions_per_game": max_actions,
+        "enable_v08_best_of_k_click": bool(enable_v08_best_of_k_click),
+        "v08_best_of_k": max(1, int(v08_best_of_k)),
         "num_games": len(game_ids),
         "total_levels_available": total_levels_available,
         "total_levels_completed": total_levels_completed,
@@ -904,9 +1031,12 @@ def evaluate_condition(
         "total_fsa_latch_states_discovered": total_latch_states,
         "total_verified_dsl_rules": total_verified_dsl_rules,
         "total_verified_goal_rules": total_verified_goal_rules,
+        "total_verified_goal_rules_cumulative": total_verified_goal_rules_cumulative,
         "total_rejected_dsl_rules": total_rejected_dsl_rules,
+        "zero_stall_vlm_calls": total_zero_stall_vlm_calls,
         "v06_diagnostics": _aggregate_v06_diagnostics(per_game),
         "v07_diagnostics": _aggregate_v07_diagnostics(per_game),
+        "v08_diagnostics": _aggregate_v08_diagnostics(per_game),
         "mean_actions_per_completed_level": round(
             float(total_actions) / float(total_levels_completed), 2
         )
@@ -1055,6 +1185,18 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=False,
         help="Enable DarkSnail v0.7.0 Empirical Goal Falsification, ComponentClickDreamer, Safe Flat-H Stall Wake, and 8-Schema Predicates.",
     )
+    parser.add_argument(
+        "--enable-v08-best-of-k-click",
+        action="store_true",
+        default=False,
+        help="Enable DarkSnail v0.8.0 Greedy-Anchored Conditional Best-of-K Goal Decoding, Zero-Stall Wake Gate, and Clock-Synced Playfield Click Laws.",
+    )
+    parser.add_argument(
+        "--v08-best-of-k",
+        type=int,
+        default=4,
+        help="Best-of-K budget for v0.8.0 Greedy-Anchored Conditional Goal Decoding (default: 4).",
+    )
     return parser
 
 
@@ -1135,6 +1277,8 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
             enable_vlm_goal_dsl=bool(args.enable_vlm_goal_dsl) if cond == "darksnail_v2_arc3" else False,
             enable_v06_macro_causal=bool(args.enable_v06_macro_causal) if cond == "darksnail_v2_arc3" else False,
             enable_v07_falsification_click=bool(args.enable_v07_falsification_click) if cond == "darksnail_v2_arc3" else False,
+            enable_v08_best_of_k_click=bool(args.enable_v08_best_of_k_click) if cond == "darksnail_v2_arc3" else False,
+            v08_best_of_k=max(1, int(args.v08_best_of_k)) if cond == "darksnail_v2_arc3" else 1,
         )
         if cond in existing_summary.get("conditions", {}) and len(game_ids) < len(all_game_ids):
             prev_games = {g["game_id"].split("-")[0]: g for g in existing_summary["conditions"][cond].get("per_game", [])}
@@ -1156,11 +1300,18 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
             cond_res["total_verified_goal_rules"] = sum(
                 int(g.get("verified_goal_rules_count", 0)) for g in merged_per_game
             )
+            cond_res["total_verified_goal_rules_cumulative"] = sum(
+                int(g.get("verified_goal_rules_cumulative_count", 0)) for g in merged_per_game
+            )
             cond_res["total_rejected_dsl_rules"] = sum(
                 int(g.get("rejected_dsl_rules_count", 0)) for g in merged_per_game
             )
+            cond_res["zero_stall_vlm_calls"] = sum(
+                int(g.get("zero_stall_vlm_calls", 0)) for g in merged_per_game
+            )
             cond_res["v06_diagnostics"] = _aggregate_v06_diagnostics(merged_per_game)
             cond_res["v07_diagnostics"] = _aggregate_v07_diagnostics(merged_per_game)
+            cond_res["v08_diagnostics"] = _aggregate_v08_diagnostics(merged_per_game)
             cond_res["mean_actions_per_completed_level"] = (
                 round(float(cond_res["total_actions_taken"]) / float(cond_res["total_levels_completed"]), 2)
                 if cond_res["total_levels_completed"] > 0
@@ -1213,6 +1364,8 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         "enable_vlm_goal_dsl": bool(args.enable_vlm_goal_dsl),
         "enable_v06_macro_causal": bool(args.enable_v06_macro_causal),
         "enable_v07_falsification_click": bool(args.enable_v07_falsification_click),
+        "enable_v08_best_of_k_click": bool(args.enable_v08_best_of_k_click),
+        "v08_best_of_k": max(1, int(args.v08_best_of_k)),
         "conditions": results_by_cond,
         "paired_statistics": paired_stats,
     }

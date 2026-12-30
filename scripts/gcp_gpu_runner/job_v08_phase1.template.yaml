@@ -1,0 +1,67 @@
+# Declarative Cloud Run Job template — DarkSnail v0.8.0 Phase 1 (56-Step Canonical 8-Family Goal-DSL Stiefel-LoRA + Strict Gate 3).
+# Uses family_weights={"goal_contact": 1.25} on the 640-episode train split and uniform 80-episode held-out val split,
+# enforcing strict Gate 3 (episode_clean_pass_rate >= 0.90, per_family_min >= 0.80, total_parsed_rules <= 84,
+# val_loss_after <= 0.15, 0 rollbacks) with ALLOW_GATE3_OVERRIDE='0'.
+# Copy locally and replace <PROJECT_ID>, <PROJECT_NUMBER>, <REGION>, and <BUCKET> before running:
+#   gcloud run jobs replace job_v08_phase1.local.yaml --region=<REGION>
+#   gcloud run jobs execute darksnail-v08-phase1-lora --region=<REGION> --async
+#
+# NEVER commit real GCP project IDs, project numbers, bucket names, service account emails, or tokens.
+
+apiVersion: run.googleapis.com/v1
+kind: Job
+metadata:
+  name: darksnail-v08-phase1-lora
+  namespace: '<PROJECT_NUMBER>'
+  annotations:
+    run.googleapis.com/launch-stage: BETA
+spec:
+  template:
+    metadata:
+      annotations:
+        run.googleapis.com/execution-environment: gen2
+        run.googleapis.com/gpu-zonal-redundancy-disabled: 'true'
+    spec:
+      taskCount: 1
+      template:
+        spec:
+          maxRetries: 0
+          timeoutSeconds: '10800'
+          nodeSelector:
+            run.googleapis.com/accelerator: nvidia-rtx-pro-6000
+          containers:
+            - image: <REGION>-docker.pkg.dev/<PROJECT_ID>/darksnail-gpu/darksnail-runner:latest
+              args:
+                - --notebook
+                - notebooks/darksnail_v08_best_of_k_click_colab.ipynb
+                - --model-dir
+                - /mnt/models/gemma-4-31B-it
+                - --output-dir
+                - /tmp/darksnail_v08_phase1
+                - --gcs-upload
+                - gs://<BUCKET>/darksnail-runs/v08-phase1
+                - --params-json
+                - '{"SMOKE_TEST":false,"ARC3_SEED":0,"MAX_ACTIONS":1000,"RUN_GOAL_LORA_TRAIN":true,"RUN_EVAL_ARMS":false,"LORA_STEPS":56,"GOAL_CONTACT_WEIGHT":1.25,"MODEL_SOURCE":"gcs","MOUNT_GOOGLE_DRIVE":false}'
+                - --export-html
+              env:
+                - name: HF_HUB_OFFLINE
+                  value: '1'
+                - name: PYTORCH_CUDA_ALLOC_CONF
+                  value: expandable_segments:True
+                - name: ALLOW_GATE3_OVERRIDE
+                  value: '0'
+              resources:
+                limits:
+                  cpu: '20'
+                  memory: 80Gi
+                  nvidia.com/gpu: '1'
+              volumeMounts:
+                - name: models-vol
+                  mountPath: /mnt/models
+          volumes:
+            - name: models-vol
+              csi:
+                driver: gcsfuse.run.googleapis.com
+                readOnly: true
+                volumeAttributes:
+                  bucketName: <BUCKET>
