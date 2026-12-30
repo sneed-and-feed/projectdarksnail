@@ -1,0 +1,30 @@
+{
+  "timestamp_utc": "20261230_033314",
+  "repo_root": "/workspace/darksnail",
+  "input_notebook": "/workspace/darksnail/notebooks/darksnail_v08_best_of_k_click_colab.ipynb",
+  "cell_count": 15,
+  "executed_notebook": "/tmp/darksnail_v08_phase1/darksnail_v08_best_of_k_click_colab_executed_20261230_033314.ipynb",
+  "output_dir": "/tmp/darksnail_v08_phase1",
+  "model_source": "local_dir:/mnt/models/gemma-4-31B-it",
+  "gcs_upload": "gs://<BUCKET>/darksnail-runs/v08-phase1",
+  "kernel": "python3",
+  "timeout_sec": -1,
+  "parameters": {
+    "SMOKE_TEST": false,
+    "ARC3_SEED": 0,
+    "MAX_ACTIONS": 1000,
+    "RUN_GOAL_LORA_TRAIN": true,
+    "RUN_EVAL_ARMS": false,
+    "LORA_STEPS": 56,
+    "GOAL_CONTACT_WEIGHT": 1.25,
+    "MODEL_SOURCE": "gcs",
+    "MOUNT_GOOGLE_DRIVE": false
+  },
+  "dry_run": false,
+  "status": "failed",
+  "engine": "unknown",
+  "elapsed_sec": 2924.05,
+  "html_exported": false,
+  "html_path": null,
+  "error": "PapermillExecutionError: \n---------------------------------------------------------------------------\nException encountered at \"In [6]\":\n---------------------------------------------------------------------------\nRuntimeError                              Traceback (most recent call last)\nCell In[6], line 398\n    394     gc.collect()\n    395     torch.cuda.empty_cache()\n    396 \n    397     if not SMOKE_TEST and not _gate3_passed and not ALLOW_GATE3_OVERRIDE_FLAG:\n--> 398         raise RuntimeError(\n    399             \"Gate 3 Canonical 8-Family Goal-LoRA convergence check FAILED! \"\n    400             f\"Details: {json.dumps(gate3_convergence)}. \"\n    401             \"Set ALLOW_GATE3_OVERRIDE=1 to bypass intentionally.\"\n\nRuntimeError: Gate 3 Canonical 8-Family Goal-LoRA convergence check FAILED! Details: {\"clean_pass_before\": 0.1, \"clean_pass_after\": 0.9375, \"clean_pass_threshold\": 0.9, \"clean_pass_ok\": true, \"per_family_clean_pass_after\": {\"goal_clear\": 0.9, \"goal_contact\": 0.7, \"goal_match_color_count\": 1.0, \"goal_merge\": 1.0, \"goal_align_bbox\": 1.0, \"goal_sequence\": 1.0, \"goal_match_pattern\": 0.9, \"goal_uniform_color\": 1.0}, \"per_family_min_clean_pass\": 0.7, \"per_family_min_threshold\": 0.8, \"per_family_min_ok\": false, \"total_parsed_rules\": 81, \"max_parsed_rules_threshold\": 84, \"parsed_rules_ok\": true, \"val_loss_after\": 0.08945, \"val_loss_threshold\": 0.15, \"val_loss_ok\": true, \"num_rolled_back\": 0, \"zero_rollbacks_ok\": true, \"passed\": false, \"allow_gate3_override\": false, \"smoke_test_exempt\": false}. Set ALLOW_GATE3_OVERRIDE=1 to bypass intentionally.\n"
+}
