@@ -1,0 +1,52 @@
+{
+  "skipped": true,
+  "version": "v0.8.0",
+  "resumed_from_pretrained": "/mnt/models/darksnail-runs/v08-phase1/gemma4_arc3_v08_goal_dsl_stiefel_lora.safetensors",
+  "adapter_sha256": "7c09f79ed2251c38b2f6107829177c3877327289be73d3fa5cc75ca93917766b",
+  "adapter_report": {
+    "path": "/mnt/models/darksnail-runs/v08-phase1/gemma4_arc3_v08_goal_dsl_stiefel_lora.safetensors",
+    "loaded_tensors": 28,
+    "loaded_modules": 14,
+    "missing_keys": [],
+    "unexpected_keys": [],
+    "metadata": {
+      "config": "{\"rank\": 16, \"alpha\": 16.0, \"dropout\": 0.0, \"target_modules\": [\"q_proj\", \"k_proj\", \"o_proj\"], \"only_global_layers\": true, \"layer_indices\": [23, 29, 35, 41, 47, 53, 59], \"skip_k_eq_v_k_proj\": true, \"adapter_dtype\": \"float32\", \"seed\": 2026}",
+      "format": "darksnail-stiefel-lora-v1",
+      "num_modules": "14",
+      "adapter_params": "4874240",
+      "adapter_bytes": "19496960",
+      "module_names": "[\"model.language_model.layers.23.self_attn.o_proj\", \"model.language_model.layers.23.self_attn.q_proj\", \"model.language_model.layers.29.self_attn.o_proj\", \"model.language_model.layers.29.self_attn.q_proj\", \"model.language_model.layers.35.self_attn.o_proj\", \"model.language_model.layers.35.self_attn.q_proj\", \"model.language_model.layers.41.self_attn.o_proj\", \"model.language_model.layers.41.self_attn.q_proj\", \"model.language_model.layers.47.self_attn.o_proj\", \"model.language_model.layers.47.self_attn.q_proj\", \"model.language_model.layers.53.self_attn.o_proj\", \"model.language_model.layers.53.self_attn.q_proj\", \"model.language_model.layers.59.self_attn.o_proj\", \"model.language_model.layers.59.self_attn.q_proj\"]"
+    }
+  },
+  "phase1_gate3_receipt_checked": true,
+  "phase1_gate3_convergence": {
+    "clean_pass_before": 0.1,
+    "clean_pass_after": 0.9375,
+    "clean_pass_threshold": 0.9,
+    "clean_pass_ok": true,
+    "per_family_clean_pass_after": {
+      "goal_clear": 0.9,
+      "goal_contact": 0.7,
+      "goal_match_color_count": 1.0,
+      "goal_merge": 1.0,
+      "goal_align_bbox": 1.0,
+      "goal_sequence": 1.0,
+      "goal_match_pattern": 0.9,
+      "goal_uniform_color": 1.0
+    },
+    "per_family_min_clean_pass": 0.7,
+    "per_family_min_threshold": 0.8,
+    "per_family_min_ok": false,
+    "total_parsed_rules": 81,
+    "max_parsed_rules_threshold": 84,
+    "parsed_rules_ok": true,
+    "val_loss_after": 0.08945,
+    "val_loss_threshold": 0.15,
+    "val_loss_ok": true,
+    "num_rolled_back": 0,
+    "zero_rollbacks_ok": true,
+    "passed": false,
+    "allow_gate3_override": false,
+    "smoke_test_exempt": false
+  }
+}

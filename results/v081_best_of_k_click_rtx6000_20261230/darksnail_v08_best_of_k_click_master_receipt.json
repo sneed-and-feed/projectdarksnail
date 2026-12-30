@@ -1,0 +1,642 @@
+{
+  "suite": "darksnail_v08_best_of_k_click_colab",
+  "version": "v0.8.0",
+  "smoke_test": false,
+  "run_goal_lora_train": false,
+  "run_eval_arms": true,
+  "v08_best_of_k": 4,
+  "goal_contact_weight": 1.25,
+  "run_stamp": "20261230_101444",
+  "git_head": "22e707b25f340eed0b58bfcfa7e2889b21c5a71a",
+  "in_colab": false,
+  "arc3_seed": 0,
+  "seed": 2026,
+  "loader": {
+    "skipped": false,
+    "resolved_model_source": "/mnt/models/gemma-4-31B-it",
+    "model_source": "gcs",
+    "model_is_local": true,
+    "gcs_model_uri": null,
+    "model_class": "Gemma4ForConditionalGeneration",
+    "load_elapsed_sec": 1126.63,
+    "vram_allocated_gib": 58.259,
+    "tmpfs_delta_bytes": 2108,
+    "loader_telemetry": {
+      "elapsed_sec": 1122.7275,
+      "bytes_loaded": 62546338248,
+      "throughput_mb_s": 53.128506,
+      "num_shards": 2,
+      "num_range_requests": 571,
+      "chunk_size_bytes": 134217728,
+      "loader_mode": "local_parallel",
+      "model_class_resolved": "Gemma4ForConditionalGeneration",
+      "num_tensors_loaded": 1188,
+      "unexpected_keys_count": 0,
+      "materialized_meta_buffers": [
+        "model.vision_tower.encoder.rotary_emb.inv_freq",
+        "model.vision_tower.encoder.rotary_emb.original_inv_freq",
+        "model.language_model.embed_tokens.embed_scale",
+        "model.language_model.rotary_emb.full_attention_inv_freq",
+        "model.language_model.rotary_emb.full_attention_original_inv_freq",
+        "model.language_model.rotary_emb.sliding_attention_inv_freq",
+        "model.language_model.rotary_emb.sliding_attention_original_inv_freq"
+      ],
+      "device": "cuda:0",
+      "torch_dtype": "torch.bfloat16",
+      "max_workers": 16,
+      "max_inflight_chunks": 20,
+      "gcs_model_uri": null
+    },
+    "pinned_v04_jepa": {
+      "path": "checkpoints/jepa_v04/spherical_fork_jepa_v04_wide.safetensors",
+      "bytes": 20805100,
+      "sha256": "2c0a3ee5d655212a7d19761fd1e8f9d5d968c6306fac3f9943e6987db7dfbb64",
+      "sha256_verified": true,
+      "backbone_mode": "wide",
+      "tau_wake": 0.58905,
+      "drift_risk_threshold": 0.89711
+    }
+  },
+  "v08_goal_lora": {
+    "skipped": true,
+    "version": "v0.8.0",
+    "resumed_from_pretrained": "/mnt/models/darksnail-runs/v08-phase1/gemma4_arc3_v08_goal_dsl_stiefel_lora.safetensors",
+    "adapter_sha256": "7c09f79ed2251c38b2f6107829177c3877327289be73d3fa5cc75ca93917766b",
+    "adapter_report": {
+      "path": "/mnt/models/darksnail-runs/v08-phase1/gemma4_arc3_v08_goal_dsl_stiefel_lora.safetensors",
+      "loaded_tensors": 28,
+      "loaded_modules": 14,
+      "missing_keys": [],
+      "unexpected_keys": [],
+      "metadata": {
+        "config": "{\"rank\": 16, \"alpha\": 16.0, \"dropout\": 0.0, \"target_modules\": [\"q_proj\", \"k_proj\", \"o_proj\"], \"only_global_layers\": true, \"layer_indices\": [23, 29, 35, 41, 47, 53, 59], \"skip_k_eq_v_k_proj\": true, \"adapter_dtype\": \"float32\", \"seed\": 2026}",
+        "format": "darksnail-stiefel-lora-v1",
+        "num_modules": "14",
+        "adapter_params": "4874240",
+        "adapter_bytes": "19496960",
+        "module_names": "[\"model.language_model.layers.23.self_attn.o_proj\", \"model.language_model.layers.23.self_attn.q_proj\", \"model.language_model.layers.29.self_attn.o_proj\", \"model.language_model.layers.29.self_attn.q_proj\", \"model.language_model.layers.35.self_attn.o_proj\", \"model.language_model.layers.35.self_attn.q_proj\", \"model.language_model.layers.41.self_attn.o_proj\", \"model.language_model.layers.41.self_attn.q_proj\", \"model.language_model.layers.47.self_attn.o_proj\", \"model.language_model.layers.47.self_attn.q_proj\", \"model.language_model.layers.53.self_attn.o_proj\", \"model.language_model.layers.53.self_attn.q_proj\", \"model.language_model.layers.59.self_attn.o_proj\", \"model.language_model.layers.59.self_attn.q_proj\"]"
+      }
+    },
+    "phase1_gate3_receipt_checked": true,
+    "phase1_gate3_convergence": {
+      "clean_pass_before": 0.1,
+      "clean_pass_after": 0.9375,
+      "clean_pass_threshold": 0.9,
+      "clean_pass_ok": true,
+      "per_family_clean_pass_after": {
+        "goal_clear": 0.9,
+        "goal_contact": 0.7,
+        "goal_match_color_count": 1.0,
+        "goal_merge": 1.0,
+        "goal_align_bbox": 1.0,
+        "goal_sequence": 1.0,
+        "goal_match_pattern": 0.9,
+        "goal_uniform_color": 1.0
+      },
+      "per_family_min_clean_pass": 0.7,
+      "per_family_min_threshold": 0.8,
+      "per_family_min_ok": false,
+      "total_parsed_rules": 81,
+      "max_parsed_rules_threshold": 84,
+      "parsed_rules_ok": true,
+      "val_loss_after": 0.08945,
+      "val_loss_threshold": 0.15,
+      "val_loss_ok": true,
+      "num_rolled_back": 0,
+      "zero_rollbacks_ok": true,
+      "passed": false,
+      "allow_gate3_override": false,
+      "smoke_test_exempt": false
+    }
+  },
+  "four_arm_v08_ablation": {
+    "skipped": false,
+    "version": "v0.8.0",
+    "smoke_test": false,
+    "num_games": 25,
+    "max_actions_per_game": 1000,
+    "v08_best_of_k": 4,
+    "arc3_seed": 0,
+    "seed": 2026,
+    "diagnostic_plot": "v08_best_of_k_click_diagnostics.png",
+    "arm_summaries": {
+      "arm_a_v07_cpu_wide_jepa": {
+        "total_levels_completed": 71,
+        "total_levels_available": 183,
+        "level_completion_rate_pct": 38.8,
+        "full_games_won": 5,
+        "canonical_5_wins_preserved": true,
+        "official_rhae_scorecard_score_pct": 22.7587,
+        "total_vlm_calls": 0,
+        "zero_stall_vlm_calls": 0,
+        "total_verified_goal_rules": 0,
+        "total_verified_goal_rules_cumulative": 0,
+        "total_verified_dsl_rules": 0,
+        "total_rejected_dsl_rules": 0,
+        "v06_diagnostics": {
+          "macro_plans_triggered": 90,
+          "mean_macro_primitive_len": 9.089,
+          "causal_subgoals_pushed": 23,
+          "causal_subgoals_achieved": 3,
+          "causal_subgoals_expired": 17,
+          "carried_goals_revalidated": 0,
+          "jepa_rollout_fallbacks_used": 1930,
+          "adaptive_saturation_triggers": 0
+        },
+        "v07_diagnostics": {
+          "mirage_strikes_recorded": 61,
+          "mirage_triggered_subgoals": 3,
+          "click_laws_induced": 1,
+          "click_law_kinds": {
+            "component_recolor": 1
+          },
+          "click_law_predictions_used": 5768,
+          "observed_click_transitions": 7594,
+          "flat_h_stall_triggers": 6,
+          "flat_h_reset_safety_disarms": 1,
+          "pure_click_vlm_wakes": 0,
+          "mirage_vlm_requeries": 0
+        },
+        "v08_diagnostics": {},
+        "wall_time_sec": 1090.38
+      },
+      "arm_b_v08_click_laws_cpu": {
+        "total_levels_completed": 71,
+        "total_levels_available": 183,
+        "level_completion_rate_pct": 38.8,
+        "full_games_won": 5,
+        "canonical_5_wins_preserved": true,
+        "official_rhae_scorecard_score_pct": 22.7587,
+        "total_vlm_calls": 0,
+        "zero_stall_vlm_calls": 0,
+        "total_verified_goal_rules": 0,
+        "total_verified_goal_rules_cumulative": 0,
+        "total_verified_dsl_rules": 0,
+        "total_rejected_dsl_rules": 0,
+        "v06_diagnostics": {
+          "macro_plans_triggered": 92,
+          "mean_macro_primitive_len": 8.913,
+          "causal_subgoals_pushed": 24,
+          "causal_subgoals_achieved": 3,
+          "causal_subgoals_expired": 17,
+          "carried_goals_revalidated": 0,
+          "jepa_rollout_fallbacks_used": 1888,
+          "adaptive_saturation_triggers": 0
+        },
+        "v07_diagnostics": {
+          "mirage_strikes_recorded": 61,
+          "mirage_triggered_subgoals": 3,
+          "click_laws_induced": 1,
+          "click_law_kinds": {
+            "component_recolor": 1
+          },
+          "click_law_predictions_used": 17541,
+          "observed_click_transitions": 7582,
+          "flat_h_stall_triggers": 6,
+          "flat_h_reset_safety_disarms": 1,
+          "pure_click_vlm_wakes": 0,
+          "mirage_vlm_requeries": 0
+        },
+        "v08_diagnostics": {
+          "enable_v08_best_of_k_click": true,
+          "v08_best_of_k": 4,
+          "zero_stall_vlm_calls": 0,
+          "zero_stall_vlm_calls_suppressed": 0,
+          "best_of_k_backup_calls": 0,
+          "best_of_k_backup_hits": 0,
+          "best_of_k_candidates_evaluated": 0,
+          "best_of_k_candidates_rejected_total": 0,
+          "best_of_k_unique_backup_candidates": 0,
+          "best_of_k_backup_fallbacks": 0,
+          "best_of_k_generation_errors": 0,
+          "clock_mask_resyncs": 26,
+          "playfield_scoped_laws_induced": 1,
+          "verified_goal_rules_cumulative_count": 0
+        },
+        "wall_time_sec": 1109.33
+      },
+      "arm_c_v08_zeroshot_pass4": {
+        "total_levels_completed": 72,
+        "total_levels_available": 183,
+        "level_completion_rate_pct": 39.34,
+        "full_games_won": 5,
+        "canonical_5_wins_preserved": true,
+        "official_rhae_scorecard_score_pct": 22.7598,
+        "total_vlm_calls": 162,
+        "zero_stall_vlm_calls": 4,
+        "total_verified_goal_rules": 3,
+        "total_verified_goal_rules_cumulative": 12,
+        "total_verified_dsl_rules": 3,
+        "total_rejected_dsl_rules": 116,
+        "v06_diagnostics": {
+          "macro_plans_triggered": 101,
+          "mean_macro_primitive_len": 10.574,
+          "causal_subgoals_pushed": 27,
+          "causal_subgoals_achieved": 3,
+          "causal_subgoals_expired": 17,
+          "carried_goals_revalidated": 1,
+          "jepa_rollout_fallbacks_used": 1901,
+          "adaptive_saturation_triggers": 0
+        },
+        "v07_diagnostics": {
+          "mirage_strikes_recorded": 63,
+          "mirage_triggered_subgoals": 3,
+          "click_laws_induced": 1,
+          "click_law_kinds": {
+            "component_recolor": 1
+          },
+          "click_law_predictions_used": 17543,
+          "observed_click_transitions": 7608,
+          "flat_h_stall_triggers": 6,
+          "flat_h_reset_safety_disarms": 1,
+          "pure_click_vlm_wakes": 6,
+          "mirage_vlm_requeries": 0
+        },
+        "v08_diagnostics": {
+          "enable_v08_best_of_k_click": true,
+          "v08_best_of_k": 4,
+          "zero_stall_vlm_calls": 4,
+          "zero_stall_vlm_calls_suppressed": 4,
+          "best_of_k_backup_calls": 72,
+          "best_of_k_backup_hits": 1,
+          "best_of_k_candidates_evaluated": 299,
+          "best_of_k_candidates_rejected_total": 285,
+          "best_of_k_unique_backup_candidates": 45,
+          "best_of_k_backup_fallbacks": 0,
+          "best_of_k_generation_errors": 0,
+          "clock_mask_resyncs": 27,
+          "playfield_scoped_laws_induced": 1,
+          "verified_goal_rules_cumulative_count": 12
+        },
+        "wall_time_sec": 1566.94
+      },
+      "arm_d_v08_full_canonical_lora_pass4": {
+        "total_levels_completed": 72,
+        "total_levels_available": 183,
+        "level_completion_rate_pct": 39.34,
+        "full_games_won": 5,
+        "canonical_5_wins_preserved": true,
+        "official_rhae_scorecard_score_pct": 22.7601,
+        "total_vlm_calls": 157,
+        "zero_stall_vlm_calls": 4,
+        "total_verified_goal_rules": 5,
+        "total_verified_goal_rules_cumulative": 13,
+        "total_verified_dsl_rules": 5,
+        "total_rejected_dsl_rules": 106,
+        "v06_diagnostics": {
+          "macro_plans_triggered": 82,
+          "mean_macro_primitive_len": 10.512,
+          "causal_subgoals_pushed": 26,
+          "causal_subgoals_achieved": 5,
+          "causal_subgoals_expired": 14,
+          "carried_goals_revalidated": 2,
+          "jepa_rollout_fallbacks_used": 1901,
+          "adaptive_saturation_triggers": 0
+        },
+        "v07_diagnostics": {
+          "mirage_strikes_recorded": 65,
+          "mirage_triggered_subgoals": 3,
+          "click_laws_induced": 1,
+          "click_law_kinds": {
+            "component_recolor": 1
+          },
+          "click_law_predictions_used": 17543,
+          "observed_click_transitions": 7601,
+          "flat_h_stall_triggers": 6,
+          "flat_h_reset_safety_disarms": 1,
+          "pure_click_vlm_wakes": 6,
+          "mirage_vlm_requeries": 0
+        },
+        "v08_diagnostics": {
+          "enable_v08_best_of_k_click": true,
+          "v08_best_of_k": 4,
+          "zero_stall_vlm_calls": 4,
+          "zero_stall_vlm_calls_suppressed": 4,
+          "best_of_k_backup_calls": 65,
+          "best_of_k_backup_hits": 1,
+          "best_of_k_candidates_evaluated": 279,
+          "best_of_k_candidates_rejected_total": 258,
+          "best_of_k_unique_backup_candidates": 81,
+          "best_of_k_backup_fallbacks": 0,
+          "best_of_k_generation_errors": 0,
+          "clock_mask_resyncs": 27,
+          "playfield_scoped_laws_induced": 1,
+          "verified_goal_rules_cumulative_count": 13
+        },
+        "wall_time_sec": 1533.08
+      }
+    },
+    "paired_comparisons": {
+      "arm_b_v08_click_laws_cpu_vs_arm_a_v07_cpu_wide_jepa": {
+        "primary_test_note": "25-game levels_paired_stats (Wilcoxon/bootstrap) is primary; 183-level McNemar is game-clustered.",
+        "delta_levels_total": 0,
+        "delta_rhae_pct": 0.0,
+        "delta_vlm_calls": 0,
+        "per_game_level_deltas": {},
+        "levels_paired_stats": {
+          "n_pairs": 25,
+          "mean_diff": 0.0,
+          "sum_diff": 0.0,
+          "wins": 0,
+          "losses": 0,
+          "ties": 25,
+          "sign_test_p_value": 1.0,
+          "wilcoxon_p_value": 1.0,
+          "bootstrap_95_ci": [
+            0.0,
+            0.0
+          ]
+        },
+        "rhae_paired_stats": {
+          "n_pairs": 25,
+          "mean_diff": 0.0,
+          "sum_diff": 0.0,
+          "wins": 0,
+          "losses": 0,
+          "ties": 25,
+          "sign_test_p_value": 1.0,
+          "wilcoxon_p_value": 1.0,
+          "bootstrap_95_ci": [
+            0.0,
+            0.0
+          ]
+        },
+        "level_mcnemar_clustered": {
+          "n_pairs": 183,
+          "cand_only_wins": 0,
+          "base_only_wins": 0,
+          "discordant": 0,
+          "exact_mcnemar_p": 1.0,
+          "chi2_cc": 0.0
+        },
+        "full_win_mcnemar": {
+          "n_pairs": 25,
+          "cand_only_wins": 0,
+          "base_only_wins": 0,
+          "discordant": 0,
+          "exact_mcnemar_p": 1.0,
+          "chi2_cc": 0.0
+        }
+      },
+      "arm_c_v08_zeroshot_pass4_vs_arm_a_v07_cpu_wide_jepa": {
+        "primary_test_note": "25-game levels_paired_stats (Wilcoxon/bootstrap) is primary; 183-level McNemar is game-clustered.",
+        "delta_levels_total": 1,
+        "delta_rhae_pct": 0.0011,
+        "delta_vlm_calls": 162,
+        "per_game_level_deltas": {
+          "ar25": 1
+        },
+        "levels_paired_stats": {
+          "n_pairs": 25,
+          "mean_diff": 0.04,
+          "sum_diff": 1.0,
+          "wins": 1,
+          "losses": 0,
+          "ties": 24,
+          "sign_test_p_value": 1.0,
+          "wilcoxon_p_value": 0.31731050786291415,
+          "bootstrap_95_ci": [
+            0.0,
+            0.12
+          ]
+        },
+        "rhae_paired_stats": {
+          "n_pairs": 25,
+          "mean_diff": 0.0010255854862423863,
+          "sum_diff": 0.025639637156059658,
+          "wins": 1,
+          "losses": 0,
+          "ties": 24,
+          "sign_test_p_value": 1.0,
+          "wilcoxon_p_value": 0.31731050786291415,
+          "bootstrap_95_ci": [
+            0.0,
+            0.003076756458727159
+          ]
+        },
+        "level_mcnemar_clustered": {
+          "n_pairs": 183,
+          "cand_only_wins": 1,
+          "base_only_wins": 0,
+          "discordant": 1,
+          "exact_mcnemar_p": 1.0,
+          "chi2_cc": 0.0
+        },
+        "full_win_mcnemar": {
+          "n_pairs": 25,
+          "cand_only_wins": 0,
+          "base_only_wins": 0,
+          "discordant": 0,
+          "exact_mcnemar_p": 1.0,
+          "chi2_cc": 0.0
+        }
+      },
+      "arm_d_v08_full_canonical_lora_pass4_vs_arm_a_v07_cpu_wide_jepa": {
+        "primary_test_note": "25-game levels_paired_stats (Wilcoxon/bootstrap) is primary; 183-level McNemar is game-clustered.",
+        "delta_levels_total": 1,
+        "delta_rhae_pct": 0.0014,
+        "delta_vlm_calls": 157,
+        "per_game_level_deltas": {
+          "lf52": 1
+        },
+        "levels_paired_stats": {
+          "n_pairs": 25,
+          "mean_diff": 0.04,
+          "sum_diff": 1.0,
+          "wins": 1,
+          "losses": 0,
+          "ties": 24,
+          "sign_test_p_value": 1.0,
+          "wilcoxon_p_value": 0.31731050786291415,
+          "bootstrap_95_ci": [
+            0.0,
+            0.12
+          ]
+        },
+        "rhae_paired_stats": {
+          "n_pairs": 25,
+          "mean_diff": 0.0013271060552121439,
+          "sum_diff": 0.0331776513803036,
+          "wins": 1,
+          "losses": 0,
+          "ties": 24,
+          "sign_test_p_value": 1.0,
+          "wilcoxon_p_value": 0.31731050786291415,
+          "bootstrap_95_ci": [
+            0.0,
+            0.003981318165636432
+          ]
+        },
+        "level_mcnemar_clustered": {
+          "n_pairs": 183,
+          "cand_only_wins": 1,
+          "base_only_wins": 0,
+          "discordant": 1,
+          "exact_mcnemar_p": 1.0,
+          "chi2_cc": 0.0
+        },
+        "full_win_mcnemar": {
+          "n_pairs": 25,
+          "cand_only_wins": 0,
+          "base_only_wins": 0,
+          "discordant": 0,
+          "exact_mcnemar_p": 1.0,
+          "chi2_cc": 0.0
+        }
+      },
+      "arm_d_v08_full_canonical_lora_pass4_vs_arm_b_v08_click_laws_cpu": {
+        "primary_test_note": "25-game levels_paired_stats (Wilcoxon/bootstrap) is primary; 183-level McNemar is game-clustered.",
+        "delta_levels_total": 1,
+        "delta_rhae_pct": 0.0014,
+        "delta_vlm_calls": 157,
+        "per_game_level_deltas": {
+          "lf52": 1
+        },
+        "levels_paired_stats": {
+          "n_pairs": 25,
+          "mean_diff": 0.04,
+          "sum_diff": 1.0,
+          "wins": 1,
+          "losses": 0,
+          "ties": 24,
+          "sign_test_p_value": 1.0,
+          "wilcoxon_p_value": 0.31731050786291415,
+          "bootstrap_95_ci": [
+            0.0,
+            0.12
+          ]
+        },
+        "rhae_paired_stats": {
+          "n_pairs": 25,
+          "mean_diff": 0.0013271060552121439,
+          "sum_diff": 0.0331776513803036,
+          "wins": 1,
+          "losses": 0,
+          "ties": 24,
+          "sign_test_p_value": 1.0,
+          "wilcoxon_p_value": 0.31731050786291415,
+          "bootstrap_95_ci": [
+            0.0,
+            0.003981318165636432
+          ]
+        },
+        "level_mcnemar_clustered": {
+          "n_pairs": 183,
+          "cand_only_wins": 1,
+          "base_only_wins": 0,
+          "discordant": 1,
+          "exact_mcnemar_p": 1.0,
+          "chi2_cc": 0.0
+        },
+        "full_win_mcnemar": {
+          "n_pairs": 25,
+          "cand_only_wins": 0,
+          "base_only_wins": 0,
+          "discordant": 0,
+          "exact_mcnemar_p": 1.0,
+          "chi2_cc": 0.0
+        }
+      },
+      "arm_d_v08_full_canonical_lora_pass4_vs_arm_c_v08_zeroshot_pass4": {
+        "primary_test_note": "25-game levels_paired_stats (Wilcoxon/bootstrap) is primary; 183-level McNemar is game-clustered.",
+        "delta_levels_total": 0,
+        "delta_rhae_pct": 0.0003,
+        "delta_vlm_calls": -5,
+        "per_game_level_deltas": {
+          "ar25": -1,
+          "lf52": 1
+        },
+        "levels_paired_stats": {
+          "n_pairs": 25,
+          "mean_diff": 0.0,
+          "sum_diff": 0.0,
+          "wins": 1,
+          "losses": 1,
+          "ties": 23,
+          "sign_test_p_value": 1.0,
+          "wilcoxon_p_value": 1.0,
+          "bootstrap_95_ci": [
+            -0.12,
+            0.12
+          ]
+        },
+        "rhae_paired_stats": {
+          "n_pairs": 25,
+          "mean_diff": 0.00030152056896975754,
+          "sum_diff": 0.0075380142242439385,
+          "wins": 1,
+          "losses": 1,
+          "ties": 23,
+          "sign_test_p_value": 1.0,
+          "wilcoxon_p_value": 0.6547208460185769,
+          "bootstrap_95_ci": [
+            -0.003076756458727159,
+            0.003981318165636432
+          ]
+        },
+        "level_mcnemar_clustered": {
+          "n_pairs": 183,
+          "cand_only_wins": 1,
+          "base_only_wins": 1,
+          "discordant": 2,
+          "exact_mcnemar_p": 1.0,
+          "chi2_cc": 0.0
+        },
+        "full_win_mcnemar": {
+          "n_pairs": 25,
+          "cand_only_wins": 0,
+          "base_only_wins": 0,
+          "discordant": 0,
+          "exact_mcnemar_p": 1.0,
+          "chi2_cc": 0.0
+        }
+      }
+    }
+  },
+  "diagnostic_plot": "v08_best_of_k_click_diagnostics.png",
+  "total_output_bytes": 1124539,
+  "total_output_mb": 1.072,
+  "delta_hygiene_pass": true,
+  "files": [
+    {
+      "name": "arm_a_v07_cpu_wide_jepa_receipt.json",
+      "bytes": 123251
+    },
+    {
+      "name": "arm_b_v08_click_laws_cpu_receipt.json",
+      "bytes": 155181
+    },
+    {
+      "name": "arm_c_v08_zeroshot_pass4_receipt.json",
+      "bytes": 155303
+    },
+    {
+      "name": "arm_d_v08_full_canonical_lora_pass4_receipt.json",
+      "bytes": 155326
+    },
+    {
+      "name": "darksnail_v08_best_of_k_click_colab_executed_20261230_101435.ipynb",
+      "bytes": 180525
+    },
+    {
+      "name": "darksnail_v08_best_of_k_click_master_receipt.json",
+      "bytes": 20794
+    },
+    {
+      "name": "four_arm_v08_ablation_receipt.json",
+      "bytes": 14796
+    },
+    {
+      "name": "v08_best_of_k_click_diagnostics.png",
+      "bytes": 315100
+    },
+    {
+      "name": "v08_goal_lora_resume_receipt.json",
+      "bytes": 2618
+    },
+    {
+      "name": "v08_loader_receipt.json",
+      "bytes": 1645
+    }
+  ]
+}
