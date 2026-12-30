@@ -2628,6 +2628,7 @@ class StallGuidedBeamPlanner:
         # Track (weight, value, is_falsified, already_blended) so division by w_tot
         # never cancels 0.25x demotion when EVERY active heuristic term is falsified!
         vals: List[Tuple[float, float, bool, bool]] = []
+        rel_all_fal = False
         if has_rel:
             rel_h, rel_all_fal = self.distiller._score_goal_distance_impl(
                 frame_nope,
@@ -2654,7 +2655,18 @@ class StallGuidedBeamPlanner:
                         if callable(is_fal_fn)
                         else (vlm_scale < 0.999)
                     )
-                    vlm_w = 1.2 * vlm_scale
+                    selected_rank = int(getattr(vlm_goal_heuristic, "selected_rank", 0) or 0)
+                    n_prior_wins = int(
+                        getattr(
+                            self.distiller,
+                            "num_wins",
+                            len(getattr(self.distiller, "wins", ())),
+                        )
+                    )
+                    if has_rel and not rel_all_fal and (selected_rank >= 1 or n_prior_wins >= 2):
+                        vlm_w = 0.35 * vlm_scale
+                    else:
+                        vlm_w = 1.2 * vlm_scale
                     vals.append((vlm_w, vh_norm, vlm_fal, False))
             except (ValueError, TypeError, RuntimeError, ArithmeticError):
                 pass

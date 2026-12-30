@@ -352,6 +352,11 @@ class DarkSnailArc3Agent:
                 if bridge is not None
                 else 0
             ),
+            "best_of_k_unique_backup_candidates": (
+                int(getattr(bridge, "best_of_k_unique_backup_candidates", 0))
+                if bridge is not None
+                else 0
+            ),
             "best_of_k_backup_fallbacks": (
                 int(getattr(bridge, "best_of_k_backup_fallbacks", 0))
                 if bridge is not None
@@ -1192,7 +1197,7 @@ class DarkSnailArc3Agent:
         self.gemma4_deliberated_states.add(cur_hash)
         self.gemma4_calls_made += 1
         self.gemma4_calls_this_level += 1
-        if not bool(getattr(self, "v05_stall_active", False)):
+        if int(self.steps_since_progress) <= 0:
             self.v08_zero_stall_vlm_calls += 1
         if self.enable_v08_best_of_k_click and self.system2_bridge is not None:
             if int(getattr(self.system2_bridge, "goal_dsl_best_of_k", 1)) <= 1:
@@ -1322,8 +1327,41 @@ class DarkSnailArc3Agent:
                     state_summary["falsified_goal_rules"] = list(self._v07_falsified_vlm_rules)
                 if self.enable_v08_best_of_k_click:
                     cur_latch_s2 = self._get_current_latch_sig()
+                    eff_v08_k = int(self.v08_best_of_k)
+                    gd_s2 = self.v05_goal_distiller
+                    if gd_s2 is not None:
+                        n_prior_wins_s2 = max(
+                            int(getattr(gd_s2, "num_wins", len(getattr(gd_s2, "wins", ())))),
+                            len(s2_extra_kwargs.get("prior_win_transitions") or ()),
+                        )
+                        n_preds_s2 = int(
+                            getattr(
+                                gd_s2,
+                                "num_predicates",
+                                len(getattr(gd_s2, "predicates", ())),
+                            )
+                        )
+                        if (
+                            n_prior_wins_s2 >= 2
+                            and n_preds_s2 > 0
+                            and int(getattr(self, "_v05_steps_since_best_h", 0)) < 120
+                        ):
+                            cur_nope_s2 = self.world_model.splitter.project_nope(frame_2d)
+                            all_fal_s2 = (
+                                bool(
+                                    gd_s2.is_all_active_falsified_for_latch(
+                                        cur_nope_s2,
+                                        latch_id=cur_latch_s2,
+                                        state_hash=cur_hash,
+                                    )
+                                )
+                                if hasattr(gd_s2, "is_all_active_falsified_for_latch")
+                                else False
+                            )
+                            if not all_fal_s2:
+                                eff_v08_k = 1
                     s2_extra_kwargs["active_latch_id"] = cur_latch_s2
-                    s2_extra_kwargs["goal_dsl_best_of_k"] = int(self.v08_best_of_k)
+                    s2_extra_kwargs["goal_dsl_best_of_k"] = eff_v08_k
                     state_summary["active_latch_id"] = cur_latch_s2
                 try:
                     s2_res = self.system2_bridge.deliberate(
@@ -3381,10 +3419,8 @@ class DarkSnailArc3Agent:
             and self.enable_vlm_goal_dsl
             and active_policy_gate == "retrodiction_compiler"
         ):
-            if not bool(
-                getattr(self, "v05_stall_active", False)
-                or v07_mirage_requery_forced
-                or v07_pure_click_forced
+            if int(self.steps_since_progress) <= 0 and not (
+                v07_mirage_requery_forced or v07_pure_click_forced
             ):
                 should_deliberate_gemma4 = False
                 if (

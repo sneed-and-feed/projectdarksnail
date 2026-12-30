@@ -15,6 +15,7 @@ from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -23,6 +24,27 @@ from typing import Any, Dict, List, Optional, Tuple
 
 
 DEFAULT_NOTEBOOK = "notebooks/darksnail_longctx_hyperopt_colab.ipynb"
+_GCS_BUCKET_URI_RE = re.compile(r"gs://(?!<BUCKET>(?:/|$))[^/\s\"']+")
+
+
+def _sanitize_gcs_uris(obj: Any) -> Any:
+    """Recursively replace concrete `gs://<bucket>` URIs with `gs://<BUCKET>`, preserving path suffixes."""
+    if isinstance(obj, str):
+        return _GCS_BUCKET_URI_RE.sub("gs://<BUCKET>", obj)
+    if isinstance(obj, dict):
+        return {k: _sanitize_gcs_uris(v) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [_sanitize_gcs_uris(v) for v in obj]
+    if isinstance(obj, tuple):
+        return tuple(_sanitize_gcs_uris(v) for v in obj)
+    return obj
+
+
+def _write_sanitized_receipt(receipt_path: Path, receipt: Dict[str, Any]) -> Dict[str, Any]:
+    """Write `runner_receipt_*.json` with concrete GCS bucket names scrubbed to `gs://<BUCKET>`."""
+    sanitized = _sanitize_gcs_uris(receipt)
+    receipt_path.write_text(json.dumps(sanitized, indent=2), encoding="utf-8")
+    return sanitized
 
 
 def _parse_json_params(raw_json: Optional[str]) -> Dict[str, Any]:
@@ -381,14 +403,14 @@ def main(argv: Optional[List[str]] = None) -> int:
         "error": error_message,
     }
     receipt_path = output_dir / f"runner_receipt_{run_stamp}.json"
-    receipt_path.write_text(json.dumps(receipt, indent=2), encoding="utf-8")
+    _write_sanitized_receipt(receipt_path, receipt)
 
     # Upload outputs (including partial executed notebook on failure for debugging!)
     if args.gcs_upload:
         try:
             uploaded_uris = _upload_directory_to_gcs(output_dir, args.gcs_upload)
             receipt["uploaded_gcs_uris"] = uploaded_uris
-            receipt_path.write_text(json.dumps(receipt, indent=2), encoding="utf-8")
+            _write_sanitized_receipt(receipt_path, receipt)
             print(f"[OK] Uploaded {len(uploaded_uris)} artifacts to {args.gcs_upload}", flush=True)
         except Exception as upload_exc:
             print(f"[WARN] GCS upload failed: {upload_exc}", file=sys.stderr, flush=True)

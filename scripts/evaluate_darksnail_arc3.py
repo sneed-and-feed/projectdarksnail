@@ -650,6 +650,7 @@ def _aggregate_v08_diagnostics(per_game: Sequence[Dict[str, Any]]) -> Dict[str, 
     best_of_k_backup_hits = 0
     best_of_k_candidates_evaluated = 0
     best_of_k_candidates_rejected_total = 0
+    best_of_k_unique_backup_candidates = 0
     best_of_k_backup_fallbacks = 0
     best_of_k_generation_errors = 0
     clock_mask_resyncs = 0
@@ -670,6 +671,9 @@ def _aggregate_v08_diagnostics(per_game: Sequence[Dict[str, Any]]) -> Dict[str, 
         best_of_k_candidates_rejected_total += int(
             d.get("best_of_k_candidates_rejected_total", 0)
         )
+        best_of_k_unique_backup_candidates += int(
+            d.get("best_of_k_unique_backup_candidates", 0)
+        )
         best_of_k_backup_fallbacks += int(d.get("best_of_k_backup_fallbacks", 0))
         best_of_k_generation_errors += int(d.get("best_of_k_generation_errors", 0))
         clock_mask_resyncs += int(d.get("clock_mask_resyncs", 0))
@@ -688,6 +692,7 @@ def _aggregate_v08_diagnostics(per_game: Sequence[Dict[str, Any]]) -> Dict[str, 
         "best_of_k_backup_hits": best_of_k_backup_hits,
         "best_of_k_candidates_evaluated": best_of_k_candidates_evaluated,
         "best_of_k_candidates_rejected_total": best_of_k_candidates_rejected_total,
+        "best_of_k_unique_backup_candidates": best_of_k_unique_backup_candidates,
         "best_of_k_backup_fallbacks": best_of_k_backup_fallbacks,
         "best_of_k_generation_errors": best_of_k_generation_errors,
         "clock_mask_resyncs": clock_mask_resyncs,

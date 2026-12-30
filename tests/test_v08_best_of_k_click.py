@@ -41,6 +41,11 @@ from darksnail.arc3_system2 import (
     verify_goal_predicate,
 )
 from darksnail.click_laws_v7 import ComponentClickDreamer
+from darksnail.goal_distiller_v5 import (
+    CrossLevelRelationalGoalDistiller,
+    CrossResetPrefixTabu,
+    StallGuidedBeamPlanner,
+)
 from darksnail.synthetic_pomdp_curriculum import (
     GOAL_MECHANIC_FAMILIES,
     generate_goal_dsl_curriculum,
@@ -192,6 +197,7 @@ class _ScriptedBestOfKVLMStub(nn.Module):
                 "num_return_sequences": n_ret,
                 "temperature": kwargs.get("temperature"),
                 "top_p": kwargs.get("top_p"),
+                "top_k": kwargs.get("top_k"),
             }
         )
         texts = self.responses_per_call[min(idx, len(self.responses_per_call) - 1)]
@@ -1117,6 +1123,7 @@ def test_v08_templates_docs_lean_notebook_sanitizer_and_dry_run(tmp_path: Path):
         "v08_goal_lora_train_receipt.json",
         "v08_best_of_k_click_diagnostics.png",
         "max_lvl * 1.24",
+        "{rv:.4f}%",
         'set_yscale("symlog", linthresh=5)',
         "0.90",
         "0.80",
@@ -1152,3 +1159,389 @@ def test_v08_templates_docs_lean_notebook_sanitizer_and_dry_run(tmp_path: Path):
     dry_plan = json.loads(proc.stdout)
     assert dry_plan["parameters"]["RUN_GOAL_LORA_TRAIN"] is True
     assert dry_plan["parameters"]["LORA_STEPS"] == 56
+
+
+# ============================================================================
+# Area 6: DarkSnail v0.8.1 Surgical Hotfix Regression Tests ([V081-FIX-1..3] & [V081-HYGIENE])
+# ============================================================================
+
+
+def test_v081_fix2_sharp_logit_topk_diversity_dedup_and_win_grounded_gating():
+    # 1. Sharp-logit (p_1 = 0.95) mathematical diversity proof:
+    #    v0.8.0 (T=0.55, top_p=0.92) collapses nucleus to 1 token; v0.8.1 (T=1.10, top_k=12) retains >= 2 unique tokens!
+    k_vocab = 12
+    logits = torch.zeros(k_vocab, dtype=torch.float64)
+    logits[1:] = float(np.log((0.05 / (k_vocab - 1)) / 0.95))
+    p_base = torch.softmax(logits, dim=-1)
+    assert abs(float(p_base[0]) - 0.95) < 1e-6
+
+    # v0.8.0 nucleus (T=0.55, top_p=0.92): greedy token alone exceeds 0.92 -> collapses to 1 token
+    p_v080 = torch.softmax(logits / 0.55, dim=-1)
+    sorted_p, sorted_idx = torch.sort(p_v080, descending=True)
+    cum_p = torch.cumsum(sorted_p, dim=-1)
+    keep_mask = (cum_p - sorted_p) <= 0.92
+    keep_mask[0] = True
+    assert int(keep_mask.sum().item()) == 1, "Expected v0.8.0 T=0.55/top_p=0.92 to collapse to 1 token!"
+    p_v080_masked = torch.zeros_like(p_v080)
+    p_v080_masked[sorted_idx[keep_mask]] = sorted_p[keep_mask]
+    p_v080_masked = p_v080_masked / p_v080_masked.sum()
+    gen_a = torch.Generator().manual_seed(2026)
+    draws_v080 = torch.multinomial(p_v080_masked, num_samples=64, replacement=True, generator=gen_a).tolist()
+    assert len(set(draws_v080)) == 1
+
+    # v0.8.1 non-collapsing top_k=12, T=1.10 (no top_p): retains all 12 tokens -> >= 2 unique draws
+    p_v081 = torch.softmax(logits / 1.10, dim=-1)
+    gen_b = torch.Generator().manual_seed(2026)
+    draws_v081 = torch.multinomial(p_v081, num_samples=64, replacement=True, generator=gen_b).tolist()
+    assert len(set(draws_v081)) >= 2, f"Expected T=1.10/top_k=12 diversity >= 2 unique tokens, got {set(draws_v081)}"
+
+    # 2. Win-grounded gating: prior_win_transitions=[] (Level 1) MUST NOT run vacuous backup calls!
+    f_init, _f_win, trs, prior_wins = _make_dual_clear_win_context()
+    tok_l1 = _V08Tok()
+    stub_l1 = _ScriptedBestOfKVLMStub(tok_l1, [["@goal_clear(color=3)\n"], ["@goal_clear(color=5)\n"] * 3])
+    bridge_l1 = Arc3System2Bridge(
+        lh_model=stub_l1,
+        tokenizer=tok_l1,
+        processor=_V08Processor(tok_l1),
+        enable_dsl_generation=True,
+        system2_mode="multimodal",
+        system2_policy="retrodiction_compiler",
+        goal_dsl_mode=True,
+        goal_dsl_best_of_k=4,
+    )
+    bridge_l1.deliberate(
+        grid_64x64=f_init,
+        candidate_actions=[(0.7, 4, None)],
+        state_summary={"level": 0, "step": 25, "state_hash": "s0"},
+        recent_transitions=trs,
+        prior_win_transitions=[],
+        goal_dsl_mode=True,
+    )
+    assert len(stub_l1.call_kwargs) == 1, "Level-1 call with prior_win_transitions=[] must not run Step-2 backup!"
+    assert bridge_l1.best_of_k_backup_calls == 0
+
+    # 3. Live Step-2 kwargs (temperature=1.10, top_k=12, no top_p) + duplicate skipping & unique counter!
+    tok_bk = _V08Tok()
+    stub_bk = _ScriptedBestOfKVLMStub(
+        tok_bk,
+        [
+            ["@goal_clear(color=3)\n"],
+            [
+                "@goal_clear(color=3)\n",  # exact duplicate of Rank-0 -> skipped!
+                "@goal_clear(color=3)\n",  # duplicate again -> skipped!
+                "@goal_clear(color=5)\n",  # unique valid hit -> selected!
+            ],
+        ],
+    )
+    bridge_bk = Arc3System2Bridge(
+        lh_model=stub_bk,
+        tokenizer=tok_bk,
+        processor=_V08Processor(tok_bk),
+        enable_dsl_generation=True,
+        system2_mode="multimodal",
+        system2_policy="retrodiction_compiler",
+        goal_dsl_mode=True,
+        goal_dsl_best_of_k=4,
+    )
+    res_bk = bridge_bk.deliberate(
+        grid_64x64=f_init,
+        candidate_actions=[(0.7, 4, None)],
+        state_summary={"level": 1, "step": 100, "state_hash": "s0"},
+        recent_transitions=trs,
+        prior_win_transitions=prior_wins,
+        goal_dsl_mode=True,
+    )
+    assert len(stub_bk.call_kwargs) == 2
+    bk_kw = stub_bk.call_kwargs[1]
+    assert bk_kw["temperature"] == pytest.approx(1.10)
+    assert bk_kw["top_k"] == 12
+    assert bk_kw["top_p"] is None, f"v0.8.1 backup must omit top_p, got top_p={bk_kw['top_p']!r}"
+    assert len(res_bk.verified_goal_rules) == 1
+    assert res_bk.verified_goal_rules[0].params.get("color") == 5
+    assert bridge_bk.best_of_k_unique_backup_candidates == 1
+    assert res_bk.diagnostics["best_of_k_unique_backup_candidates"] == 1
+
+    # Surface through agent.get_v08_diagnostics() and _aggregate_v08_diagnostics()
+    ag = DarkSnailArc3Agent(
+        max_actions=20,
+        seed=0,
+        enable_v05_stall_solver=True,
+        enable_v06_macro_causal=True,
+        enable_v07_falsification_click=True,
+        enable_v08_best_of_k_click=True,
+        v08_best_of_k=4,
+    )
+    ag.system2_bridge = bridge_bk
+    d8 = ag.get_v08_diagnostics()
+    assert d8["best_of_k_unique_backup_candidates"] == 1
+    agg = _aggregate_v08_diagnostics([{"v08_diagnostics": d8}, {"v08_diagnostics": {"best_of_k_unique_backup_candidates": 4}}])
+    assert agg["best_of_k_unique_backup_candidates"] == 5
+
+
+def test_v081_fix1_true_zero_progress_wake_gate_restores_l1_carryover_and_early_l2():
+    f0 = np.zeros((64, 64), dtype=np.int32)
+    f0[10:14, 10:14] = 2
+    f0[20:24, 20:24] = 5
+
+    def _make_agent_and_stub():
+        tok = _V08Tok()
+        stub = _ScriptedBestOfKVLMStub(tok, [["@goal_clear(color=5)\n"]])
+        ag = DarkSnailArc3Agent(
+            max_actions=60,
+            seed=0,
+            system2_policy="retrodiction_compiler",
+            enable_jepa_sidecar=True,
+            enable_vljepa_gate=True,
+            enable_v05_stall_solver=True,
+            enable_vlm_goal_dsl=True,
+            enable_v06_macro_causal=True,
+            enable_v07_falsification_click=True,
+            enable_v08_best_of_k_click=True,
+            v08_best_of_k=4,
+        )
+        ag.lh_model = stub
+        ag.lh_tokenizer = tok
+        ag.gemma4_shell = SimpleNamespace(d_model=512)
+        ag.system2_bridge = Arc3System2Bridge(
+            lh_model=stub,
+            tokenizer=tok,
+            processor=_V08Processor(tok),
+            enable_dsl_generation=True,
+            system2_mode="multimodal",
+            system2_policy="retrodiction_compiler",
+            goal_dsl_mode=True,
+            goal_dsl_best_of_k=4,
+        )
+        return ag, stub
+
+    # 1. steps_since_progress == 0 -> SUPPRESSED even when OPINE surprise/no-progress triggers wake!
+    ag0, stub0 = _make_agent_and_stub()
+    ag0.enable_vljepa_gate = False
+    ag0.current_game_id = "syn_fix1_z"
+    ag0.current_level = 1
+    ag0.level_step_count = 30
+    ag0.v05_stall_active = False
+    ag0.steps_since_progress = 0
+    ag0.consecutive_no_progress = 10  # triggers base wake_gate_ok=True so v0.8.1 zero-progress gate must suppress!
+    ag0.last_ontology_error = 1.0
+    ag0.steps_since_gemma4_call = 100
+    obs_l2 = SimpleNamespace(frame=[f0], available_actions=[1, 2, 3, 4], levels_completed=1, state="NOT_FINISHED", game_id="syn_fix1_z")
+    ag0.choose_action([], obs_l2)
+    assert len(stub0.call_kwargs) == 0
+    assert ag0.get_v08_diagnostics()["zero_stall_vlm_calls"] == 0
+    assert ag0.get_v08_diagnostics()["zero_stall_vlm_calls_suppressed"] >= 1
+
+    # 2. Level 1 (current_level == 0, v05_stall_active == False, steps_since_progress >= 1) -> ALLOWED for carryover!
+    ag1, stub1 = _make_agent_and_stub()
+    ag1.enable_vljepa_gate = False
+    ag1.current_game_id = "syn_fix1_l1"
+    ag1.current_level = 0
+    ag1.level_step_count = 40
+    ag1.world_model.register_state(f0, step_idx=0)  # already visited so steps_since_progress does not reset to 0
+    ag1.v05_stall_active = False
+    ag1.steps_since_progress = 25
+    ag1.last_ontology_error = 1.0
+    ag1.steps_since_gemma4_call = 100
+    obs_l1 = SimpleNamespace(frame=[f0], available_actions=[1, 2, 3, 4], levels_completed=0, state="NOT_FINISHED", game_id="syn_fix1_l1")
+    ag1.choose_action([], obs_l1)
+    assert len(stub1.call_kwargs) >= 1, "v0.8.1 must allow Level-1 wake when steps_since_progress >= 1!"
+    assert ag1.get_v08_diagnostics()["zero_stall_vlm_calls"] == 0
+
+    # 3. Early Level 2 (current_level == 1, v05_stall_active == False, steps_since_progress >= 1) -> ALLOWED early!
+    ag2, stub2 = _make_agent_and_stub()
+    ag2.enable_vljepa_gate = False
+    ag2.current_game_id = "syn_fix1_l2"
+    ag2.current_level = 1
+    ag2.level_step_count = 40
+    ag2.world_model.register_state(f0, step_idx=0)
+    ag2.v05_stall_active = False
+    ag2.steps_since_progress = 25
+    ag2.last_ontology_error = 1.0
+    ag2.steps_since_gemma4_call = 100
+    obs_l2_e = SimpleNamespace(frame=[f0], available_actions=[1, 2, 3, 4], levels_completed=1, state="NOT_FINISHED", game_id="syn_fix1_l2")
+    ag2.choose_action([], obs_l2_e)
+    assert len(stub2.call_kwargs) >= 1, "v0.8.1 must allow early Level-2 wake when steps_since_progress >= 1!"
+    assert ag2.get_v08_diagnostics()["zero_stall_vlm_calls"] == 0
+
+
+def test_v081_fix2_fix3_multiwin_backup_suppression_and_rank_aware_fusion_cap():
+    f_init, f_win, trs, prior_wins = _make_dual_clear_win_context()
+
+    # 1. Multi-win (n_prior_wins = 2, tu93-style) backup suppression in DarkSnailArc3Agent:
+    #    When n_prior_wins >= 2 with unfalsified empirical predicates and _v05_steps_since_best_h < 120,
+    #    deliberate_with_gemma4_system2 passes goal_dsl_best_of_k = 1 (0 Step-2 backup calls!).
+    tok = _V08Tok()
+    stub = _ScriptedBestOfKVLMStub(tok, [["@goal_clear(color=3)\n"], ["@goal_clear(color=5)\n"] * 3])
+    ag = DarkSnailArc3Agent(
+        max_actions=60,
+        seed=0,
+        system2_policy="retrodiction_compiler",
+        enable_jepa_sidecar=True,
+        enable_v05_stall_solver=True,
+        enable_vlm_goal_dsl=True,
+        enable_v06_macro_causal=True,
+        enable_v07_falsification_click=True,
+        enable_v08_best_of_k_click=True,
+        v08_best_of_k=4,
+    )
+    ag.lh_model = stub
+    ag.lh_tokenizer = tok
+    ag.gemma4_shell = SimpleNamespace(d_model=512)
+    ag.system2_bridge = Arc3System2Bridge(
+        lh_model=stub,
+        tokenizer=tok,
+        processor=_V08Processor(tok),
+        enable_dsl_generation=True,
+        system2_mode="multimodal",
+        system2_policy="retrodiction_compiler",
+        goal_dsl_mode=True,
+        goal_dsl_best_of_k=4,
+    )
+    assert ag.v05_goal_distiller is not None
+    ag.v05_goal_distiller.record_level_win(f_init, f_init, 4, f_win, level_idx=1, ego_colors={2})
+    ag.v05_goal_distiller.record_level_win(f_init, f_init, 4, f_win, level_idx=2, ego_colors={2})
+    ag.v05_goal_distiller.reset_level_reference(f_init, ego_colors={2})
+    ag.current_level = 2
+    ag._v05_steps_since_best_h = 40  # < 120 -> empirical distiller still active!
+    ag.v05_stall_active = True
+
+    ag.deliberate_with_gemma4_system2(
+        cur_hash="s0",
+        frame_2d=f_init,
+        avail=[1, 2, 3, 4],
+        candidate_actions=[(0.7, 4, None)],
+        system2_policy="retrodiction_compiler",
+    )
+    assert len(stub.call_kwargs) == 1, "Multi-win active empirical distiller must suppress Step-2 backup (pass@1)!"
+    assert ag.system2_bridge.best_of_k_backup_calls == 0
+
+    # 2. Rank-aware & multi-win fusion cap (vlm_w = 0.35 vs 1.2) + selected_rank stamping on compiled VLM heuristics
+    #    Verify selected_rank stamping via Arc3System2Bridge:
+    tok_r0 = _V08Tok()
+    bridge_r0 = Arc3System2Bridge(
+        lh_model=_ScriptedBestOfKVLMStub(tok_r0, [["@goal_clear(color=5)\n"]]),
+        tokenizer=tok_r0,
+        processor=_V08Processor(tok_r0),
+        enable_dsl_generation=True,
+        system2_mode="multimodal",
+        system2_policy="retrodiction_compiler",
+        goal_dsl_mode=True,
+        goal_dsl_best_of_k=4,
+    )
+    bridge_r0.deliberate(
+        grid_64x64=f_init,
+        candidate_actions=[(0.7, 4, None)],
+        state_summary={"level": 1, "step": 50, "state_hash": "s0"},
+        recent_transitions=trs,
+        prior_win_transitions=prior_wins,
+        goal_dsl_mode=True,
+    )
+    h_r0 = bridge_r0.get_executable_goal_heuristic()
+    assert callable(h_r0) and int(getattr(h_r0, "selected_rank", -1)) == 0
+
+    tok_r1 = _V08Tok()
+    bridge_r1 = Arc3System2Bridge(
+        lh_model=_ScriptedBestOfKVLMStub(tok_r1, [["@goal_clear(color=3)\n"], ["@goal_clear(color=5)\n"] * 3]),
+        tokenizer=tok_r1,
+        processor=_V08Processor(tok_r1),
+        enable_dsl_generation=True,
+        system2_mode="multimodal",
+        system2_policy="retrodiction_compiler",
+        goal_dsl_mode=True,
+        goal_dsl_best_of_k=4,
+    )
+    bridge_r1.deliberate(
+        grid_64x64=f_init,
+        candidate_actions=[(0.7, 4, None)],
+        state_summary={"level": 1, "step": 50, "state_hash": "s0"},
+        recent_transitions=trs,
+        prior_win_transitions=prior_wins,
+        goal_dsl_mode=True,
+    )
+    h_r1 = bridge_r1.get_executable_goal_heuristic()
+    assert callable(h_r1) and int(getattr(h_r1, "selected_rank", -1)) >= 1
+
+    # Fusion weight check on f_win_c5_only (color 5 cleared -> VLM h=0.0; color 9 untouched -> rel h > 0):
+    f_c5_only = f_init.copy()
+    f_c5_only[16:19, 16:19] = 0
+    # Distiller with 1 prior win (n_prior_wins = 1)
+    dist1 = CrossLevelRelationalGoalDistiller(enable_role_predicates=False, enable_v07_predicates=True)
+    f_only_c9 = f_init.copy()
+    f_only_c9[28:31, 28:31] = 0  # L1 cleared ONLY color 9 -> on f_c5_only, rel_h == 1.0 while VLM(color=5) == 0.0!
+    dist1.record_level_win(f_init, f_init, 4, f_only_c9, level_idx=1, ego_colors={2})
+    dist1.reset_level_reference(f_init, ego_colors={2})
+    dist1.score_goal_distance(f_init, state_hash="i1", ego_colors={2}, observe=True)
+    beam1 = StallGuidedBeamPlanner(dist1, CrossResetPrefixTabu())
+    rel_h = dist1.score_goal_distance(f_c5_only, state_hash="c5", ego_colors={2}, observe=False)
+    assert rel_h == pytest.approx(1.0, abs=1e-5)
+
+    # Case A: n_prior_wins=1, selected_rank=0 -> full vlm_w = 1.2 -> (1.0*1.0 + 1.2*0.0) / 2.2
+    fused_r0_w1 = beam1.evaluate_fused_heuristic(
+        f_c5_only, vlm_goal_heuristic=h_r0, vlm_init_scale=9.0, observe=False
+    )
+    assert fused_r0_w1 == pytest.approx(1.0 / 2.2, abs=1e-3)
+
+    # Case B: n_prior_wins=1, selected_rank>=1 (backup hit) -> capped vlm_w = 0.35 -> (1.0*1.0 + 0.35*0.0) / 1.35
+    fused_r1_w1 = beam1.evaluate_fused_heuristic(
+        f_c5_only, vlm_goal_heuristic=h_r1, vlm_init_scale=9.0, observe=False
+    )
+    assert fused_r1_w1 == pytest.approx(1.0 / 1.35, abs=1e-3)
+
+    # Case C: n_prior_wins=2, selected_rank=0 (multi-win empirical priority) -> capped vlm_w = 0.35 -> 1.0 / 1.35
+    dist2 = CrossLevelRelationalGoalDistiller(enable_role_predicates=False, enable_v07_predicates=True)
+    dist2.record_level_win(f_init, f_init, 4, f_only_c9, level_idx=1, ego_colors={2})
+    dist2.record_level_win(f_init, f_init, 4, f_only_c9, level_idx=2, ego_colors={2})
+    dist2.reset_level_reference(f_init, ego_colors={2})
+    dist2.score_goal_distance(f_init, state_hash="i2", ego_colors={2}, observe=True)
+    beam2 = StallGuidedBeamPlanner(dist2, CrossResetPrefixTabu())
+    fused_r0_w2 = beam2.evaluate_fused_heuristic(
+        f_c5_only, vlm_goal_heuristic=h_r0, vlm_init_scale=9.0, observe=False
+    )
+    assert fused_r0_w2 == pytest.approx(1.0 / 1.35, abs=1e-3)
+
+
+def test_v081_hygiene_runner_receipt_gcs_auto_sanitization(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    from scripts.gcp_gpu_runner import run_headless_notebook as rhn
+
+    fake_nb = tmp_path / "mini.ipynb"
+    fake_nb.write_text(json.dumps({"nbformat": 4, "nbformat_minor": 5, "metadata": {}, "cells": []}), encoding="utf-8")
+    out_dir = tmp_path / "out"
+
+    seen_upload_uris: List[str] = []
+
+    def _fake_exec(input_nb: Path, output_nb: Path, **kwargs: Any) -> str:
+        output_nb.write_text(input_nb.read_text(encoding="utf-8"), encoding="utf-8")
+        return "papermill"
+
+    def _fake_upload(local_dir: Path, gcs_uri: str) -> List[str]:
+        seen_upload_uris.append(gcs_uri)
+        return [f"{gcs_uri}/runner_receipt.json", f"{gcs_uri}/mini_executed.ipynb"]
+
+    monkeypatch.setattr(rhn, "_execute_notebook", _fake_exec)
+    monkeypatch.setattr(rhn, "_upload_directory_to_gcs", _fake_upload)
+
+    real_uri = "gs://secret-real-bucket-999/darksnail-runs/v081-test"
+    rc = rhn.main(
+        [
+            "--notebook",
+            str(fake_nb),
+            "--output-dir",
+            str(out_dir),
+            "--gcs-upload",
+            real_uri,
+        ]
+    )
+    assert rc == 0
+    # Runtime upload MUST still use the real GCS URI
+    assert seen_upload_uris == [real_uri]
+
+    receipts = list(out_dir.glob("runner_receipt_*.json"))
+    assert len(receipts) == 1
+    raw_txt = receipts[0].read_text(encoding="utf-8")
+    assert "secret-real-bucket-999" not in raw_txt, f"Concrete GCS bucket leaked in runner receipt:\n{raw_txt}"
+    data = json.loads(raw_txt)
+    assert data["gcs_upload"] == "gs://<BUCKET>/darksnail-runs/v081-test"
+    assert data["uploaded_gcs_uris"] == [
+        "gs://<BUCKET>/darksnail-runs/v081-test/runner_receipt.json",
+        "gs://<BUCKET>/darksnail-runs/v081-test/mini_executed.ipynb",
+    ]

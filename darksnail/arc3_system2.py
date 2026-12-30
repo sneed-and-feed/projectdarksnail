@@ -2586,6 +2586,7 @@ def compile_executable_goal_heuristic(
     ego_colors: Optional[Iterable[int]] = None,
     moved_colors: Optional[Iterable[int]] = None,
     falsified_rule_latches: Optional[Iterable[Tuple[Any, Union[str, int]]]] = None,
+    selected_rank: Optional[int] = None,
 ) -> Optional[Callable[..., float]]:
     """
     Compiles verified `@goal_*` DSL rules into a fast executable A* / best-first heuristic
@@ -2702,8 +2703,16 @@ def compile_executable_goal_heuristic(
     def _eval_for_latch(grid_2d: np.ndarray, latch_id: Union[str, int]) -> float:
         return _goal_heuristic(grid_2d, latch_id=latch_id)
 
+    if selected_rank is not None:
+        eff_selected_rank = max(0, int(selected_rank))
+    else:
+        eff_selected_rank = min(
+            max(0, int(getattr(r, "selected_rank", 0))) for r in active_rules
+        )
+
     setattr(_goal_heuristic, "rules", tuple(active_rules))
     setattr(_goal_heuristic, "rule_signatures", tuple(r.signature() for r in active_rules))
+    setattr(_goal_heuristic, "selected_rank", int(eff_selected_rank))
     setattr(_goal_heuristic, "_falsified_latches", _falsified_latches)
     setattr(_goal_heuristic, "_falsified_rule_latches", _falsified_rule_latches)
     setattr(_goal_heuristic, "mark_vlm_goal_falsified", _mark_vlm_goal_falsified)
@@ -4229,6 +4238,7 @@ class Arc3System2Bridge:
         self.best_of_k_generation_errors: int = 0
         self.best_of_k_candidates_evaluated: int = 0
         self.best_of_k_candidates_rejected_total: int = 0
+        self.best_of_k_unique_backup_candidates: int = 0
         self.last_best_of_k_selected_rank: Optional[int] = None
         self.failure_buffer: deque = deque(maxlen=64)
         self.calls_made: int = 0
@@ -4266,6 +4276,7 @@ class Arc3System2Bridge:
         self.best_of_k_generation_errors = 0
         self.best_of_k_candidates_evaluated = 0
         self.best_of_k_candidates_rejected_total = 0
+        self.best_of_k_unique_backup_candidates = 0
         self.last_best_of_k_selected_rank = None
         self.ontology_tracker.reset()
         self.verified_rules.clear()
@@ -4462,6 +4473,7 @@ class Arc3System2Bridge:
                 if origin_sig is not None and origin_sig != sig:
                     suppressed_concrete_sigs.add(origin_sig)
 
+            setattr(candidate, "selected_rank", 0)
             if sig not in existing_goal_sigs:
                 self.verified_goal_rules.append(candidate)
                 existing_goal_sigs.add(sig)
@@ -5152,6 +5164,7 @@ class Arc3System2Bridge:
             eff_best_of_k > 1
             and is_retro_compiler
             and active_goal_dsl
+            and bool(prior_win_transitions)
             and self.enable_dsl_generation
             and hasattr(self.lh_model, "generate")
         )
@@ -5431,6 +5444,8 @@ class Arc3System2Bridge:
             )
             if rank0_verified_goals:
                 self.last_best_of_k_selected_rank = 0
+                for vr in rank0_verified:
+                    setattr(vr, "selected_rank", 0)
                 new_verified = rank0_verified
                 new_rejected = rank0_rejected
                 self.rejected_rules_count += len(rank0_rejected)
@@ -5454,8 +5469,8 @@ class Arc3System2Bridge:
                                 backup_kwargs: Dict[str, Any] = {
                                     "max_new_tokens": int(eff_max_new_tokens),
                                     "do_sample": True,
-                                    "temperature": 0.55,
-                                    "top_p": 0.92,
+                                    "temperature": 1.10,
+                                    "top_k": 12,
                                     "num_return_sequences": n_backup,
                                 }
                                 if gen_pad_id is not None:
@@ -5494,8 +5509,8 @@ class Arc3System2Bridge:
                                     seq_kwargs: Dict[str, Any] = {
                                         "max_new_tokens": int(eff_max_new_tokens),
                                         "do_sample": True,
-                                        "temperature": 0.55,
-                                        "top_p": 0.92,
+                                        "temperature": 1.10,
+                                        "top_k": 12,
                                     }
                                     if gen_pad_id is not None:
                                         seq_kwargs["pad_token_id"] = gen_pad_id
@@ -5534,14 +5549,26 @@ class Arc3System2Bridge:
                     backup_texts = []
 
                 # Step 2 (First-Verified Non-Falsified Selection — ZERO multi-rule union dilution)
+                seen_cand_texts: Set[str] = set()
+                rank0_norm = str(raw_generation or "").strip()
+                if rank0_norm:
+                    seen_cand_texts.add(rank0_norm)
                 backup_hit = False
                 for row_offset, cand_txt in enumerate(backup_texts[:n_backup]):
                     rank_j = row_offset + 1
                     self.best_of_k_candidates_evaluated += 1
+                    cand_norm = str(cand_txt or "").strip()
+                    if not cand_norm or cand_norm in seen_cand_texts:
+                        self.best_of_k_candidates_rejected_total += 1
+                        continue
+                    seen_cand_texts.add(cand_norm)
+                    self.best_of_k_unique_backup_candidates += 1
                     cand_ver, cand_rej, cand_ver_goals = _eval_goal_candidate_text(cand_txt)
                     if cand_ver_goals:
                         self.last_best_of_k_selected_rank = int(rank_j)
                         self.best_of_k_backup_hits += 1
+                        for vr in cand_ver:
+                            setattr(vr, "selected_rank", int(rank_j))
                         raw_generation = cand_txt
                         new_verified = cand_ver
                         new_rejected = cand_rej
@@ -5551,21 +5578,29 @@ class Arc3System2Bridge:
 
                 if not backup_hit:
                     # Apples-to-apples rejection accounting with v0.7.0 when all K rows fail
+                    for vr in rank0_verified:
+                        setattr(vr, "selected_rank", 0)
                     new_verified = rank0_verified
                     new_rejected = rank0_rejected
                     self.rejected_rules_count += len(rank0_rejected)
 
             existing_sigs = {r.signature() for r in self.verified_rules}
-            existing_goal_sigs = {r.signature() for r in self.verified_goal_rules}
+            existing_goal_by_sig = {r.signature(): r for r in self.verified_goal_rules}
             for vr in new_verified:
                 sig_vr = vr.signature()
                 if sig_vr not in existing_sigs:
                     self.verified_rules.append(vr)
                     existing_sigs.add(sig_vr)
-                if vr.kind in GOAL_DSL_KINDS and sig_vr not in existing_goal_sigs:
-                    self.verified_goal_rules.append(vr)
-                    existing_goal_sigs.add(sig_vr)
-                    self._record_cumulative_verified_goal(vr)
+                if vr.kind in GOAL_DSL_KINDS:
+                    if sig_vr not in existing_goal_by_sig:
+                        self.verified_goal_rules.append(vr)
+                        existing_goal_by_sig[sig_vr] = vr
+                        self._record_cumulative_verified_goal(vr)
+                    else:
+                        prev_r = existing_goal_by_sig[sig_vr]
+                        prev_rank = max(0, int(getattr(prev_r, "selected_rank", 0)))
+                        new_rank = max(0, int(getattr(vr, "selected_rank", 0)))
+                        setattr(prev_r, "selected_rank", min(prev_rank, new_rank))
         elif raw_generation:
             parsed_rules = parse_dsl_hypotheses(raw_generation)
             new_verified, new_rejected = verify_rules_batch(
@@ -5579,23 +5614,50 @@ class Arc3System2Bridge:
             )
             self.rejected_rules_count += len(new_rejected)
             existing_sigs = {r.signature() for r in self.verified_rules}
-            existing_goal_sigs = {r.signature() for r in self.verified_goal_rules}
+            existing_goal_by_sig = {r.signature(): r for r in self.verified_goal_rules}
             for vr in new_verified:
+                setattr(vr, "selected_rank", 0)
                 sig_vr = vr.signature()
                 if sig_vr not in existing_sigs:
                     self.verified_rules.append(vr)
                     existing_sigs.add(sig_vr)
-                if vr.kind in GOAL_DSL_KINDS and sig_vr not in existing_goal_sigs:
-                    self.verified_goal_rules.append(vr)
-                    existing_goal_sigs.add(sig_vr)
-                    self._record_cumulative_verified_goal(vr)
+                if vr.kind in GOAL_DSL_KINDS:
+                    if sig_vr not in existing_goal_by_sig:
+                        self.verified_goal_rules.append(vr)
+                        existing_goal_by_sig[sig_vr] = vr
+                        self._record_cumulative_verified_goal(vr)
+                    else:
+                        setattr(existing_goal_by_sig[sig_vr], "selected_rank", 0)
 
+        eff_latch_compile = (
+            active_latch_id
+            if active_latch_id is not None
+            else state_info.get("active_latch_id", state_info.get("latch_id"))
+        )
+        active_goal_rank: Optional[int] = None
+        if self.verified_goal_rules:
+            if eff_latch_compile is not None and self._falsified_rule_latches:
+                l_key_c = str(eff_latch_compile)
+                unfal_ranks = [
+                    max(0, int(getattr(r, "selected_rank", 0)))
+                    for r in self.verified_goal_rules
+                    if (str(r.signature()), l_key_c) not in self._falsified_rule_latches
+                    and (str(r.raw).strip(), l_key_c) not in self._falsified_rule_latches
+                ]
+                if unfal_ranks:
+                    active_goal_rank = min(unfal_ranks)
+            if active_goal_rank is None:
+                active_goal_rank = min(
+                    max(0, int(getattr(r, "selected_rank", 0)))
+                    for r in self.verified_goal_rules
+                )
         exec_goal_h = compile_executable_goal_heuristic(
             self.verified_goal_rules,
             reference_frame=eff_goal_ref,
             ego_colors=eff_ego,
             moved_colors=eff_moved,
             falsified_rule_latches=self._falsified_rule_latches,
+            selected_rank=active_goal_rank,
         )
 
         if is_retro_compiler:
@@ -5644,6 +5706,7 @@ class Arc3System2Bridge:
                     "best_of_k_generation_errors": int(self.best_of_k_generation_errors),
                     "best_of_k_candidates_evaluated": int(self.best_of_k_candidates_evaluated),
                     "best_of_k_candidates_rejected_total": int(self.best_of_k_candidates_rejected_total),
+                    "best_of_k_unique_backup_candidates": int(self.best_of_k_unique_backup_candidates),
                     "last_best_of_k_selected_rank": self.last_best_of_k_selected_rank,
                     "verified_veto_count": len(compiled["verified_action_vetoes"]),
                     "verified_bonus_count": len(compiled["verified_action_bonuses"]),
